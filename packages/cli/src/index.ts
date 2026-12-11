@@ -113,6 +113,7 @@ const Handlers = Runtime.handlers(Commands, {
     unset: () => import("./commands/handlers/service/unset"),
   },
   serve: () => import("./commands/handlers/serve"),
+  aesir: () => import("./commands/handlers/aesir"),
 })
 
 Effect.gen(function* () {

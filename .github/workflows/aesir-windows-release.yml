@@ -1,0 +1,178 @@
+name: aesir-windows-release
+
+# Builds the Project Aesir Contributor Windows x64 bundle:
+#   AesirContributor.exe (Rust/WebView2 launcher) + opencode.exe (standalone,
+#   Bun-compiled, `opencode aesir` server) + aesir-ui/ + embedded Python 3.12
+#   -> dist/AesirContributor-win64.zip (+ .sha256).
+# Linux gate job runs the server Aesir tests + launcher cargo tests first;
+# the Windows job builds both exes, packs via script/aesir-pack-windows.ts
+# (which runs the mandatory Windows smokes), and uploads the artifact.
+# aesir-v* tags additionally publish a GitHub Release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the aesir-v prefix (e.g. 0.1.0). Empty = preview build."
+        required: false
+        type: string
+  push:
+    branches:
+      - aesir
+    tags:
+      - "aesir-v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHON_VERSION: "3.12.10"
+  PYTHON_EMBED_SHA256: "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
+
+jobs:
+  test-linux:
+    name: Test (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun 1.4.4 + dependencies
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: 1.4.4
+
+      # NOTE: `bun test` from the repo root is blocked on purpose (bunfig.toml
+      # root guard + "do not run tests from root"). Server tests run through
+      # the package wrapper (packages/core/script/test.ts), which isolates
+      # HOME/XDG per run. Positional arg keeps it single-process.
+      - name: Server Aesir tests
+        run: bun run --cwd packages/server test test/aesir/
+
+      - name: Install Rust toolchain (reads aesir-launcher/rust-toolchain.toml)
+        working-directory: aesir-launcher
+        run: rustup toolchain install
+
+      - name: Launcher cargo tests
+        run: cargo test --locked --manifest-path aesir-launcher/Cargo.toml
+
+  build-windows:
+    name: Build + smoke + pack (windows-x64)
+    needs: test-linux
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun 1.4.4 + dependencies
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: 1.4.4
+
+      - name: Derive opencode version/channel
+        run: |
+          version="${{ inputs.version }}"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#aesir-v}"
+          fi
+          if [ -n "$version" ]; then
+            echo "OPENCODE_VERSION=$version" >> "$GITHUB_ENV"
+            echo "OPENCODE_CHANNEL=latest" >> "$GITHUB_ENV"
+            echo "AESIR_VERSION=$version" >> "$GITHUB_ENV"
+          fi
+          # Preview builds leave both unset: @opencode/script derives
+          # 0.0.0-<branch>-<run number> (packages/script/src/index.ts).
+
+      - name: Build standalone opencode.exe (windows-x64, single target)
+        working-directory: packages/cli
+        run: bun run build
+        env:
+          OPENCODE_TARGET: windows-x64
+          BUN_COMPILE_RELEASE: bun-v1.4.4
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Verify CLI output
+        run: |
+          test -f packages/cli/dist/cli-windows-x64/bin/opencode.exe
+          test -s packages/cli/dist/cli-windows-x64/bin/opencode.exe
+
+      - name: Install Rust toolchain (stable, x86_64-pc-windows-msvc)
+        working-directory: aesir-launcher
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Check launcher (fmt)
+        working-directory: aesir-launcher
+        run: cargo fmt --check
+
+      - name: Build AesirContributor.exe (release)
+        working-directory: aesir-launcher
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+        env:
+          # No VC++ runtime needs to ship beside the exe (release-cli-rs.yml precedent).
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+
+      # Stages dist/AesirContributor/ + dist/AesirContributor-win64.zip(.sha256)
+      # and runs the mandatory Windows smokes: opencode.exe --version,
+      # embedded-python import audit (incl. sqlite3), and a live
+      # `opencode.exe aesir --port 0` AESIR_READY + /aesir/health +
+      # /aesir/shutdown round-trip. Any failure fails this job.
+      - name: Pack Windows bundle (incl. Python embed + smokes)
+        run: bun run script/aesir-pack-windows.ts
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: AesirContributor-win64
+          path: |
+            dist/AesirContributor-win64.zip
+            dist/AesirContributor-win64.zip.sha256
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release (tags aesir-v*)
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/aesir-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: AesirContributor-win64
+          path: dist
+
+      - name: Create or update GitHub Release
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#aesir-v}"
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" \
+              --title "Project Aesir Contributor $version" \
+              --notes "Windows x64 bundle: AesirContributor.exe launcher + standalone opencode.exe (opencode aesir) + aesir-ui/ + embedded Python 3.12.10.
+
+          SHA-256 checksum is in AesirContributor-win64.zip.sha256. Unsigned build: Windows SmartScreen may warn on first run."
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/AesirContributor-win64.zip dist/AesirContributor-win64.zip.sha256 --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

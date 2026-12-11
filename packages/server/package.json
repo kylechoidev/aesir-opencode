@@ -35,7 +35,8 @@
     "@opencode/schema": "workspace:*",
     "@opencode/simulation": "workspace:*",
     "@opencode/util": "workspace:*",
-    "effect": "catalog:"
+    "effect": "catalog:",
+    "hono": "catalog:"
   },
   "devDependencies": {
     "@opencode/pty": "0.6.0",

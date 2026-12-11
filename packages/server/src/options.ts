@@ -3,6 +3,7 @@ import { ModelsDev } from "@opencode/core/models-dev"
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { Schema } from "effect"
 import type { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
+import type { AesirRouterOptions } from "./aesir/router"
 
 /** The application runtime: everything the service graph reads, with or without an HTTP listener in front. */
 export const AppOptions = Schema.Struct({
@@ -69,6 +70,14 @@ export const ServerOptions = Schema.Struct({
   ...HttpListenerOptions.fields,
   // Swaps the service graph for the simulation backend (`OPENCODE_SIMULATE`).
   simulation: Schema.optional(Schema.Boolean),
+  /**
+   * Aesir contributor mode: mount `/aesir/*` + the Aesir SPA at `/` in front of the app (see
+   * `./aesir/router`). Absent in normal `serve`. The function hooks cannot be schema-described,
+   * hence the `declare` (same precedent as `fetch` above).
+   */
+  aesir: Schema.optional(
+    Schema.declare((input): input is AesirRouterOptions => typeof input === "object" && input !== null),
+  ),
 })
 export type ServerOptions = typeof ServerOptions.Type
 

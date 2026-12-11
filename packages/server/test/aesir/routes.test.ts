@@ -1,0 +1,827 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { Hono } from "hono"
+import { AesirConfigStore } from "../../src/aesir/config"
+import { AesirController, createAesirRouter, createAesirStaticRouter, type AesirControllerOptions } from "../../src/aesir/routes"
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop() as () => Promise<void>
+    await fn().catch(() => undefined)
+  }
+})
+
+async function tmpDir(prefix = "aesir-routes-"): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix))
+  cleanups.push(async () => {
+    await rm(dir, { recursive: true, force: true })
+  })
+  return dir
+}
+
+async function writeFakeUi(dir: string): Promise<string> {
+  const ui = join(dir, "ui")
+  await mkdir(ui, { recursive: true })
+  await writeFile(join(ui, "index.html"), "<!doctype html><title>Aesir Test</title>hello-ui", "utf8")
+  await writeFile(join(ui, "app.js"), "console.log('aesir-app')", "utf8")
+  await writeFile(join(ui, "styles.css"), "body{color:#111}", "utf8")
+  await writeFile(join(ui, "graph.js"), "export const x=1", "utf8")
+  return ui
+}
+
+/** Fake GoG folder whose nwn2main.exe matches a custom known-binaries table. */
+async function writeFakeGame(dir: string): Promise<{ gameDir: string; knownBinariesPath: string }> {
+  const gameDir = join(dir, "game")
+  await mkdir(gameDir, { recursive: true })
+  const content = "fake-nwn2main-binary-content"
+  await writeFile(join(gameDir, "nwn2main.exe"), content, "utf8")
+  const hash = createHash("sha256").update(content).digest("hex")
+  const knownBinariesPath = join(dir, "known_binaries.json")
+  await writeFile(knownBinariesPath, JSON.stringify({ release: "test fixture", sha256: { "nwn2main.exe": hash } }, null, 2), "utf8")
+  return { gameDir, knownBinariesPath }
+}
+
+function jsonInit(body: unknown): RequestInit {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer harness-token" },
+    body: JSON.stringify(body),
+  }
+}
+
+/** Authenticated GET init for the fail-closed harness controller. */
+const authGet: RequestInit = { headers: { Authorization: "Bearer harness-token" } }
+
+interface Harness {
+  controller: AesirController
+  app: Hono
+  staticApp: Hono
+  dataDir: string
+  uiDir: string
+  workspace: string
+  shutdownCalls: { count: number }
+  giveupCalls: { count: number }
+}
+
+async function makeHarness(opts?: {
+  token?: string
+  coordFetch?: typeof fetch
+  runSetupFn?: NonNullable<AesirControllerOptions["runSetupFn"]>
+  providerFetch?: typeof fetch
+  withGame?: boolean
+}): Promise<Harness> {
+  // Default to a harness token so the fail-closed guard (P0-2) has an
+  // expected credential; requests present it via `jsonInit`/`authGet`
+  // below. An explicitly empty token (`token: ""`) is honoured so the
+  // fail-closed test can construct a tokenless controller.
+  const harnessToken = opts && "token" in opts ? (opts.token ?? "") : "harness-token"
+  const root = await tmpDir()
+  const dataDir = join(root, "data")
+  const workspace = join(root, "workspace")
+  await mkdir(workspace, { recursive: true })
+  const uiDir = await writeFakeUi(root)
+
+  let gameDir: string | undefined
+  let knownBinariesPath: string | undefined
+  if (opts?.withGame) {
+    const g = await writeFakeGame(root)
+    gameDir = g.gameDir
+    knownBinariesPath = g.knownBinariesPath
+  }
+
+  const shutdownCalls = { count: 0 }
+  const giveupCalls = { count: 0 }
+
+  // Minimal pool double that records giveup.
+  const pool = {
+    state: {
+      running: false,
+      phase: "paused" as "paused" | "running",
+      workers: [] as never[],
+      matches: 0,
+      bytes: 0,
+      assists: 0,
+      api_calls: 0,
+      attempts: 0,
+      caps: { max_api_calls_session: 200, max_matches_session: 50 },
+    },
+    async start(o: { workers: number; maxApiCallsSession: number; maxMatchesSession: number; providerId: string; modelId: string }) {
+      const workers = Array.from({ length: o.workers }, (_, i) => ({
+        index: i + 1,
+        agent_id: `test-${o.providerId}-${i + 1}`,
+        state: "idle" as const,
+        current: null,
+        session_id: null,
+      }))
+      this.state = {
+        ...this.state,
+        running: true,
+        phase: "running" as const,
+        workers: workers as never,
+        matches: 0,
+        bytes: 0,
+        assists: 0,
+        caps: { max_api_calls_session: o.maxApiCallsSession, max_matches_session: o.maxMatchesSession },
+      }
+      return this.state
+    },
+    async stop() {
+      this.state = { ...this.state, running: false, phase: "paused" as const }
+      return this.state
+    },
+    getState() {
+      return this.state
+    },
+    async giveupActive(_reason: string) {
+      giveupCalls.count += 1
+      this.state = { ...this.state, running: false, phase: "paused" as const }
+    },
+  }
+
+  const controller = new AesirController({
+    configStore: new AesirConfigStore({ dir: dataDir }),
+    pool: pool as never,
+    // P0-2 fail-closed guard: tests that exercise authenticated endpoints
+    // construct their controller with an explicit launcherToken (the
+    // harness default below), mirroring router.ts wiring.
+    launcherToken: harnessToken,
+    coordFetch: opts?.coordFetch,
+    providerFetch: opts?.providerFetch,
+    workspace,
+    uiDir,
+    coordClient: null,
+    onShutdown: () => {
+      shutdownCalls.count += 1
+    },
+    runSetupFn: opts?.runSetupFn,
+    verifyFn: knownBinariesPath
+      ? async (folder: string) => {
+          const { verifyGameFolder } = await import("../../src/aesir/gog_detect")
+          return verifyGameFolder(folder, knownBinariesPath)
+        }
+      : undefined,
+  })
+
+  if (gameDir) {
+    // Pre-seed a verified game so worker start's setup gate passes in tests
+    // that opt into a game fixture.
+    const { verifyGameFolder } = await import("../../src/aesir/gog_detect")
+    const verified = await verifyGameFolder(gameDir, knownBinariesPath)
+    // Drive it through the controller so setup.game is populated.
+    await controller.verifyGame(gameDir)
+    expect(verified.ok).toBe(true)
+  }
+
+  const app = createAesirRouter(controller)
+  const staticApp = createAesirStaticRouter(uiDir, opts?.token ? { token: opts.token } : {})
+  // Compose like a host would: aesir router first, static second.
+  const composed = new Hono()
+  composed.route("/aesir", app)
+  composed.route("/", staticApp)
+
+  return { controller, app: composed, staticApp, dataDir, uiDir, workspace, shutdownCalls, giveupCalls }
+}
+
+// ---------------------------------------------------------------------------
+// Health
+// ---------------------------------------------------------------------------
+
+describe("GET /aesir/health", () => {
+  test("returns ok/version/running/pid", async () => {
+    const h = await makeHarness()
+    const res = await h.app.request("/aesir/health")
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body.ok).toBe(true)
+    expect(typeof body.version).toBe("string")
+    expect(body.running).toBe(false)
+    expect(typeof body.pid).toBe("number")
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Config redaction round-trip
+// ---------------------------------------------------------------------------
+
+describe("config redaction round-trip", () => {
+  test("POST /aesir/config stores a key but never echoes it; GET stays redacted", async () => {
+    const h = await makeHarness()
+    const SECRET = "sk-meta-secret-key-1234abcd"
+
+    const post = await h.app.request(
+      "/aesir/config",
+      jsonInit({
+        default_model: { provider_id: "meta_ember", model_id: "muse-ember-1.1", variant: null },
+        api_key: SECRET,
+      }),
+    )
+    expect(post.status).toBe(200)
+    const postText = await post.text()
+    expect(postText).not.toContain(SECRET)
+    const postBody = JSON.parse(postText) as Record<string, unknown>
+    expect(postBody.provider_id).toBe("meta_ember")
+    expect(postBody.model_id).toBe("muse-ember-1.1")
+    expect(postBody.has_api_key).toBe(true)
+    // No nested shape may contain the raw key either.
+    expect(JSON.stringify(postBody)).not.toContain(SECRET)
+
+    const get = await h.app.request("/aesir/config", authGet)
+    expect(get.status).toBe(200)
+    const getText = await get.text()
+    expect(getText).not.toContain(SECRET)
+    const getBody = JSON.parse(getText) as Record<string, unknown>
+    expect(getBody.has_api_key).toBe(true)
+    const providers = getBody.providers as Record<string, Record<string, unknown>>
+    expect(providers.meta_ember?.has_api_key).toBe(true)
+    expect(providers.meta_ember?.configured).toBe(true)
+  })
+
+  test("provider switching preserves per-provider keys and models", async () => {
+    const h = await makeHarness()
+    const META = "sk-meta-secret-aaaa1111"
+    const ANTH = "sk-ant-secret-bbbb2222"
+
+    await h.app.request(
+      "/aesir/config",
+      jsonInit({ default_model: { provider_id: "meta_ember", model_id: "muse-ember-1.1", variant: null }, api_key: META }),
+    )
+    await h.app.request(
+      "/aesir/config",
+      jsonInit({ default_model: { provider_id: "anthropic", model_id: "claude-sonnet-4-5", variant: null }, api_key: ANTH }),
+    )
+
+    const anthropicView = (await (await h.app.request("/aesir/config", authGet)).json()) as Record<string, unknown>
+    expect(anthropicView.provider_id).toBe("anthropic")
+    expect(anthropicView.model_id).toBe("claude-sonnet-4-5")
+    expect(anthropicView.has_api_key).toBe(true)
+
+    // Switch back — remembered meta model + key must still be there.
+    await h.app.request(
+      "/aesir/config",
+      jsonInit({ default_model: { provider_id: "meta_ember", model_id: "muse-ember-1.1", variant: null } }),
+    )
+    const metaView = (await (await h.app.request("/aesir/config", authGet)).json()) as Record<string, unknown>
+    expect(metaView.provider_id).toBe("meta_ember")
+    const providers = metaView.providers as Record<string, Record<string, unknown>>
+    expect(providers.meta_ember?.has_api_key).toBe(true)
+    expect(providers.anthropic?.has_api_key).toBe(true)
+    expect(JSON.stringify(metaView)).not.toContain(META)
+    expect(JSON.stringify(metaView)).not.toContain(ANTH)
+
+    // And the providers list agrees.
+    const list = (await (await h.app.request("/aesir/providers", authGet)).json()) as { providers: Array<Record<string, unknown>> }
+    const meta = list.providers.find((p) => p.id === "meta_ember")!
+    const anth = list.providers.find((p) => p.id === "anthropic")!
+    expect(meta.connected).toBe(true)
+    expect(anth.connected).toBe(true)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Providers: Meta Ember preset has zero restrictions
+// ---------------------------------------------------------------------------
+
+describe("GET /aesir/providers — Meta Ember preset", () => {
+  test("meta_ember is first, default model muse-ember-1.1, zero restrictions", async () => {
+    const h = await makeHarness()
+    const res = await h.app.request("/aesir/providers", authGet)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { providers: Array<Record<string, unknown>>; selected: Record<string, unknown> }
+    const meta = body.providers[0]!
+    expect(meta.id).toBe("meta_ember")
+    expect(meta.provider_id).toBe("meta_ember")
+    expect(meta.default_model).toBe("muse-ember-1.1")
+    expect(meta.restrictions).toEqual([])
+    expect(meta.promotion).toBeNull()
+    expect(meta.base_url).toBe("https://api.meta.ai/v1")
+    const models = meta.models as Array<Record<string, unknown>>
+    expect(models.some((m) => m.id === "muse-ember-1.1")).toBe(true)
+    expect(body.selected.provider_id).toBe("meta_ember")
+    // No restriction-sounding truthy fields anywhere on the preset.
+    for (const [k, v] of Object.entries(meta)) {
+      if (/cutoff|promo|deadline|expir|auto.?stop|warning|timer/i.test(k)) {
+        expect(v === null || v === false || (Array.isArray(v) && v.length === 0)).toBe(true)
+      }
+    }
+    const serialized = JSON.stringify(meta)
+    expect(serialized).not.toContain("2025-")
+    expect(serialized).not.toContain("2026-")
+  })
+
+  test("every provider carries the UI fields (id/name/models/connected/custom)", async () => {
+    const h = await makeHarness()
+    const body = (await (await h.app.request("/aesir/providers", authGet)).json()) as { providers: Array<Record<string, unknown>> }
+    expect(body.providers.length).toBeGreaterThanOrEqual(8)
+    for (const p of body.providers) {
+      expect(typeof p.id).toBe("string")
+      expect(typeof p.name).toBe("string")
+      expect(Array.isArray(p.models)).toBe(true)
+      expect(typeof p.connected).toBe("boolean")
+      expect(p.custom).toBeDefined()
+    }
+    const custom = body.providers.find((p) => p.id === "custom")!
+    expect((custom.custom as Record<string, unknown>).base_url_editable).toBe(true)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Provider test (ephemeral key, mocked upstream)
+// ---------------------------------------------------------------------------
+
+describe("POST /aesir/providers/test", () => {
+  test("models probe success is reported with latency and never leaks the key", async () => {
+    let seenAuth: string | undefined
+    const providerFetch = (async (_url: string, init?: RequestInit) => {
+      seenAuth = (init?.headers as Record<string, string>)?.Authorization
+      return new Response(JSON.stringify({ data: [{ id: "a" }] }), { headers: { "content-type": "application/json" } })
+    }) as typeof fetch
+    const h = await makeHarness({ providerFetch })
+    const res = await h.app.request(
+      "/aesir/providers/test",
+      jsonInit({ provider_id: "meta_ember", model_id: "muse-ember-1.1", probe: "models", api_key: "sk-ephemeral-secret-9999" }),
+    )
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body.ok).toBe(true)
+    expect(body.probe_used).toBe("models")
+    expect(typeof body.latency_ms).toBe("number")
+    expect(JSON.stringify(body)).not.toContain("sk-ephemeral-secret-9999")
+    expect(seenAuth).toBe("Bearer sk-ephemeral-secret-9999")
+    // Ephemeral key must NOT be persisted by the test endpoint.
+    const cfg = (await (await h.app.request("/aesir/config", authGet)).json()) as Record<string, unknown>
+    expect(cfg.has_api_key).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// GoG verify
+// ---------------------------------------------------------------------------
+
+describe("GoG verify", () => {
+  test("POST /aesir/gog/verify + /aesir/setup/browse-game verify a real folder", async () => {
+    const h = await makeHarness({ withGame: true })
+    const root = await tmpDir()
+    const { gameDir } = await writeFakeGame(root)
+    // The harness verifyFn is bound to its own fixture table; verify the
+    // harness game dir through both route spellings.
+    const expectedDir = (h.controller.getStatus().setup.game?.folder ?? "") as string
+    expect(expectedDir).toContain("game")
+
+    for (const path of ["/aesir/gog/verify", "/aesir/setup/browse-game"]) {
+      const res = await h.app.request(path, jsonInit({ folder: expectedDir }))
+      expect(res.status).toBe(200)
+      const body = (await res.json()) as Record<string, unknown>
+      expect(body.ok).toBe(true)
+      expect(body.folder).toBe(expectedDir)
+      expect((body.verified_files as Record<string, unknown>)["nwn2main.exe"]).toBeDefined()
+      void gameDir
+    }
+  })
+
+  test("missing folder -> 400; nonexistent folder -> ok:false with message", async () => {
+    const h = await makeHarness()
+    const missing = await h.app.request("/aesir/gog/verify", jsonInit({}))
+    expect(missing.status).toBe(400)
+
+    const res = await h.app.request("/aesir/gog/verify", jsonInit({ folder: "/definitely/not/here-aesir-test" }))
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body.ok).toBe(false)
+    expect(typeof body.message).toBe("string")
+  })
+
+  test("GET /aesir/gog/detect returns candidates + found shape", async () => {
+    const h = await makeHarness()
+    const res = await h.app.request("/aesir/gog/detect", authGet)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body.ok).toBe(true)
+    expect(Array.isArray(body.candidates)).toBe(true)
+    expect("found" in body).toBe(true)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Static assets & traversal
+// ---------------------------------------------------------------------------
+
+describe("static asset serving", () => {
+  test("serves /, app.js, styles.css, graph.js with correct content types", async () => {
+    const h = await makeHarness()
+    const auth = { headers: { Authorization: "Bearer harness-token" } }
+    const root = await h.app.request("/", auth)
+    expect(root.status).toBe(200)
+    expect(root.headers.get("content-type")).toContain("text/html")
+    expect(await root.text()).toContain("hello-ui")
+
+    const js = await h.app.request("/app.js", auth)
+    expect(js.status).toBe(200)
+    expect(js.headers.get("content-type")).toContain("javascript")
+    expect(await js.text()).toContain("aesir-app")
+
+    const css = await h.app.request("/styles.css", auth)
+    expect(css.status).toBe(200)
+    expect(css.headers.get("content-type")).toContain("text/css")
+
+    const graph = await h.app.request("/graph.js", auth)
+    expect(graph.status).toBe(200)
+  })
+
+  test("path traversal is blocked (403/404, never serves parent files)", async () => {
+    const h = await makeHarness()
+    const auth = { headers: { Authorization: "Bearer harness-token" } }
+    for (const p of ["/../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/subdir/../../secret.txt"]) {
+      const res = await h.app.request(p, auth)
+      expect([403, 404]).toContain(res.status)
+      const text = await res.text()
+      expect(text).not.toContain("hello-ui")
+    }
+  })
+
+  test("/aesir/* and /api/* are not swallowed by the static router", async () => {
+    const h = await makeHarness()
+    const health = await h.app.request("/aesir/health")
+    expect(health.status).toBe(200)
+    const apiMiss = await h.app.request("/api/v1/progress")
+    // Static router must delegate (404 from the composed app), not serve HTML.
+    expect(apiMiss.status).toBe(404)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// SSE snapshot stream
+// ---------------------------------------------------------------------------
+
+describe("GET /aesir/events (SSE)", () => {
+  test("streams an initial snapshot event with the full status shape", async () => {
+    const h = await makeHarness()
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 1500)
+    const res = await h.app.request("/aesir/events", {
+      signal: controller.signal,
+      headers: { Authorization: "Bearer harness-token", "Accept-Encoding": "identity" },
+    })
+    expect(res.status).toBe(200)
+    expect(res.headers.get("content-type")).toContain("text/event-stream")
+
+    const reader = res.body!.getReader()
+    const decoder = new TextDecoder()
+    let buf = ""
+    const deadline = Date.now() + 1400
+    while (Date.now() < deadline && !buf.includes("snapshot")) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+    }
+    clearTimeout(timer)
+    controller.abort()
+    await reader.cancel().catch(() => undefined)
+
+    expect(buf).toContain("snapshot")
+    expect(buf).toContain('"kind":"snapshot"')
+    // Snapshot status carries setup/pairing/account/pool/identity keys.
+    expect(buf).toContain('"setup"')
+    expect(buf).toContain('"pairing"')
+    expect(buf).toContain('"pool"')
+    expect(buf).toContain('"identity"')
+    const parsed = JSON.parse(buf.split("\n").find((l) => l.startsWith("data:"))!.slice(5).trim()) as Record<string, unknown>
+    expect(parsed.kind).toBe("snapshot")
+    expect(typeof parsed.id).toBe("string")
+    expect(typeof parsed.ts).toBe("number")
+  })
+
+  test("hub.publish reaches live subscribers with typed kinds", async () => {
+    const h = await makeHarness()
+    const seen: string[] = []
+    const unsub = h.controller.hub.subscribe((e) => seen.push(e.kind))
+    h.controller.hub.publish({ kind: "info", message: "hello" })
+    h.controller.hub.publish({ kind: "status", state: "running", message: "go" })
+    unsub()
+    expect(seen).toEqual(["info", "status"])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Setup run + status
+// ---------------------------------------------------------------------------
+
+describe("setup run/status", () => {
+  test("POST /aesir/setup/run starts setup and GET /aesir/setup/status reflects progress then done", async () => {
+    let progressSeen = false
+    const h = await makeHarness({
+      runSetupFn: async (_gameDir, onProgress) => {
+        progressSeen = true
+        onProgress({ percent: 50, stage: "downloading-kit", message: "Downloading…" })
+        onProgress({ percent: 100, stage: "done", message: "Kit ready" })
+      },
+    })
+    const res = await h.app.request("/aesir/setup/run", jsonInit({}))
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body.started).toBe(true)
+
+    // Poll status until the fake runner completes (it runs in background).
+    let status: Record<string, unknown> | null = null
+    for (let i = 0; i < 50; i++) {
+      const r = await h.app.request("/aesir/setup/status", authGet)
+      status = (await r.json()) as Record<string, unknown>
+      if (status.stage === "done" || status.stage === "failed") break
+      await Bun.sleep(20)
+    }
+    expect(progressSeen).toBe(true)
+    expect(status!.stage).toBe("done")
+    // Alias endpoint also works.
+    const alias = await h.app.request("/aesir/setup", jsonInit({}))
+    expect(alias.status).toBe(200)
+  })
+
+  test("setup events are published to the hub (setup_progress/setup_done)", async () => {
+    const kinds: string[] = []
+    const h = await makeHarness({
+      runSetupFn: async (_g, onProgress) => {
+        onProgress({ percent: 10, stage: "downloading-kit", message: "working" })
+      },
+    })
+    const unsub = h.controller.hub.subscribe((e) => kinds.push(e.kind))
+    await h.app.request("/aesir/setup/run", jsonInit({}))
+    for (let i = 0; i < 50 && !kinds.includes("setup_done"); i++) await Bun.sleep(20)
+    unsub()
+    expect(kinds).toContain("setup_progress")
+    expect(kinds).toContain("setup_done")
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Worker start/stop + status aliases
+// ---------------------------------------------------------------------------
+
+describe("worker start/stop", () => {
+  test("start requires setup (409 mentioning setup) before game+kit are ready", async () => {
+    const h = await makeHarness()
+    const res = await h.app.request(
+      "/aesir/worker/start",
+      jsonInit({ workers: 1, max_api_calls_session: 200, max_matches_session: 50, provider_id: "meta_ember", model_id: "muse-ember-1.1" }),
+    )
+    expect(res.status).toBe(409)
+    const body = (await res.json()) as { error: { message: string } }
+    expect(body.error.message.toLowerCase()).toContain("setup")
+  })
+
+  test("start succeeds after setup; second start 409s; stop pauses; status aliases agree", async () => {
+    const h2 = await makeHarness({
+      withGame: true,
+      runSetupFn: async (_g, onProgress) => {
+        onProgress({ percent: 100, stage: "done", message: "ready" })
+      },
+    })
+    await h2.app.request("/aesir/setup/run", jsonInit({}))
+    for (let i = 0; i < 50; i++) {
+      const st = (await (await h2.app.request("/aesir/setup/status", authGet)).json()) as Record<string, unknown>
+      if (st.stage === "done") break
+      await Bun.sleep(20)
+    }
+    // Game verified + fake setup done -> start must succeed outright.
+    const start = await h2.app.request(
+      "/aesir/worker/start",
+      jsonInit({ workers: 2, max_api_calls_session: 200, max_matches_session: 50, provider_id: "meta_ember", model_id: "muse-ember-1.1" }),
+    )
+    expect(start.status).toBe(200)
+    const body = (await start.json()) as Record<string, unknown>
+    expect(body.ok).toBe(true)
+    const again = await h2.app.request("/aesir/worker/start", jsonInit({ workers: 1 }))
+    expect(again.status).toBe(409)
+
+    const statusBody = (await (await h2.app.request("/aesir/status", authGet)).json()) as Record<string, unknown>
+    const pool = statusBody.pool as Record<string, unknown>
+    expect(pool.running).toBe(true)
+    expect((statusBody.identity as Record<string, unknown>).provider_id).toBe("meta_ember")
+
+    const alias = await h2.app.request("/aesir/start", jsonInit({ workers: 1 }))
+    expect(alias.status).toBe(409)
+
+    const stop = await h2.app.request("/aesir/worker/stop", jsonInit({}))
+    expect(stop.status).toBe(200)
+    const after = (await (await h2.app.request("/aesir/worker/status", authGet)).json()) as Record<string, unknown>
+    expect((after.pool as Record<string, unknown>).running).toBe(false)
+    const stopAlias = await h2.app.request("/aesir/stop", jsonInit({}))
+    expect(stopAlias.status).toBe(200)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Graceful shutdown
+// ---------------------------------------------------------------------------
+
+describe("POST /aesir/shutdown", () => {
+  test("gives up active claims and invokes onShutdown exactly once", async () => {
+    const h = await makeHarness({ withGame: true })
+    await h.app.request("/aesir/setup/run", jsonInit({}))
+    // Best-effort start (may 409 if kit gate not satisfied in this harness).
+    await h.app.request("/aesir/worker/start", jsonInit({ workers: 1, provider_id: "meta_ember", model_id: "muse-ember-1.1" }))
+
+    const before = h.giveupCalls.count
+    const res = await h.app.request("/aesir/shutdown", jsonInit({}))
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body.ok).toBe(true)
+    expect(body.shutting_down).toBe(true)
+    if (h.controller.running) {
+      // Pool was running: giveup must have fired at least once.
+      expect(h.giveupCalls.count).toBeGreaterThan(before)
+    }
+    expect(h.shutdownCalls.count).toBe(1)
+    // Second call is a no-op (idempotent) — callback not fired again.
+    await h.app.request("/aesir/shutdown", jsonInit({}))
+    expect(h.shutdownCalls.count).toBe(1)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Progress proxy + cached fallback
+// ---------------------------------------------------------------------------
+
+describe("GET /aesir/progress", () => {
+  test("proxies coordinator progress; falls back to cached zeros on failure", async () => {
+    const coordFetch = (async (url: string | URL | Request) => {
+      const href = typeof url === "string" ? url : url instanceof URL ? url.href : url.url
+      if (href.includes("/api/v1/progress")) {
+        return new Response(
+          JSON.stringify({ functions_matched: 10, functions_total: 100, bytes_matched: 500, bytes_total: 5000, active_helpers: 7 }),
+          { headers: { "content-type": "application/json" } },
+        )
+      }
+      return new Response("{}", { headers: { "content-type": "application/json" } })
+    }) as typeof fetch
+    const h = await makeHarness({ coordFetch: coordFetch as never })
+    // Force the controller to use a real CoordClient over the fake fetch.
+    const { CoordClient } = await import("../../src/aesir/coord_client")
+    h.controller.setCoordClient(
+      new CoordClient({
+        baseUrl: "https://coord.example",
+        fetchImpl: coordFetch,
+      }),
+    )
+    const okRes = await h.app.request("/aesir/progress", authGet)
+    expect(okRes.status).toBe(200)
+    const okBody = (await okRes.json()) as Record<string, unknown>
+    expect(okBody.functions_matched).toBe(10)
+    expect(okBody.active_helpers).toBe(7)
+
+    // Now the coordinator dies — expect graceful cached fallback, still 200.
+    h.controller.setCoordClient(
+      new CoordClient({
+        baseUrl: "https://coord.example",
+        fetchImpl: (async () => {
+          throw new Error("ECONNREFUSED")
+        }) as unknown as typeof fetch,
+      }),
+    )
+    const fbRes = await h.app.request("/aesir/progress", authGet)
+    expect(fbRes.status).toBe(200)
+    const fbBody = (await fbRes.json()) as Record<string, unknown>
+    expect(fbBody.cached).toBe(true)
+    expect(fbBody.functions_matched).toBe(10)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Pairing routes (no network: cancel/status only, plus manual key)
+// ---------------------------------------------------------------------------
+
+describe("pairing routes", () => {
+  test("GET /aesir/pair/status and POST cancel return idle shapes without network", async () => {
+    const h = await makeHarness()
+    const status = await h.app.request("/aesir/pair/status", authGet)
+    expect(status.status).toBe(200)
+    const body = (await status.json()) as Record<string, unknown>
+    expect(body.state).toBe("idle")
+
+    const cancel = await h.app.request("/aesir/pair/cancel", jsonInit({}))
+    expect(cancel.status).toBe(200)
+    const cancelBody = (await cancel.json()) as Record<string, unknown>
+    expect(cancelBody.ok).toBe(true)
+    expect(cancelBody.state).toBe("idle")
+
+    const alias = await h.app.request("/aesir/setup/pair/cancel", jsonInit({}))
+    expect(alias.status).toBe(200)
+  })
+
+  test("POST /aesir/setup/key saves the manual key (redacted reply, no echo)", async () => {
+    const h = await makeHarness()
+    const KEY = "ak_manual-secret-key-4242"
+    const res = await h.app.request("/aesir/setup/key", jsonInit({ api_key: KEY }))
+    expect(res.status).toBe(200)
+    const text = await res.text()
+    expect(text).not.toContain(KEY)
+    const body = JSON.parse(text) as Record<string, unknown>
+    expect(body.ok).toBe(true)
+    const cfg = (await (await h.app.request("/aesir/config", authGet)).json()) as Record<string, unknown>
+    expect(cfg.has_aesir_key).toBe(true)
+    expect(JSON.stringify(cfg)).not.toContain(KEY)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Launcher token guard
+// ---------------------------------------------------------------------------
+
+describe("launcher token guard", () => {
+  test("requests without a token are rejected when AESIR_LAUNCHER_TOKEN is set", async () => {
+    const token = "test-launcher-token-xyz"
+    const h = await makeHarness({ token })
+    process.env.AESIR_LAUNCHER_TOKEN = token
+    try {
+      const denied = await h.app.request("/aesir/config", authGet)
+      expect(denied.status).toBe(401)
+
+      const bearer = await h.app.request("/aesir/config", { headers: { Authorization: `Bearer ${token}` } })
+      expect(bearer.status).toBe(200)
+
+      const header = await h.app.request("/aesir/config", { headers: { "X-Aesir-Token": token } })
+      expect(header.status).toBe(200)
+
+      // AUTH-02: ?token= in the URL is NOT accepted anymore.
+      const query = await h.app.request(`/aesir/config?token=${token}`)
+      expect(query.status).toBe(401)
+
+      // Health stays public (launcher readiness probe).
+      const health = await h.app.request("/aesir/health")
+      expect(health.status).toBe(200)
+    } finally {
+      delete process.env.AESIR_LAUNCHER_TOKEN
+    }
+  })
+
+  test("fails closed (401) when no token is configured at all", async () => {
+    // P0-2: the Hono guard must deny, never wave through, when the expected
+    // token is empty. (Standalone mode mints a per-run token in production;
+    // an empty expected token here is the misconfigured-host case.)
+    delete process.env.AESIR_LAUNCHER_TOKEN
+    // Explicit empty token overrides the harness default.
+    const h = await makeHarness({ token: "" })
+    const denied = await h.app.request("/aesir/config")
+    expect(denied.status).toBe(401)
+    const deniedAuthed = await h.app.request("/aesir/config", authGet)
+    expect(deniedAuthed.status).toBe(401)
+    const health = await h.app.request("/aesir/health")
+    expect(health.status).toBe(200)
+  })
+
+  test("initial / load with ?token= sets a SameSite=Strict HttpOnly cookie (standalone bootstrap)", async () => {
+    // The Hono-layer static router keeps its bootstrap for standalone hosts;
+    // the LIVE cookie minting happens in router.ts (authorized navigation).
+    // Here we pin the Hono contract: a valid ?token= on `/` sets the cookie.
+    const token = "cookie-token-abc"
+    const h = await makeHarness({ token })
+    process.env.AESIR_LAUNCHER_TOKEN = token
+    try {
+      const res = await h.app.request(`/?token=${token}`)
+      expect(res.status).toBe(200)
+      const cookie = res.headers.get("set-cookie") ?? ""
+      expect(cookie).toContain("aesir_launcher_token")
+      expect(cookie).toContain("HttpOnly")
+      expect(cookie).toContain("SameSite=Strict")
+      // Cookie alone authenticates subsequent same-origin requests.
+      const authed = await h.app.request("/aesir/config", {
+        headers: { Cookie: `aesir_launcher_token=${encodeURIComponent(token)}` },
+      })
+      expect(authed.status).toBe(200)
+    } finally {
+      delete process.env.AESIR_LAUNCHER_TOKEN
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Status snapshot shape (UI renderSnapshot contract)
+// ---------------------------------------------------------------------------
+
+describe("GET /aesir/status snapshot shape", () => {
+  test("carries setup/pairing/account/pool/identity with UI-expected fields", async () => {
+    const h = await makeHarness()
+    const res = await h.app.request("/aesir/status", authGet)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    for (const key of ["setup", "pairing", "account", "pool", "identity"]) {
+      expect(key in body).toBe(true)
+    }
+    const setup = body.setup as Record<string, unknown>
+    expect(typeof setup.stage).toBe("string")
+    expect(typeof setup.pct).toBe("number")
+    expect(typeof setup.message).toBe("string")
+    expect("toolchain_ok" in setup).toBe(true)
+    expect("game" in setup).toBe(true)
+    const pairing = body.pairing as Record<string, unknown>
+    expect(typeof pairing.state).toBe("string")
+    const pool = body.pool as Record<string, unknown>
+    expect(typeof pool.running).toBe("boolean")
+    expect(typeof pool.phase).toBe("string")
+    expect(pool.caps).toBeDefined()
+    expect(body.identity).toBeNull()
+  })
+})

@@ -1,0 +1,501 @@
+/**
+ * Zero-dependency `fetch`-based Project Aesir coordinator REST client.
+ *
+ * Port of `coord_client.py:29-216` per docs/aesir/03_hybrid_loop_spec.md
+ * section 4.4. Single choke-point `_request` enforces: 4 MiB response cap,
+ * HTML-login-page detection, timeouts (AbortSignal + timer), secret
+ * redaction on every surfaced string, and `CoordError{status, code, payload}`
+ * with the coordinator's code parsed out of its error envelope.
+ */
+
+import { createHash, randomUUID } from "node:crypto"
+import { redactSecret } from "./providers"
+import type {
+  AttemptRequest,
+  ClaimRequest,
+  CoordAttemptResponse,
+  CoordBand,
+  CoordClaimResponse,
+  CoordErrorPayload,
+  CoordGiveupResponse,
+  CoordListBandsResponse,
+  CoordListUnitsResponse,
+  CoordProgress,
+  CoordSaveDraftResponse,
+  CoordStartHereResponse,
+  CoordStatus,
+  CoordSubmitResponse,
+  CoordUnit,
+  DeviceStart,
+  DeviceTokenResponse,
+  GiveupRequest,
+  KitManifest,
+  ListUnitsRequest,
+  SaveDraftRequest,
+  SessionCaps,
+  SubmitRequest,
+} from "./types"
+
+export const DEFAULT_BASE_URL = "https://nwn2.dnd35tools.top"
+
+/** Mirrors `MAX_COORD_RESPONSE_BYTES` in the kit spec. */
+export const MAX_COORD_RESPONSE_BYTES = 4 * 1024 * 1024
+
+const DEFAULT_TIMEOUT_MS = 30_000
+const GIVEUP_TIMEOUT_MS = 6_000
+
+/** Redact coordinator keys and provider keys from any surfaced string. */
+export function scrubSecrets(input: string, secrets: string[] = []): string {
+  let out = input
+  for (const secret of secrets) {
+    if (secret) out = out.split(secret).join("***")
+  }
+  // Shared pattern set with providers.ts / routes.ts / app.js (SECRET-01):
+  // LLM_, oc_sk_, sk-ant-, sk-or-v1-, sk-, AIza, ak_, Bearer ..., token=, ...
+  // redactSecret emits "[REDACTED]"; keep "Bearer ***" for Bearer so existing
+  // callers/tests that match that spelling keep working.
+  out = redactSecret(out).replace(/\bBearer \[REDACTED\]/g, "Bearer ***")
+  return out
+}
+
+/** Port of the Python `_scrub`: known secrets + `ak_…` + provider-key regexes. */
+export const scrub = scrubSecrets
+
+function extractErrorCode(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== "object") return undefined
+  const p = payload as CoordErrorPayload
+  if (typeof p.error === "string" && p.error) return p.error
+  if (p.error && typeof p.error === "object" && typeof p.error.code === "string" && p.error.code) {
+    return p.error.code
+  }
+  return p.error_code ?? p.code ?? undefined
+}
+
+function extractErrorMessage(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== "object") return undefined
+  const p = payload as CoordErrorPayload
+  if (p.error && typeof p.error === "object" && typeof p.error.message === "string" && p.error.message) {
+    return p.error.message
+  }
+  return p.message ?? p.detail ?? undefined
+}
+
+export class CoordError extends Error {
+  readonly status: number | null
+  readonly code: string | undefined
+  readonly payload: unknown
+
+  constructor(init: { status: number | null; code?: string; payload?: unknown; message?: string }) {
+    const message = init.message ?? extractErrorMessage(init.payload) ?? extractErrorCode(init.payload)
+    super(message ? `coordinator ${init.status ?? "network"}: ${message}` : `coordinator ${init.status ?? "network"}`)
+    this.name = "CoordError"
+    this.status = init.status
+    this.code = init.code ?? extractErrorCode(init.payload)
+    this.payload = init.payload
+  }
+}
+
+function sha256Hex(input: string): string {
+  return createHash("sha256").update(input, "utf8").digest("hex")
+}
+
+function idempotencyKeyFor(prefix: string, parts: string[]): string {
+  return sha256Hex([prefix, ...parts].join("|"))
+}
+
+export interface CoordClientOptions {
+  baseUrl?: string
+  /** Coordinator `ak_…` bearer key. Omit for unauthenticated endpoints. */
+  apiKey?: string
+  /** Injectable for tests; defaults to the global `fetch`. */
+  fetchImpl?: typeof fetch
+  /** Per-request timeout in ms (default 30_000; giveup defaults to 6_000). */
+  timeoutMs?: number
+  /** Extra known secrets to redact from errors (the apiKey is always included). */
+  secrets?: string[]
+  /** Max response body bytes enforced before JSON parsing (default 4 MiB). */
+  maxResponseBytes?: number
+}
+
+interface RequestSpec {
+  auth: boolean
+  idempotencyKey?: string
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
+export class CoordClient {
+  readonly baseUrl: string
+  private readonly apiKey: string | undefined
+  private readonly fetchImpl: typeof fetch
+  private readonly timeoutMs: number
+  private readonly secrets: string[]
+  private readonly maxResponseBytes: number
+
+  constructor(options: CoordClientOptions = {}) {
+    this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "")
+    this.apiKey = options.apiKey
+    this.fetchImpl = options.fetchImpl ?? fetch
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    this.maxResponseBytes = options.maxResponseBytes ?? MAX_COORD_RESPONSE_BYTES
+    this.secrets = [
+      ...(options.apiKey ? [options.apiKey] : []),
+      ...(options.secrets ?? []).filter((s) => typeof s === "string" && s.length > 0),
+    ]
+  }
+
+  /** Return a sibling client presenting `key` instead of the configured one. */
+  withKey(key: string): CoordClient {
+    return new CoordClient({
+      baseUrl: this.baseUrl,
+      apiKey: key,
+      fetchImpl: this.fetchImpl,
+      timeoutMs: this.timeoutMs,
+      secrets: this.secrets,
+      maxResponseBytes: this.maxResponseBytes,
+    })
+  }
+
+  private scrub(text: string): string {
+    return scrubSecrets(text, this.secrets)
+  }
+
+  /** Stream the body with the byte cap enforced as bytes arrive (KIT-02). */
+  private async readBodyCapped(response: Response): Promise<string> {
+    const body = (response as Response).body as ReadableStream<Uint8Array> | null
+    if (body && typeof body.getReader === "function") {
+      const reader = body.getReader()
+      const chunks: Uint8Array[] = []
+      let total = 0
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        total += value.length
+        if (total > this.maxResponseBytes) {
+          try {
+            await reader.cancel()
+          } catch {
+            /* ignore */
+          }
+          throw new CoordError({
+            status: response.status,
+            code: "response_too_large",
+            message: this.scrub(`coordinator response exceeds ${this.maxResponseBytes} bytes`),
+          })
+        }
+        chunks.push(value)
+      }
+      return new TextDecoder().decode(Buffer.concat(chunks.map((c) => Buffer.from(c))))
+    }
+    const buf = await response.arrayBuffer()
+    if (buf.byteLength > this.maxResponseBytes) {
+      throw new CoordError({
+        status: response.status,
+        code: "response_too_large",
+        message: this.scrub(`coordinator response exceeds ${this.maxResponseBytes} bytes`),
+      })
+    }
+    return new TextDecoder().decode(buf)
+  }
+
+  private async request<T>(
+    method: "GET" | "POST",
+    path: string,
+    body: unknown,
+    spec: RequestSpec,
+  ): Promise<T> {
+    const url = `${this.baseUrl}${path}`
+    const headers: Record<string, string> = { Accept: "application/json" }
+    if (body !== undefined) headers["Content-Type"] = "application/json"
+    if (spec.auth) {
+      if (!this.apiKey) throw new CoordError({ status: null, code: "missing_api_key", message: "coordinator API key is not configured" })
+      headers.Authorization = `Bearer ${this.apiKey}`
+    }
+    if (spec.idempotencyKey) headers["Idempotency-Key"] = spec.idempotencyKey
+
+    const timeoutMs = spec.timeoutMs ?? this.timeoutMs
+    const controller = new AbortController()
+    const callerSignal = spec.signal
+    const onCallerAbort = () => controller.abort(callerSignal?.reason)
+    if (callerSignal) {
+      if (callerSignal.aborted) controller.abort(callerSignal.reason)
+      else callerSignal.addEventListener("abort", onCallerAbort, { once: true })
+    }
+    const timer = setTimeout(() => controller.abort(new Error(`timed out after ${timeoutMs}ms`)), timeoutMs)
+
+    // The timer stays armed through body consumption (KIT-02): a slow-drip
+    // coordinator cannot hang the caller past `timeoutMs` waiting for bytes.
+    // The body is streamed and the byte cap enforced incrementally, never
+    // buffered whole first.
+    let response: Response
+    let text: string
+    try {
+      response = await this.fetchImpl(url, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
+      })
+      text = await this.readBodyCapped(response)
+    } catch (cause) {
+      const abortedByCaller = callerSignal?.aborted === true
+      const abortedByTimeout = !abortedByCaller && controller.signal.aborted
+      if (abortedByCaller) {
+        const reason = callerSignal?.reason
+        if (reason instanceof Error) throw reason
+        throw new CoordError({ status: null, code: "aborted", message: "request aborted" })
+      }
+      if (cause instanceof CoordError) throw cause
+      const detail = cause instanceof Error ? cause.message : String(cause)
+      throw new CoordError({
+        status: null,
+        code: abortedByTimeout ? "timeout" : "network_error",
+        message: this.scrub(`coordinator request failed (${method} ${path}): ${detail}`),
+      })
+    } finally {
+      clearTimeout(timer)
+      if (callerSignal) callerSignal.removeEventListener("abort", onCallerAbort)
+    }
+
+    const contentType = response.headers.get("content-type") ?? ""
+    const looksHtml = /^\s*<!doctype html/i.test(text) || /^\s*<html[\s>]/i.test(text)
+    if (looksHtml || (!response.ok && text.trim() === "" && /text\/html/i.test(contentType))) {
+      throw new CoordError({
+        status: response.status,
+        code: "html_response",
+        message: this.scrub(
+          `coordinator returned an HTML page instead of JSON (${response.status} ${method} ${path}); check the base URL or sign-in state`,
+        ),
+        payload: text.slice(0, 200),
+      })
+    }
+
+    let payload: unknown
+    if (text.trim() === "") {
+      payload = {}
+    } else {
+      try {
+        payload = JSON.parse(text)
+      } catch {
+        throw new CoordError({
+          status: response.status,
+          code: "invalid_json",
+          message: this.scrub(`coordinator returned non-JSON (${response.status} ${method} ${path})`),
+          payload: text.slice(0, 200),
+        })
+      }
+    }
+
+    if (!response.ok) {
+      const message = extractErrorMessage(payload)
+      const code = extractErrorCode(payload)
+      throw new CoordError({
+        status: response.status,
+        code,
+        payload,
+        message: this.scrub(message ?? code ?? `coordinator error ${response.status} (${method} ${path})`),
+      })
+    }
+
+    return payload as T
+  }
+
+  // -- Unauthenticated -------------------------------------------------------
+
+  /** `GET /api/v1/progress` -- landing-page stats. */
+  fetchProgress(options: { signal?: AbortSignal } = {}): Promise<CoordProgress> {
+    return this.request("GET", "/api/v1/progress", undefined, { auth: false, signal: options.signal })
+  }
+
+  /** `GET /api/v1/kit/latest` -- kit manifest (section 3.2). */
+  fetchKitLatest(options: { signal?: AbortSignal } = {}): Promise<KitManifest> {
+    return this.request("GET", "/api/v1/kit/latest", undefined, { auth: false, signal: options.signal })
+  }
+
+  /** `POST /api/v1/device/code` {} -- start GitHub device-code pairing. */
+  startDevicePairing(options: { signal?: AbortSignal } = {}): Promise<DeviceStart> {
+    return this.request("POST", "/api/v1/device/code", {}, { auth: false, signal: options.signal })
+  }
+
+  /** `POST /api/v1/device/token` -- poll for the pairing token. */
+  pollDeviceToken(
+    deviceCode: string,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<DeviceTokenResponse> {
+    return this.request(
+      "POST",
+      "/api/v1/device/token",
+      { device_code: deviceCode },
+      { auth: false, signal: options.signal },
+    )
+  }
+
+  // -- Authenticated ---------------------------------------------------------
+
+  /** `POST /api/v1/start_here` -- capability attestation per agent id. */
+  startHere(caps: SessionCaps, options: { signal?: AbortSignal } = {}): Promise<CoordStartHereResponse> {
+    return this.request("POST", "/api/v1/start_here", caps, { auth: true, signal: options.signal })
+  }
+
+  /** `POST /api/v1/status` -- account snapshot; never rate-limited. */
+  status(options: { signal?: AbortSignal } = {}): Promise<CoordStatus> {
+    return this.request("POST", "/api/v1/status", {}, { auth: true, signal: options.signal })
+  }
+
+  /** `POST /api/v1/list_bands` -- open size bands for this agent. */
+  async listBands(agentId: string, options: { signal?: AbortSignal } = {}): Promise<CoordBand[]> {
+    const payload = await this.request<CoordListBandsResponse>("POST", "/api/v1/list_bands", { agent_id: agentId }, {
+      auth: true,
+      signal: options.signal,
+    })
+    return Array.isArray(payload.bands) ? payload.bands : []
+  }
+
+  /** `POST /api/v1/list_units` -- candidate units; never rate-limited. */
+  async listUnits(request: ListUnitsRequest): Promise<CoordUnit[]> {
+    const { signal, timeoutMs: _timeoutMs, ...rest } = request
+    const body: Record<string, unknown> = { ...rest }
+    if (request.sizeBand !== undefined && body.size_band === undefined) body.size_band = request.sizeBand
+    if (request.toolchainId !== undefined && body.toolchain_id === undefined) body.toolchain_id = request.toolchainId
+    delete body.sizeBand
+    delete body.toolchainId
+    const payload = await this.request<CoordListUnitsResponse>("POST", "/api/v1/list_units", body, {
+      auth: true,
+      signal,
+    })
+    return Array.isArray(payload.units) ? payload.units : []
+  }
+
+  /**
+   * `POST /api/v1/claim` -- claim a unit (or a band). A fresh UUID
+   * idempotency key is generated per attempt when none is supplied, matching
+   * the Python worker's retry-safe claim pattern.
+   */
+  claim(request: ClaimRequest): Promise<CoordClaimResponse> {
+    const { signal, timeoutMs, idempotencyKey, agentId, ...rest } = request
+    const body: Record<string, unknown> = { agent_id: request.agent_id ?? agentId, ...rest }
+    if (request.sizeBand !== undefined && body.size_band === undefined) body.size_band = request.sizeBand
+    if (request.excludeUnits !== undefined && body.exclude_units === undefined) body.exclude_units = request.excludeUnits
+    delete body.sizeBand
+    delete body.excludeUnits
+    return this.request("POST", "/api/v1/claim", body, {
+      auth: true,
+      signal,
+      timeoutMs,
+      idempotencyKey: idempotencyKey ?? randomUUID(),
+    })
+  }
+
+  /** `POST /api/v1/attempt` -- report checker progress for a claimed unit. */
+  attempt(request: AttemptRequest): Promise<CoordAttemptResponse> {
+    const { signal, timeoutMs, idempotencyKey, agentId, verdictSha256, sourceHash, matchPct, diffBytes, ...rest } = request
+    const agent_id = request.agent_id ?? agentId
+    const key =
+      idempotencyKey ??
+      idempotencyKeyFor("attempt", [
+        request.binary,
+        request.unit,
+        agent_id,
+        verdictSha256 ?? request.verdict_sha256 ?? "",
+        sourceHash ?? request.source_sha256 ?? "",
+      ])
+    const body: Record<string, unknown> = { agent_id, ...rest }
+    if (verdictSha256 !== undefined && body.verdict_sha256 === undefined) body.verdict_sha256 = verdictSha256
+    if (sourceHash !== undefined && body.source_sha256 === undefined) body.source_sha256 = sourceHash
+    if (matchPct !== undefined && body.match_pct === undefined) body.match_pct = matchPct
+    if (diffBytes !== undefined && body.diff_bytes === undefined) body.diff_bytes = diffBytes
+    return this.request("POST", "/api/v1/attempt", body, { auth: true, signal, timeoutMs, idempotencyKey: key })
+  }
+
+  /** `POST /api/v1/submit` -- submit a byte-exact reconstruction. */
+  submit(request: SubmitRequest): Promise<CoordSubmitResponse> {
+    const { signal, timeoutMs, idempotencyKey, agentId, sourceCode, modelName, harnessName, sourceHash, ...rest } = request
+    const agent_id = request.agent_id ?? agentId
+    const source = request.source ?? sourceCode ?? request.source_code ?? ""
+    const key =
+      idempotencyKey ??
+      idempotencyKeyFor("submit", [request.binary, request.unit, agent_id, sourceHash ?? request.source_sha256 ?? sha256Hex(source)])
+    const body: Record<string, unknown> = { agent_id, ...rest }
+    if (request.source_code === undefined) body.source_code = source
+    if (modelName !== undefined && body.model_name === undefined) body.model_name = modelName
+    if (harnessName !== undefined && body.harness_name === undefined) body.harness_name = harnessName
+    if (sourceHash !== undefined && body.source_sha256 === undefined) body.source_sha256 = sourceHash
+    return this.request("POST", "/api/v1/submit", body, { auth: true, signal, timeoutMs, idempotencyKey: key })
+  }
+
+  /**
+   * `POST /api/v1/giveup` -- zero-penalty release; never rate-limited.
+   *
+   * Must be attempted on every abnormal exit path. `reason` is truncated to
+   * 280 chars; default request timeout is 6 s so pool shutdown stays snappy.
+   */
+  giveup(request: GiveupRequest): Promise<CoordGiveupResponse> {
+    const {
+      signal,
+      timeoutMs,
+      idempotencyKey,
+      agentId,
+      closestSource,
+      closestSourceCode,
+      closestMatchPct,
+      sourceHash,
+      ...rest
+    } = request
+    const agent_id = request.agent_id ?? agentId
+    const reason = request.reason.slice(0, 280)
+    const closestSourceCodeValue =
+      closestSourceCode ?? closestSource ?? request.closest_source_code ?? ""
+    const key =
+      idempotencyKey ??
+      idempotencyKeyFor("giveup", [
+        request.binary,
+        request.unit,
+        agent_id,
+        reason,
+        sourceHash ?? (closestSourceCodeValue ? sha256Hex(closestSourceCodeValue) : ""),
+      ])
+    const body: Record<string, unknown> = { agent_id, ...rest, reason }
+    if (closestSourceCodeValue) body.closest_source_code = closestSourceCodeValue
+    if (closestMatchPct !== undefined && body.closest_match_pct === undefined) body.closest_match_pct = closestMatchPct
+    return this.request("POST", "/api/v1/giveup", body, {
+      auth: true,
+      signal,
+      timeoutMs: timeoutMs ?? GIVEUP_TIMEOUT_MS,
+      idempotencyKey: key,
+    })
+  }
+
+  /** `POST /api/v1/save_draft` -- share a near-miss draft for co-credit. */
+  saveDraft(request: SaveDraftRequest): Promise<CoordSaveDraftResponse> {
+    const { signal, timeoutMs, idempotencyKey, agentId, sourceCode, matchPct, sourceHash, ...rest } = request
+    const agent_id = request.agent_id ?? agentId
+    const source = request.source ?? sourceCode ?? request.source_code ?? ""
+    const key =
+      idempotencyKey ??
+      idempotencyKeyFor("save_draft", [
+        request.binary,
+        request.unit,
+        agent_id,
+        sourceHash ?? request.source_sha256 ?? sha256Hex(source),
+        String(matchPct ?? request.match_pct ?? ""),
+      ])
+    const body: Record<string, unknown> = { agent_id, ...rest }
+    if (request.source_code === undefined) body.source_code = source
+    if (matchPct !== undefined && body.match_pct === undefined) body.match_pct = matchPct
+    if (sourceHash !== undefined && body.source_sha256 === undefined) body.source_sha256 = sourceHash
+    return this.request("POST", "/api/v1/save_draft", body, { auth: true, signal, timeoutMs, idempotencyKey: key })
+  }
+
+  /**
+   * `POST /api/v1/flag` -- zero-strike flag (e.g. `wrong_opt_flag`).
+   * Flags are best-effort telemetry and are never rate-limited.
+   */
+  flag(request: { binary?: string; unit?: string; kind?: string; [key: string]: unknown }): Promise<unknown> {
+    const { signal: _signal, timeoutMs: _timeoutMs, ...body } = request as {
+      signal?: AbortSignal
+      timeoutMs?: number
+      [key: string]: unknown
+    }
+    return this.request("POST", "/api/v1/flag", body, { auth: true, signal: _signal })
+  }
+}

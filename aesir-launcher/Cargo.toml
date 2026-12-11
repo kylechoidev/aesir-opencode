@@ -1,0 +1,62 @@
+# aesir-launcher/Cargo.toml
+#
+# Standalone crate: deliberately NOT a member of the packages/cli-rs workspace
+# (that workspace is the OpenTUI native client with its own pre-step). The empty
+# [workspace] table below pins this crate as its own workspace root so
+# `cargo test --manifest-path aesir-launcher/Cargo.toml` from the repo root
+# always builds with aesir-launcher/target/ and aesir-launcher/Cargo.lock.
+
+[workspace]
+
+[package]
+name = "aesir-contributor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[[bin]]
+name = "AesirContributor"
+path = "src/main.rs"
+
+[dependencies]
+# Used on every platform for the AESIR_READY JSON-shape parser and for
+# safely JSON-encoding folder-picker replies (never hand-quote paths).
+serde_json = "=1.0.157"
+
+# The GUI stack is Windows-only. Gating tao/wry/rfd/windows-sys behind
+# cfg(windows) is what lets `cargo check` / `cargo test` run cleanly on
+# Linux: main.rs provides a stub `main` off-Windows, and the pure parsing /
+# gating / token / HTTP logic lives in cfg-free helpers in server.rs and
+# webview.rs that are unit-tested on any OS.
+[target.'cfg(windows)'.dependencies]
+tao = "=0.38.0"
+wry = "=0.58.2"
+# Native Windows folder picker (IFileOpenDialog via COM).
+rfd = "=0.18.0"
+# Same WebView2 COM bindings wry 0.58.2 itself uses (webview2-com 0.39):
+# needed to register the WebResourceRequested handler that injects the
+# Authorization header, origin-locked to our loopback server (spec §2.9).
+webview2-com = "=0.39.1"
+# windows-core types (HSTRING/PWSTR/BOOL) shared with webview2-com bindings.
+windows = "=0.62.2"
+# Decodes the PNG entries inside the embedded .ico for the tao window icon.
+png = "=0.18.1"
+# Raw Win32 bindings for Job Objects / mutex / ShellExecuteW / BCrypt RNG.
+# Pinned to 0.61 to match packages/cli-rs/Cargo.toml.
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "=0.1.34"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

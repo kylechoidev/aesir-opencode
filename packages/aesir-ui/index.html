@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project Aesir — Help Restore NWN2</title>
+<meta name="description" content="Help restore Neverwinter Nights 2 (GoG 1.23) to byte-perfect source. One button — your game files never leave your computer.">
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="nav-inner">
+    <a class="brand" href="#" aria-label="Project Aesir home">
+      <span class="brand-mark" aria-hidden="true">◆</span>
+      <span>PROJECT <span class="brand-accent">AESIR</span></span>
+      <span class="brand-tag">help restore NWN2, together</span>
+    </a>
+    <div class="header-status">
+      <span id="sse-status" class="pill pill-warn" role="status">Connecting…</span>
+    </div>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- Hero -->
+  <section class="page-hero" aria-labelledby="page-title">
+    <p class="kicker">One button · Your computer · Your game files stay home</p>
+    <h1 id="page-title" class="hero-title">Help bring back <span class="accent">Neverwinter Nights&nbsp;2</span></h1>
+    <p class="hero-lead">Pick your game folder, press <strong>Set Up Automatically</strong> once, connect an AI provider you like, then press <strong>Start Helping</strong>. That&rsquo;s it — recovered functions appear here live, like SETI@home.</p>
+  </section>
+
+  <!-- Global community progress -->
+  <section class="card card-accent community-card" aria-labelledby="community-title">
+    <div class="community-head">
+      <h2 id="community-title" class="sec-title">Community progress</h2>
+      <span id="community-pct" class="community-pct mono">—</span>
+    </div>
+    <div class="prog-track prog-track-lg" role="progressbar" aria-label="Community recovery progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="community-bar">
+      <div id="community-fill" class="prog-fill prog-fill-bytes" style="width:0%"></div>
+    </div>
+    <div class="community-meta">
+      <span id="community-detail">Loading community progress…</span>
+      <span id="community-helpers" class="muted"></span>
+    </div>
+  </section>
+
+  <!-- 3 setup cards -->
+  <section class="setup-grid" aria-label="Setup">
+
+    <!-- (1) Game folder -->
+    <article class="card setup-card" aria-labelledby="game-title">
+      <p class="step-num">Step 1</p>
+      <div class="card-title-row">
+        <h2 id="game-title">Your GoG NWN2 1.23 folder</h2>
+        <span id="game-badge" class="pill">Checking…</span>
+      </div>
+      <p>Your own game files are <strong>read and checked locally only</strong> — never uploaded. We just confirm they match the GoG 1.23 edition.</p>
+      <label class="field-label" for="game-path">Game folder</label>
+      <div class="row">
+        <input type="text" id="game-path" class="grow" autocomplete="off" spellcheck="false"
+               placeholder="C:\GOG Games\Neverwinter Nights 2 Complete">
+        <button type="button" id="browse-game" class="btn">Browse…</button>
+      </div>
+      <div class="row row-gap-top">
+        <button type="button" id="verify-game" class="btn btn-sm">Verify folder</button>
+        <button type="button" id="autodetect-game" class="btn btn-sm btn-ghost">Find it for me</button>
+      </div>
+      <p id="game-detail" class="muted small"></p>
+      <p id="game-msg" class="small msg" aria-live="polite"></p>
+    </article>
+
+    <!-- (2) Compiler & checker kit -->
+    <article class="card setup-card" aria-labelledby="kit-title">
+      <p class="step-num">Step 2</p>
+      <div class="card-title-row">
+        <h2 id="kit-title">Compiler &amp; checker kit</h2>
+        <span id="kit-badge" class="pill">Not checked yet</span>
+      </div>
+      <p>The original VC++ 2005 compiler and the byte-checker that proves a recovery is perfect. Downloads once; safe to re-run anytime.</p>
+      <div class="prog-row-head">
+        <strong id="kit-pct">—</strong>
+      </div>
+      <div class="prog-track" role="progressbar" aria-label="Kit setup progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="kit-bar">
+        <div id="kit-fill" class="prog-fill prog-fill-funcs" style="width:0%"></div>
+      </div>
+      <p id="kit-msg" class="small msg" aria-live="polite">Press the button and we&rsquo;ll take care of the rest.</p>
+      <button type="button" id="setup-kit" class="btn btn-primary btn-block">Set Up Automatically</button>
+    </article>
+
+    <!-- (3) Connect & provider -->
+    <article class="card setup-card" aria-labelledby="provider-title">
+      <p class="step-num">Step 3</p>
+      <div class="card-title-row">
+        <h2 id="provider-title">Connect &amp; pick your AI</h2>
+        <span id="pair-badge" class="pill">Not connected</span>
+      </div>
+      <p>First connect your community account with GitHub, then choose any AI provider you like. Switch freely anytime — your choice, your key.</p>
+
+      <button type="button" id="pair-start" class="btn btn-block">Connect with GitHub</button>
+      <div id="pair-box" class="pair-box" hidden>
+        <p class="small muted">Enter this code on the approval page:</p>
+        <p id="pair-code" class="pair-code mono" aria-live="polite">····</p>
+        <a id="pair-link" href="#" target="_blank" rel="noopener">Open the GitHub approval page ↗</a>
+        <button type="button" id="pair-cancel" class="btn btn-sm btn-ghost">Cancel pairing</button>
+      </div>
+      <p id="pair-msg" class="small msg" aria-live="polite"></p>
+      <details class="mini-details">
+        <summary>I already have an Aesir key</summary>
+        <div class="row">
+          <input type="password" id="aesir-key" class="grow" autocomplete="off" placeholder="ak_… paste key">
+          <button type="button" id="save-aesir-key" class="btn btn-sm">Save key</button>
+        </div>
+        <p class="small muted">Or create one in your <a href="https://nwn2.dnd35tools.top/account" target="_blank" rel="noopener">community account ↗</a>.</p>
+      </details>
+
+      <label class="field-label" for="provider-select">AI provider</label>
+      <select id="provider-select" class="full-width"></select>
+
+      <div id="meta-help" class="alert alert-gold small" hidden>
+        Meta Ember 1.1 is pre-selected for you — simply paste a Meta API key below when you&rsquo;re ready.
+        Get one at <a href="https://dev.meta.ai" target="_blank" rel="noopener">dev.meta.ai ↗</a>.
+        Prefer another company? Just pick it above — everything works the same.
+      </div>
+      <p id="provider-help" class="small muted" aria-live="polite"></p>
+
+      <label class="field-label" for="model-select">Model</label>
+      <select id="model-select" class="full-width"></select>
+      <label class="field-label" for="model-custom">Custom model <span class="muted">(optional)</span></label>
+      <input type="text" id="model-custom" class="full-width" autocomplete="off" spellcheck="false"
+             placeholder="Type a model id and press Enter to use it">
+
+      <div id="custom-base-row" hidden>
+        <label class="field-label" for="custom-base-url">Custom base URL</label>
+        <input type="text" id="custom-base-url" class="full-width" autocomplete="off" spellcheck="false"
+               placeholder="https://your-host.example/v1">
+      </div>
+
+      <label class="field-label" for="api-key">API key <span id="key-saved-badge" class="pill pill-ok" hidden>Saved ✓</span></label>
+      <div class="row">
+        <input type="password" id="api-key" class="grow" autocomplete="off" spellcheck="false"
+               placeholder="Paste your key — saved securely, never shown again">
+        <button type="button" id="save-key" class="btn btn-sm">Save key</button>
+      </div>
+      <div class="row row-gap-top">
+        <button type="button" id="test-provider" class="btn btn-sm">Test Connection</button>
+      </div>
+      <p id="provider-msg" class="small msg" aria-live="polite"></p>
+
+      <details id="caps-drawer" class="mini-details">
+        <summary>Helpers &amp; session limits</summary>
+        <div class="caps-grid">
+          <div>
+            <label class="field-label" for="worker-count">Workers</label>
+            <input type="number" id="worker-count" class="full-width" min="1" max="12" step="1" value="1">
+          </div>
+          <div>
+            <label class="field-label" for="cap-api-calls">Max AI calls / session</label>
+            <input type="number" id="cap-api-calls" class="full-width" min="1" step="1" value="200">
+          </div>
+          <div>
+            <label class="field-label" for="cap-matches">Max matches / session</label>
+            <input type="number" id="cap-matches" class="full-width" min="1" step="1" value="50">
+          </div>
+          <!-- Defaults aligned with config.ts / hybrid_pool.ts (F-04): workers 1, API calls 200, matches 50. Saved values round-trip via /aesir/config + /aesir/status pool.caps. -->
+        </div>
+        <p class="small muted">Not sure? Leave the defaults — they&rsquo;re a friendly place to start.</p>
+      </details>
+    </article>
+  </section>
+
+  <!-- Start / Stop + impact tiles -->
+  <section class="card card-accent start-card" aria-labelledby="start-title">
+    <div class="start-row">
+      <div class="start-text">
+        <h2 id="start-title">Ready when you are</h2>
+        <p id="start-hint" class="muted">One button does the rest. You can stop anytime — unfinished work is always handed back cleanly, no penalty.</p>
+      </div>
+      <div class="start-actions">
+        <span id="pool-badge" class="pill">Idle</span>
+        <button type="button" id="start-stop" class="btn btn-primary btn-xl">▶ Start Helping</button>
+      </div>
+    </div>
+
+    <div class="kpi-grid tiles" aria-label="Your session impact">
+      <div class="kpi-card">
+        <span class="kpi-label">Functions Matched</span>
+        <span id="tile-functions" class="kpi-val gold">0</span>
+        <span class="kpi-sub">byte-perfect this session</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Bytes Matched</span>
+        <span id="tile-bytes" class="kpi-val">0 B</span>
+        <span class="kpi-sub">of original code recovered</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Near-Miss Assists</span>
+        <span id="tile-assists" class="kpi-val ok">0</span>
+        <span class="kpi-sub">close drafts shared to help others</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Active Helpers</span>
+        <span id="tile-helpers" class="kpi-val steel">—</span>
+        <span class="kpi-sub">in the community right now</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Live graph -->
+  <section class="card" aria-labelledby="graph-title">
+    <div class="sec-head">
+      <h2 id="graph-title" class="sec-title">Your live progress</h2>
+      <div class="legend mono" aria-label="Graph legend">
+        <span><span class="swatch swatch-gold"></span>Bytes matched</span>
+        <span><span class="swatch swatch-emerald"></span>Functions matched</span>
+      </div>
+    </div>
+    <div class="graph-wrap">
+      <canvas id="progress-graph" role="img" aria-label="Live graph of bytes and functions matched over this session"></canvas>
+    </div>
+  </section>
+
+  <!-- Activity feed + technical log -->
+  <section class="card" aria-labelledby="activity-title">
+    <h2 id="activity-title" class="sec-title">Activity</h2>
+    <ul id="activity-feed" class="activity-feed" aria-live="polite">
+      <li class="activity-empty muted">Waiting to help… press <strong>Start Helping</strong> above and live updates will appear here.</li>
+    </ul>
+    <details id="tech-drawer" class="tech-drawer">
+      <summary>Technical Log</summary>
+      <div class="tech-head">
+        <span class="mono small muted">Detailed events for troubleshooting</span>
+        <button type="button" id="clear-tech" class="btn btn-sm btn-ghost">Clear</button>
+      </div>
+      <ol id="tech-log" class="tech-log mono"></ol>
+    </details>
+  </section>
+
+  <footer class="site-footer">
+    <p><strong>Your game stays yours.</strong> GoG binaries are checked and compiled locally — only recovered source code and checker results are shared with the community.</p>
+    <div class="footer-row">
+      <span>Project Aesir Contributor</span>
+      <span class="footer-links">
+        <a href="https://dev.meta.ai" target="_blank" rel="noopener">Get a Meta API key ↗</a>
+        <a href="https://nwn2.dnd35tools.top/account" target="_blank" rel="noopener">Community account ↗</a>
+      </span>
+    </div>
+  </footer>
+
+</main>
+
+<noscript><p style="padding:1rem;text-align:center">Project Aesir needs JavaScript for the one-button helper. Please enable it and reload.</p></noscript>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -776,6 +776,7 @@
         "@opencode/simulation": "workspace:*",
         "@opencode/util": "workspace:*",
         "effect": "catalog:",
+        "hono": "catalog:",
       },
       "devDependencies": {
         "@opencode/client": "workspace:*",

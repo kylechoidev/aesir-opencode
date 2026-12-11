@@ -1,0 +1,489 @@
+// Aesir atomic JSON config store.
+//
+// Location: $AESIR_DATA_DIR override, else %LOCALAPPDATA%\AesirContributor
+// (Windows) or ~/.local/share/aesir-contributor (Linux, honoring
+// $XDG_DATA_HOME). Writes are atomic (tmp file + rename) with a `.bak`
+// copy of the previous file for corrupt-main recovery; files are 0600 on
+// POSIX. Per-provider API keys and models are remembered independently so
+// users can freely switch companies at any time.
+
+import { chmod, copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import * as path from "node:path";
+import { buildOpenCodeProviderConfig, getAesirProvider, maskSecretHint } from "./providers";
+import type { ProviderSelection } from "./providers";
+
+export interface AesirConfig {
+  gameDir: string;
+  aesirApiKey: string;
+  githubHandle: string;
+  providerId: string;
+  model: string;
+  modelByProvider: Record<string, string>;
+  apiKeyByProvider: Record<string, string>;
+  customBaseUrl: string;
+  maxApiCalls: number;
+  maxMatches: number;
+  workerCount: number;
+}
+
+export const DEFAULT_CONFIG: AesirConfig = {
+  gameDir: "",
+  aesirApiKey: "",
+  githubHandle: "",
+  providerId: "meta_ember",
+  model: "muse-ember-1.1",
+  modelByProvider: { meta_ember: "muse-ember-1.1" },
+  apiKeyByProvider: {},
+  customBaseUrl: "",
+  // Single source of truth for caps defaults (F-04): pool (hybrid_pool.ts)
+  // and the UI (app.js / index.html) use these same values.
+  maxApiCalls: 200,
+  maxMatches: 50,
+  workerCount: 1,
+};
+
+export function createDefaultConfig(): AesirConfig {
+  return {
+    ...DEFAULT_CONFIG,
+    modelByProvider: { ...DEFAULT_CONFIG.modelByProvider },
+    apiKeyByProvider: {},
+  };
+}
+
+export function resolveAesirDataDir(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const override = env.AESIR_DATA_DIR?.trim();
+  if (override) return path.resolve(override);
+  const home = env.HOME?.trim() || homedir();
+  if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (localAppData) return path.join(localAppData, "AesirContributor");
+    return path.join(home, "AppData", "Local", "AesirContributor");
+  }
+  const xdg = env.XDG_DATA_HOME?.trim();
+  if (xdg) return path.join(path.resolve(xdg), "aesir-contributor");
+  return path.join(home, ".local", "share", "aesir-contributor");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stringRecord(value: unknown): Record<string, string> {
+  if (!isRecord(value)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (typeof v === "string" && v !== "") out[k] = v;
+  }
+  return out;
+}
+
+function nonNegativeInt(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+}
+
+function normalizeConfig(raw: unknown): AesirConfig {
+  const base = createDefaultConfig();
+  if (!isRecord(raw)) return base;
+  const merged: AesirConfig = {
+    gameDir: typeof raw.gameDir === "string" ? raw.gameDir : base.gameDir,
+    aesirApiKey: typeof raw.aesirApiKey === "string" ? raw.aesirApiKey : base.aesirApiKey,
+    githubHandle: typeof raw.githubHandle === "string" ? raw.githubHandle : base.githubHandle,
+    providerId: typeof raw.providerId === "string" && raw.providerId !== "" ? raw.providerId : base.providerId,
+    model: typeof raw.model === "string" && raw.model !== "" ? raw.model : base.model,
+    modelByProvider: { ...base.modelByProvider, ...stringRecord(raw.modelByProvider) },
+    apiKeyByProvider: stringRecord(raw.apiKeyByProvider),
+    customBaseUrl: typeof raw.customBaseUrl === "string" ? raw.customBaseUrl : base.customBaseUrl,
+    maxApiCalls: nonNegativeInt(raw.maxApiCalls, base.maxApiCalls),
+    maxMatches: nonNegativeInt(raw.maxMatches, base.maxMatches),
+    // Clamped (AGENT-01d): a hand-edited config cannot spawn unbounded workers.
+    workerCount:
+      typeof raw.workerCount === "number" && Number.isFinite(raw.workerCount) && raw.workerCount >= 1
+        ? Math.min(12, Math.floor(raw.workerCount))
+        : base.workerCount,
+  };
+  // Keep modelByProvider in sync with the active selection.
+  if (merged.providerId && merged.model) merged.modelByProvider[merged.providerId] = merged.model;
+  return merged;
+}
+
+async function writeFilePosix0600(filePath: string, data: string): Promise<void> {
+  await writeFile(filePath, data, { encoding: "utf8", mode: 0o600 });
+  if (process.platform !== "win32") {
+    await chmod(filePath, 0o600).catch(() => undefined);
+  }
+}
+
+/**
+ * Atomic JSON write: write tmp sibling (0600), snapshot current file to
+ * `<file>.bak`, then rename over the target. On POSIX the result is 0600.
+ */
+async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
+  const dir = path.dirname(filePath);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") await chmod(dir, 0o700).catch(() => undefined);
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  await writeFilePosix0600(tmp, `${JSON.stringify(data, null, 2)}\n`);
+  try {
+    await copyFile(filePath, `${filePath}.bak`);
+    // A pre-existing loose `.bak` keeps its mode across copyFile; re-lock it
+    // so the backup never holds secrets world-readable (SECRET-03).
+    if (process.platform !== "win32") await chmod(`${filePath}.bak`, 0o600).catch(() => undefined);
+  } catch {
+    // No pre-existing file: nothing to back up.
+  }
+  await rename(tmp, filePath);
+  if (process.platform !== "win32") await chmod(filePath, 0o600).catch(() => undefined);
+}
+
+async function readJsonObject(filePath: string): Promise<Record<string, unknown> | undefined> {
+  try {
+    const text = await readFile(filePath, "utf8");
+    const parsed: unknown = JSON.parse(text);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface RedactedApiKeyInfo {
+  hasKey: boolean;
+  hint: string | null;
+}
+
+export interface RedactedAesirConfig {
+  gameDir: string;
+  githubHandle: string;
+  providerId: string;
+  model: string;
+  modelByProvider: Record<string, string>;
+  customBaseUrl: string;
+  maxApiCalls: number;
+  maxMatches: number;
+  workerCount: number;
+  /** Active provider has a saved key. */
+  hasKey: boolean;
+  apiKeyHint: string | null;
+  hasAesirApiKey: boolean;
+  aesirApiKeyHint: string | null;
+  /** Per-provider redacted key state; values are NEVER raw keys. */
+  apiKeyByProvider: Record<string, RedactedApiKeyInfo>;
+  apiKeys: Record<string, RedactedApiKeyInfo>;
+}
+
+/** Pure redaction: NEVER returns raw API keys (only hasKey + last-4 hint). */
+export function redactConfig(config: AesirConfig): RedactedAesirConfig {
+  const apiKeyByProvider: Record<string, RedactedApiKeyInfo> = {};
+  for (const [providerId, key] of Object.entries(config.apiKeyByProvider)) {
+    apiKeyByProvider[providerId] = { hasKey: true, hint: maskSecretHint(key) };
+  }
+  const activeKey = config.apiKeyByProvider[config.providerId] ?? "";
+  return {
+    gameDir: config.gameDir,
+    githubHandle: config.githubHandle,
+    providerId: config.providerId,
+    model: config.model,
+    modelByProvider: { ...config.modelByProvider },
+    customBaseUrl: config.customBaseUrl,
+    maxApiCalls: config.maxApiCalls,
+    maxMatches: config.maxMatches,
+    workerCount: config.workerCount,
+    hasKey: activeKey !== "",
+    apiKeyHint: maskSecretHint(activeKey),
+    hasAesirApiKey: config.aesirApiKey !== "",
+    aesirApiKeyHint: maskSecretHint(config.aesirApiKey),
+    apiKeyByProvider,
+    apiKeys: apiKeyByProvider,
+  };
+}
+
+/** Redacted view for the UI. Accepts a full config; defaults if omitted. */
+export function getRedactedConfig(config: AesirConfig = createDefaultConfig()): RedactedAesirConfig {
+  return redactConfig(normalizeConfig(config));
+}
+
+export interface AesirConfigStoreOptions {
+  dir?: string;
+  dataDir?: string;
+  filePath?: string;
+}
+
+export interface SyncToOpenCodeAuthOptions {
+  /** Directory holding opencode.json + auth.json (tests / embedded hosts). */
+  configDir?: string;
+  configPath?: string;
+  authPath?: string;
+}
+
+export interface SyncToOpenCodeAuthResult {
+  providerId: string;
+  opencodeProviderId: string;
+  model: string;
+  modelRef: string;
+  configDir: string;
+  configPath: string;
+  authPath: string;
+  wroteAuth: boolean;
+  /**
+   * Provider block WITHOUT the raw key (`auth` stripped, SECRET-03): callers
+   * may log/return this safely. The key itself only ever lands in auth.json.
+   */
+  providerConfig: Omit<ReturnType<typeof buildOpenCodeProviderConfig>, "auth"> & { auth: Record<string, never> };
+}
+
+export function resolveOpenCodeConfigDir(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const explicit = env.OPENCODE_CONFIG_DIR?.trim();
+  if (explicit) return path.resolve(explicit);
+  if (platform === "win32") {
+    const appData = env.APPDATA?.trim();
+    if (appData) return path.join(appData, "opencode");
+    return path.join(homedir(), "AppData", "Roaming", "opencode");
+  }
+  const xdg = env.XDG_CONFIG_HOME?.trim();
+  if (xdg) return path.join(path.resolve(xdg), "opencode");
+  return path.join(homedir(), ".config", "opencode");
+}
+
+type SyncInput = Partial<AesirConfig> & {
+  apiKey?: string;
+  api_key?: string;
+  provider_id?: string;
+  model_id?: string;
+  customBaseURL?: string;
+};
+
+/**
+ * Write/update OpenCode's config (`opencode.json`: provider block + default
+ * model, secret-free) and auth (`auth.json`: `{type:"api",key}`, 0600) so a
+ * provider/model/key change takes effect seamlessly. Other providers and
+ * unrelated config keys are preserved.
+ */
+export async function syncToOpenCodeAuth(
+  input: SyncInput = {},
+  options: SyncToOpenCodeAuthOptions = {},
+): Promise<SyncToOpenCodeAuthResult> {
+  const config = normalizeConfig(input);
+  const providerId = input.providerId ?? input.provider_id ?? config.providerId;
+  const preset = getAesirProvider(providerId);
+  const explicitModel = input.model ?? input.model_id;
+  const rememberedModel = input.modelByProvider?.[providerId];
+  // Partial inputs (no modelByProvider map) fall back to the preset default;
+  // full configs use the remembered per-provider model.
+  const model =
+    explicitModel ??
+    rememberedModel ??
+    (input.modelByProvider ? (config.modelByProvider[providerId] ?? preset?.defaultModel ?? config.model) : (preset?.defaultModel ?? config.model));
+  const customBaseUrl = input.customBaseUrl ?? input.customBaseURL ?? config.customBaseUrl;
+  const apiKey =
+    input.apiKey ??
+    input.api_key ??
+    config.apiKeyByProvider[providerId] ??
+    (preset ? config.apiKeyByProvider[preset.id] : undefined) ??
+    config.aesirApiKey ??
+    undefined;
+
+  const selection: ProviderSelection = {
+    providerId,
+    model,
+    ...(customBaseUrl ? { customBaseUrl } : {}),
+    ...(apiKey ? { apiKey } : {}),
+  };
+  const providerConfig = buildOpenCodeProviderConfig(selection);
+  const opId = providerConfig.opencodeProviderId;
+
+  const configDir = options.configDir
+    ? path.resolve(options.configDir)
+    : options.configPath || options.authPath
+      ? path.dirname(path.resolve(options.configPath ?? options.authPath!))
+      : resolveOpenCodeConfigDir();
+  const configPath = options.configPath ? path.resolve(options.configPath) : path.join(configDir, "opencode.json");
+  const authPath = options.authPath ? path.resolve(options.authPath) : path.join(path.dirname(configPath), "auth.json");
+
+  // opencode.json: merge provider block + model; strip any key material.
+  const existingConfig = (await readJsonObject(configPath)) ?? {};
+  const existingProvider = isRecord(existingConfig.provider) ? existingConfig.provider : {};
+  const block = JSON.parse(JSON.stringify(providerConfig.provider[opId])) as Record<string, unknown>;
+  const blockOptions = isRecord(block.options) ? { ...block.options } : {};
+  delete blockOptions.apiKey;
+  block.options = blockOptions;
+  const nextConfig: Record<string, unknown> = {
+    ...existingConfig,
+    provider: { ...existingProvider, [opId]: block },
+    model: providerConfig.modelRef,
+  };
+  await atomicWriteJson(configPath, nextConfig);
+
+  // auth.json: only place the raw key is written (0600).
+  let wroteAuth = false;
+  if (apiKey) {
+    const existingAuth = (await readJsonObject(authPath)) ?? {};
+    await atomicWriteJson(authPath, {
+      ...existingAuth,
+      [opId]: { type: "api", key: apiKey },
+    });
+    wroteAuth = true;
+  } else {
+    const existingAuth = await readJsonObject(authPath);
+    if (existingAuth && opId in existingAuth) {
+      const next = { ...existingAuth };
+      delete next[opId];
+      await atomicWriteJson(authPath, next);
+      wroteAuth = true;
+    }
+  }
+
+  const { auth: _strippedSecret, ...safeProviderConfig } = providerConfig;
+  return {
+    providerId: providerConfig.providerId,
+    opencodeProviderId: opId,
+    model: providerConfig.model,
+    modelRef: providerConfig.modelRef,
+    configDir: path.dirname(configPath),
+    configPath,
+    authPath,
+    wroteAuth,
+    providerConfig: { ...safeProviderConfig, auth: {} },
+  };
+}
+
+export class AesirConfigStore {
+  readonly dir: string;
+  readonly filePath: string;
+  readonly backupPath: string;
+  private cached: AesirConfig | undefined;
+
+  constructor(options: AesirConfigStoreOptions = {}) {
+    const dir = options.filePath
+      ? path.dirname(path.resolve(options.filePath))
+      : path.resolve(options.dir ?? options.dataDir ?? resolveAesirDataDir());
+    this.dir = dir;
+    this.filePath = options.filePath ? path.resolve(options.filePath) : path.join(dir, "config.json");
+    this.backupPath = `${this.filePath}.bak`;
+  }
+
+  /**
+   * Load config. Corrupt main file falls back to `.bak` (and restores it);
+   * both corrupt/missing yields defaults. Never throws on bad JSON.
+   */
+  async load(force = false): Promise<AesirConfig> {
+    if (this.cached && !force) return this.cached;
+    const main = await this.readConfigFile(this.filePath);
+    if (main) {
+      this.cached = main;
+      return main;
+    }
+    const backup = await this.readConfigFile(this.backupPath);
+    if (backup) {
+      // Restore the backup over the corrupt main file.
+      await atomicWriteJson(this.filePath, backup).catch(() => undefined);
+      this.cached = backup;
+      return backup;
+    }
+    this.cached = createDefaultConfig();
+    return this.cached;
+  }
+
+  async reload(): Promise<AesirConfig> {
+    return this.load(true);
+  }
+
+  private async readConfigFile(filePath: string): Promise<AesirConfig | undefined> {
+    try {
+      const text = await readFile(filePath, "utf8");
+      return normalizeConfig(JSON.parse(text) as unknown);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Merge patch (records merge per-key) and atomically persist. */
+  async save(patch: Partial<AesirConfig>): Promise<AesirConfig> {
+    const current = await this.load();
+    // Empty-string values in a record patch delete that provider's entry,
+    // so `apiKeyByProvider: { anthropic: "" }` clears exactly that key.
+    const mergeRecord = (base: Record<string, string>, patchRec?: Record<string, string>) => {
+      const out = { ...base };
+      for (const [k, v] of Object.entries(patchRec ?? {})) {
+        if (v) out[k] = v;
+        else delete out[k];
+      }
+      return out;
+    };
+    const next = normalizeConfig({
+      ...current,
+      ...patch,
+      modelByProvider: mergeRecord(current.modelByProvider, patch.modelByProvider),
+      apiKeyByProvider: mergeRecord(current.apiKeyByProvider, patch.apiKeyByProvider),
+    });
+    await atomicWriteJson(this.filePath, next);
+    this.cached = next;
+    return next;
+  }
+
+  async update(patch: Partial<AesirConfig>): Promise<AesirConfig> {
+    return this.save(patch);
+  }
+
+  /** Remember (or clear, with "") the API key for exactly one provider. */
+  async setApiKeyForProvider(providerId: string, apiKey: string): Promise<AesirConfig> {
+    // Pass the value (or "" to clear) through save()'s record merge so the
+    // deletion actually lands; other providers' keys are untouched.
+    return this.save({ apiKeyByProvider: { [providerId]: apiKey } });
+  }
+
+  /** Remember the chosen model for exactly one provider. */
+  async rememberModel(providerId: string, model: string): Promise<AesirConfig> {
+    return this.save({ modelByProvider: { [providerId]: model } });
+  }
+
+  /**
+   * Switch active provider. Restores that provider's remembered model when
+   * no explicit model is given, so switching companies back and forth
+   * preserves each company's model (and key, untouched here).
+   */
+  async selectProvider(providerId: string, model?: string): Promise<AesirConfig> {
+    const current = await this.load();
+    const preset = getAesirProvider(providerId);
+    const resolvedId = preset?.id ?? providerId;
+    const resolvedModel =
+      model ?? current.modelByProvider[resolvedId] ?? preset?.defaultModel ?? current.model;
+    return this.save({
+      providerId: resolvedId,
+      model: resolvedModel,
+      modelByProvider: { [resolvedId]: resolvedModel },
+    });
+  }
+
+  /** Redacted view of the given (or last loaded/saved) config. Sync. */
+  getRedactedConfig(config?: AesirConfig): RedactedAesirConfig {
+    return redactConfig(config ?? this.cached ?? createDefaultConfig());
+  }
+
+  async syncToOpenCodeAuth(
+    config?: AesirConfig,
+    options?: SyncToOpenCodeAuthOptions,
+  ): Promise<SyncToOpenCodeAuthResult> {
+    const effective = config ?? (await this.load());
+    return syncToOpenCodeAuth(effective, options);
+  }
+}
+
+export const defaultConfigStore = new AesirConfigStore();
+
+export async function loadConfig(): Promise<AesirConfig> {
+  return defaultConfigStore.load();
+}
+
+export async function saveConfig(patch: Partial<AesirConfig>): Promise<AesirConfig> {
+  return defaultConfigStore.save(patch);
+}
+
+export async function updateConfig(patch: Partial<AesirConfig>): Promise<AesirConfig> {
+  return defaultConfigStore.update(patch);
+}

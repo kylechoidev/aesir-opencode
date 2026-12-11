@@ -25,6 +25,7 @@ import { authorizedRequest, unauthorizedResponse } from "./middleware/authorizat
 import { REDACTED_URL_PARAMS, withoutParentSpan } from "./request-tracing"
 import { RemoteAccess } from "./remote-access"
 import { RequestSite } from "./request-site"
+import { createAesirTransform } from "./aesir/router"
 import { createRoutes } from "./routes"
 import { ServerInfo } from "./server-info"
 import { Status } from "./service-status"
@@ -85,12 +86,51 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     urls,
     Global.Path.tmp,
   )
+  // Aesir mode wraps the (possibly transformed) app outermost: /aesir/* and the Aesir SPA are
+  // answered before the auth-gated dispatch, everything else delegates untouched.
+  const base = transform ? transform(app) : app
+  const served = options.aesir
+    ? createAesirTransform({
+        ...options.aesir,
+        password: options.aesir.password ?? password,
+        token: options.aesir.token ?? process.env.AESIR_LAUNCHER_TOKEN,
+        version: options.aesir.version ?? options.app?.version,
+        requestExit: options.aesir.requestExit ?? (() => void Effect.runFork(shutdown.open.pipe(Effect.asVoid))),
+        // Start Helping drives the real hybrid pool against THIS server.
+        opencodeBaseUrl:
+          options.aesir.opencodeBaseUrl ??
+          (() => {
+            const a = bound.http.address
+            if (a._tag !== "InetAddressV4" && a._tag !== "InetAddressV6") return "http://127.0.0.1:4096"
+            const host = a._tag === "InetAddressV6" ? `[${a.address}]` : a.address
+            return `http://${host}:${a.port}`
+          })(),
+        openCodeConfigDir: options.aesir.openCodeConfigDir ?? Global.Path.config,
+      })(base)
+    : base
   // Request fibers may continue inbound trace context, but must not inherit the server startup parent.
+  // F-02: exclude SSE (`text/event-stream`) from compression. The delegated
+  // raw stream is buffered by the compression transform until a codec
+  // flushes it, so identity/no-Accept-Encoding clients received 0 bytes and
+  // hung forever. SSE frames are tiny; flush them uncompressed instead.
+  const servedUncompressed = (app: App): App =>
+    Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
+      const isSse = (request.headers.accept ?? "").includes("text/event-stream") || request.url.includes("/aesir/events")
+      // F-02 + ECONNRESET: HttpMiddleware.compression() wraps the handler in
+      // a Scope that closes the response stream when the handler finishes.
+      // For SSE the handler fiber ends once the raw stream is handed back,
+      // so the compression scope closes it immediately (client sees
+      // ECONNRESET, 0 bytes). SSE must bypass compression entirely; other
+      // routes keep it. (Even non-SSE gzip correctness is unaffected here.)
+      // Cast: compression() widens R to include HttpPlatform; at serve time
+      // NodeHttpServer.layerHttpServices provides it (existing code did the
+      // same via the outer serve pipe).
+      return (isSse ? app : app.pipe(HttpMiddleware.compression())) as App
+    })
   yield* bound.http
     .serve(
-      (transform ? transform(app) : app).pipe(
+      servedUncompressed(served).pipe(
         RequestSite.middleware(options),
-        HttpMiddleware.compression(),
         HttpMiddleware.cors({ allowedOrigins: (origin) => isAllowedCorsOrigin(origin, options), maxAge: 86_400 }),
       ),
       errorResponseLogger,

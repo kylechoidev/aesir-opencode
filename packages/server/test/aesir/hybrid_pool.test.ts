@@ -1,0 +1,607 @@
+import { mkdtemp, readFile, stat } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { describe, expect, test } from "bun:test"
+import { deriveWorkerAgentId } from "../../src/aesir/agent_id"
+import { CoordError } from "../../src/aesir/coord_client"
+import {
+  AesirHybridPool,
+  OpenCodeSessionDriver,
+  autoWorkerCount,
+  type SessionDriver,
+  type SessionRunRequest,
+  type SessionRunResult,
+} from "../../src/aesir/hybrid_pool"
+import { getAesirProvider } from "../../src/aesir/providers"
+
+const STRICT_RE = /^[A-Za-z0-9._-]{1,32}$/
+const HOST = "TESTBOX-99"
+
+async function waitFor(cond: () => boolean, label = "condition", timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (cond()) return
+    await new Promise((r) => setTimeout(r, 5))
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
+interface RecordedClaim {
+  req: Record<string, unknown>
+}
+
+function makeCoord(overrides: Record<string, unknown> = {}) {
+  const calls = {
+    startHere: [] as Record<string, unknown>[],
+    status: 0,
+    listBands: 0,
+    listUnits: [] as Record<string, unknown>[],
+    claim: [] as RecordedClaim[],
+    giveup: [] as Record<string, unknown>[],
+    submit: [] as Record<string, unknown>[],
+  }
+  const state = {
+    bandsCalls: 0,
+    claimHandler: null as ((req: Record<string, unknown>) => unknown) | null,
+    statusHandler: null as (() => unknown) | null,
+    bandsHandler: null as (() => unknown) | null,
+    units: [
+      { unit: "0x00010000", binary: "nwn2main.exe", fn_name: "FUN_00010000", size: 128, failed_attempts: 0, state: "open", toolchain_id: "vc8_sp1" },
+      { unit: "0x00020000", binary: "nwn2main.exe", fn_name: "FUN_00020000", size: 64, failed_attempts: 0, state: "open", toolchain_id: "vc8_sp1" },
+    ] as Record<string, unknown>[],
+  }
+  const coord = {
+    calls,
+    state,
+    async startHere(caps: Record<string, unknown>) {
+      calls.startHere.push(caps)
+      return { session_caps: caps, verified_binaries: ["nwn2main.exe"], verified_toolchains: ["vc8_sp1"] }
+    },
+    async status() {
+      calls.status++
+      if (state.statusHandler) return state.statusHandler()
+      return { handle: "tester", tier: "new", claims: [], tier_limits: { open_claims: 4 } }
+    },
+    async listBands() {
+      calls.listBands++
+      state.bandsCalls++
+      if (state.bandsHandler) return state.bandsHandler()
+      return [{ binary: "nwn2main.exe", size_band: "128-255", open_funcs: 10, unlocked: true }]
+    },
+    async listUnits(req: Record<string, unknown>) {
+      calls.listUnits.push(req)
+      return state.units
+    },
+    async claim(req: Record<string, unknown>) {
+      calls.claim.push({ req })
+      if (state.claimHandler) return state.claimHandler(req)
+      const unit = String(req.unit ?? state.units[0]!.unit)
+      return {
+        binary: String(req.binary ?? "nwn2main.exe"),
+        unit,
+        pack: {
+          files: [
+            { path: "types.h", content: "// types for unit" },
+            { path: "target.cpp", content: "// starter\n" },
+          ],
+          source_path: undefined,
+        },
+      }
+    },
+    async giveup(req: Record<string, unknown>) {
+      calls.giveup.push(req)
+      return {}
+    },
+    async submit(req: Record<string, unknown>) {
+      calls.submit.push(req)
+      return {}
+    },
+    ...overrides,
+  }
+  return coord
+}
+
+function fakeCaps() {
+  return async (
+    _ws: string,
+    _py: unknown,
+    opts: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => ({
+    agent_id: String(opts.agentId ?? opts.agent_id ?? ""),
+    verified_binaries: ["nwn2main.exe"],
+    verified_toolchains: ["vc8_sp1"],
+  })
+}
+
+async function makePool(opts: {
+  coord: ReturnType<typeof makeCoord>
+  driver: SessionDriver
+  providerId?: string
+  model?: string
+  workerCount?: number
+  maxMatches?: number
+  maxApiCalls?: number
+  events?: unknown[]
+  extra?: Record<string, unknown>
+}) {
+  const workspace = await mkdtemp(join(tmpdir(), "aesir-hybrid-"))
+  const pool = new AesirHybridPool({
+    coordClient: opts.coord as never,
+    sessionDriver: opts.driver,
+    workspace,
+    providerId: opts.providerId ?? "meta_ember",
+    model: opts.model ?? "muse-ember-1.1",
+    hostName: HOST,
+    workerCount: opts.workerCount ?? 1,
+    maxMatches: opts.maxMatches ?? 50,
+    maxApiCalls: opts.maxApiCalls ?? 200,
+    startStaggerMs: 0,
+    pollDelayMs: 5,
+    unitTimeoutMs: 60_000,
+    runReportCaps: fakeCaps() as never,
+    aesirApiKey: "ak_test_key_1234",
+    onEvent: (e) => (opts.events as unknown[])?.push(e),
+    ...(opts.extra ?? {}),
+  })
+  return { pool, workspace }
+}
+
+describe("autoWorkerCount", () => {
+  test("max(1, min(cores, tier, 12)) grid", () => {
+    expect(autoWorkerCount(8, 4)).toBe(4)
+    expect(autoWorkerCount(20, 4)).toBe(4)
+    expect(autoWorkerCount(2, 16)).toBe(2)
+    expect(autoWorkerCount(100, 16, 12)).toBe(12)
+    expect(autoWorkerCount(0, 4)).toBe(1)
+    expect(autoWorkerCount(undefined, 3)).toBe(3)
+    expect(autoWorkerCount(null, 2)).toBe(2)
+    expect(autoWorkerCount(5, 0)).toBeGreaterThanOrEqual(1)
+  })
+})
+
+describe("model-scoped agent_id across provider switches", () => {
+  test("Meta Ember -> Gemini -> Anthropic identities are distinct, <=32, and never collide", async () => {
+    const coord = makeCoord()
+    const driver: SessionDriver = { async run() { return { outcome: "completed" } } }
+    const meta = await makePool({ coord, driver, providerId: "meta_ember", model: "muse-ember-1.1" })
+    const gemini = await makePool({ coord, driver, providerId: "gemini", model: "gemini-2.5-flash" })
+    const anthropic = await makePool({ coord, driver, providerId: "anthropic", model: "claude-sonnet-4-5" })
+
+    const ids = [meta.pool, gemini.pool, anthropic.pool].map((p) => p.identityForWorker(0))
+    const agentIds = ids.map((i) => i.agentId)
+    expect(new Set(agentIds).size).toBe(3)
+    for (const id of agentIds) {
+      expect(id).toMatch(STRICT_RE)
+      expect(id.length).toBeLessThanOrEqual(32)
+      expect(id.endsWith("-w1")).toBe(true)
+      expect(id.startsWith("testbox-99-")).toBe(true)
+    }
+    const claimModels = ids.map((i) => i.claimModel)
+    expect(new Set(claimModels).size).toBe(3)
+    expect(claimModels[0]).toBe("meta_ember:muse-ember-1.1")
+    expect(claimModels[1]).toBe("gemini:gemini-2.5-flash")
+    expect(claimModels[2]).toBe("anthropic:claude-sonnet-4-5")
+    // Worker slots also distinct within a provider.
+    expect(meta.pool.identityForWorker(1).agentId).not.toBe(meta.pool.identityForWorker(0).agentId)
+    expect(meta.pool.identityForWorker(1).agentId.endsWith("-w2")).toBe(true)
+    // Cross-check against the canonical derivation.
+    expect(
+      deriveWorkerAgentId({ providerId: "meta_ember", modelId: "muse-ember-1.1", workerIndex: 1, hostName: HOST }).agentId,
+    ).toBe(agentIds[0])
+  })
+
+  test("Meta Ember has zero restrictions (no cutoff / auto-stop)", () => {
+    const preset = getAesirProvider("meta_ember")!
+    expect(preset.cutoffDate).toBeNull()
+    expect(preset.autoStop).toBe(false)
+    expect(preset.warningModal).toBe(false)
+    expect(preset.restrictions).toEqual([])
+    expect(preset.promotion).toBeNull()
+  })
+})
+
+describe("stale claim recovery", () => {
+  test("worker 0 releases sibling claims with each claim's OWN agent_id, ignoring foreign machines", async () => {
+    const coord = makeCoord()
+    const driver: SessionDriver = { async run() { return { outcome: "completed" } } }
+    const { pool } = await makePool({ coord, driver, workerCount: 2 })
+    coord.state.bandsHandler = () => []
+    const baseId = pool.identityForWorker(0).baseId
+    const ownW1 = pool.identityForWorker(0).agentId
+    const ownW2 = pool.identityForWorker(1).agentId
+    coord.state.statusHandler = () => ({
+      handle: "tester",
+      tier: "new",
+      tier_limits: { open_claims: 4 },
+      claims: [
+        { agent_id: ownW1, binary: "nwn2main.exe", unit: "0x00010000" },
+        { agent_id: ownW2, binary: "nwn2main.exe", unit: "0x00020000" },
+        { agent_id: "otherhost-abcd1234-w1", binary: "nwn2main.exe", unit: "0x00030000" },
+        { agent_id: `${baseId}-w9`, binary: "nwn2server.exe", unit: "0x00040000" },
+      ],
+    })
+
+    const started = await pool.start()
+    expect(started.pool_size).toBe(2)
+    expect(started.agent_ids).toEqual([ownW1, ownW2])
+
+    await waitFor(() => coord.calls.giveup.length >= 3, "stale giveups")
+    const released = coord.calls.giveup.filter((g) => g.reason === "recovered_stale_client_claim")
+    expect(released.length).toBe(3)
+    // Each stale claim released with its OWN id — w2's claim must not be
+    // released under w1's id (the Python bug this fixes).
+    expect(released).toContainEqual(expect.objectContaining({ agentId: ownW1, unit: "0x00010000" }))
+    expect(released).toContainEqual(expect.objectContaining({ agentId: ownW2, unit: "0x00020000" }))
+    expect(released).toContainEqual(expect.objectContaining({ agentId: `${baseId}-w9`, unit: "0x00040000" }))
+    expect(released.some((g) => String(g.agentId).startsWith("otherhost"))).toBe(false)
+    // start_here ran per worker with that worker's model-scoped id.
+    expect(coord.calls.startHere.length).toBe(2)
+    expect(coord.calls.startHere.map((c) => c.agent_id).sort()).toEqual([ownW1, ownW2].sort())
+
+    await pool.stop()
+  })
+})
+
+describe("1 unit = 1 fresh session lifecycle", () => {
+  test("claim -> fresh session per unit -> match increments counters & graph series; pack staged before session", async () => {
+    const coord = makeCoord()
+    const sessions: SessionRunRequest[] = []
+    const packChecks: boolean[] = []
+    let counter = 0
+    const driver: SessionDriver = {
+      async run(req: SessionRunRequest): Promise<SessionRunResult> {
+        counter++
+        sessions.push(req)
+        // Pack + work dirs must already be staged when the session starts.
+        const types = await readFile(join(req.packDir, "types.h"), "utf8").catch(() => "")
+        const srcStat = await stat(req.sourcePath).catch(() => null)
+        packChecks.push(types.includes("types for unit") && srcStat !== null)
+        expect(req.prompt).toContain(req.unit)
+        expect(req.permissions.some((p) => p.action === "shell" && p.effect === "deny")).toBe(true)
+        expect(req.mcp.headers.Authorization).toBe("Bearer ak_test_key_1234")
+        expect(req.mcp.url).toBe("https://nwn2.dnd35tools.top/mcp")
+        return {
+          sessionId: `ses_fresh_${counter}`,
+          outcome: "submitted",
+          submitted: true,
+          matched: true,
+          attempts: 2,
+          apiCalls: 3,
+        }
+      },
+    }
+    const events: Record<string, unknown>[] = []
+    const { pool, workspace } = await makePool({ coord, driver, maxMatches: 2, events: events as never })
+    const started = await pool.start()
+    const expectedId = pool.identityForWorker(0).agentId
+    expect(started.agent_ids).toEqual([expectedId])
+
+    await waitFor(() => pool.getState().matches >= 2, "two matches")
+    await pool.stop()
+
+    expect(sessions.length).toBe(2)
+    // Fresh session per unit: distinct session ids, units, titles, controllers.
+    expect(sessions[0]!.unit).not.toBe(sessions[1]!.unit)
+    expect(sessions[0]!.title).not.toBe(sessions[1]!.title)
+    expect(sessions[0]!.signal).not.toBe(sessions[1]!.signal)
+    expect(packChecks).toEqual([true, true])
+    // Claim used model-scoped id + colon model.
+    expect(coord.calls.claim.length).toBeGreaterThanOrEqual(2)
+    for (const c of coord.calls.claim) {
+      expect(c.req.agentId).toBe(expectedId)
+      expect(c.req.model).toBe("meta_ember:muse-ember-1.1")
+    }
+    const state = pool.getState()
+    expect(state.matches).toBe(2)
+    expect(state.bytes).toBeGreaterThan(0)
+    expect(state.apiCalls).toBeGreaterThanOrEqual(2)
+    expect(state.series.length).toBeGreaterThanOrEqual(2)
+    expect(state.graphSeries.length).toBe(state.series.length)
+    expect(state.series[state.series.length - 1]).toMatchObject({ matches: 2 })
+    // Submitted units are NOT given up.
+    expect(coord.calls.giveup).toEqual([])
+    // SSE-ish events emitted.
+    expect(events.some((e) => e.kind === "match")).toBe(true)
+    expect(events.some((e) => e.kind === "account")).toBe(true)
+    expect(events.some((e) => e.kind === "snapshot")).toBe(true)
+    // Work dirs exist on disk.
+    expect((await stat(join(workspace, "work"))).isDirectory()).toBe(true)
+  })
+
+  test("unsubmitted session triggers clean giveup (zero penalty), no match counted", async () => {
+    const coord = makeCoord()
+    coord.state.bandsHandler = () => {
+      // Idle after the first band so the loop cannot re-claim in a spin.
+      return coord.state.bandsCalls <= 1
+        ? [{ binary: "nwn2main.exe", size_band: "128-255", open_funcs: 5, unlocked: true }]
+        : []
+    }
+    const driver: SessionDriver = {
+      async run(req: SessionRunRequest): Promise<SessionRunResult> {
+        req.onEvent?.({ kind: "tool", name: "nwn2check", sessionId: "ses_x" })
+        return { sessionId: "ses_x", outcome: "completed", submitted: false, matched: false, attempts: 1 }
+      },
+    }
+    const { pool } = await makePool({ coord, driver, maxMatches: 5 })
+    await pool.start()
+    await waitFor(() => coord.calls.giveup.length >= 1, "giveup")
+    await pool.stop()
+
+    expect(pool.getState().matches).toBe(0)
+    const giveups = coord.calls.giveup.filter((g) => g.unit === "0x00010000")
+    expect(giveups.length).toBe(1)
+    expect(giveups[0]).toMatchObject({
+      binary: "nwn2main.exe",
+      agentId: pool.identityForWorker(0).agentId,
+    })
+    expect(String(giveups[0]!.reason)).toMatch(/^[a-z0-9_]+$/i)
+  })
+
+  test("409 claim race on first candidate falls through to the next candidate", async () => {
+    const coord = makeCoord()
+    let claimTries = 0
+    coord.state.claimHandler = (req) => {
+      claimTries++
+      if (String(req.unit) === "0x00010000") {
+        throw new CoordError({ status: 409, code: "already_claimed", message: "race lost" })
+      }
+      return {
+        binary: "nwn2main.exe",
+        unit: String(req.unit),
+        pack: { files: [{ path: "types.h", content: "// t" }] },
+      }
+    }
+    const seenUnits: string[] = []
+    const driver: SessionDriver = {
+      async run(req) {
+        seenUnits.push(req.unit)
+        return { outcome: "submitted", submitted: true, sessionId: "ses_race" }
+      },
+    }
+    const { pool } = await makePool({ coord, driver, maxMatches: 1 })
+    await pool.start()
+    await waitFor(() => pool.getState().matches >= 1, "match after race")
+    await pool.stop()
+    expect(claimTries).toBeGreaterThanOrEqual(2)
+    expect(seenUnits).toEqual(["0x00020000"])
+  })
+})
+
+describe("stop()", () => {
+  test("aborts the in-flight session and releases the active claim cleanly (exactly once)", async () => {
+    const coord = makeCoord()
+    let startedSession: Promise<void>
+    let resolveStarted!: () => void
+    startedSession = new Promise<void>((r) => { resolveStarted = r })
+    let sawAbort = false
+    let driverAbortCalled = false
+    const driver: SessionDriver = {
+      async run(req: SessionRunRequest): Promise<SessionRunResult> {
+        resolveStarted()
+        return await new Promise<SessionRunResult>((resolvePromise) => {
+          req.signal.addEventListener("abort", () => {
+            sawAbort = true
+            resolvePromise({ outcome: "aborted", sessionId: "ses_stop" })
+          }, { once: true })
+          // Safety net so a broken abort cannot hang the suite forever.
+          setTimeout(() => resolvePromise({ outcome: "aborted", sessionId: "ses_stop" }), 4000)
+        })
+      },
+      async abort() {
+        driverAbortCalled = true
+      },
+    }
+    const { pool } = await makePool({ coord, driver })
+    await pool.start()
+    await startedSession
+    await waitFor(() => pool.getState().workers[0]?.current?.unit === "0x00010000", "active claim")
+
+    const t0 = Date.now()
+    await pool.stop()
+    const elapsed = Date.now() - t0
+    expect(elapsed).toBeLessThan(5000)
+    expect(sawAbort).toBe(true)
+    expect(driverAbortCalled).toBe(true)
+
+    const giveups = coord.calls.giveup.filter((g) => g.unit === "0x00010000")
+    expect(giveups.length).toBe(1)
+    expect(giveups[0]).toMatchObject({ agentId: pool.identityForWorker(0).agentId, reason: "user_paused" })
+    expect(pool.getState().phase).toBe("paused")
+    expect(pool.getState().running).toBe(false)
+    // Idempotent second stop.
+    await pool.stop()
+  })
+})
+
+describe("agent_model fails fast", () => {
+  test("409 agent_model does not spin as a claim race: one claim, pool stops, driver never runs", async () => {
+    const coord = makeCoord()
+    coord.state.claimHandler = () => {
+      throw new CoordError({ status: 409, code: "agent_model", message: "agent keeps its model" })
+    }
+    let driverRuns = 0
+    const driver: SessionDriver = {
+      async run() {
+        driverRuns++
+        return { outcome: "completed" }
+      },
+    }
+    const events: Record<string, unknown>[] = []
+    const { pool } = await makePool({ coord, driver, events: events as never })
+    await pool.start()
+    await waitFor(() => pool.getState().phase === "paused" || pool.fatal !== null, "pool fatal/paused")
+    // Give a spinning implementation a chance to betray itself.
+    await new Promise((r) => setTimeout(r, 120))
+    expect(coord.calls.claim.length).toBe(1)
+    expect(driverRuns).toBe(0)
+    expect(events.some((e) => e.kind === "error" && /agent_model/.test(String(e.message)))).toBe(true)
+    await pool.stop()
+    expect(coord.calls.claim.length).toBe(1)
+  })
+})
+
+describe("injected prompt builder", () => {
+  test("opts.buildUnitSolvePrompt receives the unit context and its prompt reaches the driver", async () => {
+    const coord = makeCoord()
+    let capturedPrompt = ""
+    let capturedPerms: unknown = null
+    const driver: SessionDriver = {
+      async run(req) {
+        capturedPrompt = req.prompt
+        capturedPerms = req.permissions
+        return { outcome: "submitted", submitted: true, sessionId: "ses_inj" }
+      },
+    }
+    const { pool } = await makePool({
+      coord,
+      driver,
+      maxMatches: 1,
+      extra: {
+        buildUnitSolvePrompt: (input: Record<string, unknown>) => {
+          expect(input.binary).toBe("nwn2main.exe")
+          expect(input.claimModel).toBe("meta_ember:muse-ember-1.1")
+          return `custom prompt for ${String(input.unit)}`
+        },
+        // PERM-02: an injected ruleset that lacks the mandatory lockdown
+        // denies (webfetch/task/execute/external_directory) must be
+        // REJECTED and replaced with the validated fallback builder — the
+        // pool must never accept a host/test ruleset verbatim.
+        buildAesirSessionPermissions: () => [{ action: "shell", resource: "*", effect: "deny" }],
+      },
+    })
+    await pool.start()
+    await waitFor(() => pool.getState().matches >= 1, "injected-builder match")
+    await pool.stop()
+    expect(capturedPrompt).toContain("custom prompt for")
+    // The unvalidated injected ruleset must have been replaced by the
+    // fallback lockdown rules (mandatory denies present).
+    const perms = capturedPerms as Array<{ action: string; resource: string; effect: string }>
+    expect(Array.isArray(perms)).toBe(true)
+    expect(perms.some((r) => r.action === "webfetch" && r.resource === "*" && r.effect === "deny")).toBe(true)
+    expect(perms.some((r) => r.action === "task" && r.resource === "*" && r.effect === "deny")).toBe(true)
+    expect(perms.some((r) => r.action === "execute" && r.resource === "*" && r.effect === "deny")).toBe(true)
+    expect(perms.some((r) => (r.action === "bash" || r.action === "shell") && r.effect === "allow" && r.resource.startsWith("*"))).toBe(false)
+  })
+})
+
+describe("OpenCodeSessionDriver (mock fetch)", () => {
+  test("attaches MCP with Bearer, creates session with model+permissions, prompts, waits, reports submitted", async () => {
+    const requests: Array<{ method: string; url: string; body: unknown }> = []
+    const fetchImpl = (async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? "GET"
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+      requests.push({ method, url: String(url), body })
+      const u = String(url)
+      if (u.includes("/api/event")) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const enc = new TextEncoder()
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ id: "e1", type: "server.connected", created: 1, data: { stream: "s1" } })}\n\n`))
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ id: "e2", type: "session.tool.called", created: 2, data: { sessionID: "ses_drv", name: "nwn2_submit" } })}\n\n`))
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ id: "e3", type: "session.execution.succeeded", created: 3, data: { sessionID: "ses_drv" } })}\n\n`))
+            controller.close()
+          },
+        })
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } })
+      }
+      if (u.includes("/api/experimental/mcp/")) {
+        return Response.json({ ok: true })
+      }
+      if (u.includes("/api/mcp")) {
+        return Response.json({ data: [{ name: "nwn2", status: { status: "connected" } }] })
+      }
+      if (u.includes("/api/model")) {
+        return Response.json({ data: [{ providerID: "meta_ember", id: "muse-ember-1.1" }] })
+      }
+      if (u.endsWith("/api/session")) {
+        return Response.json({ data: { id: "ses_drv", model: body?.model } })
+      }
+      if (u.includes("/prompt")) return Response.json({ data: { queued: true } })
+      if (u.includes("/wait")) {
+        await new Promise((r) => setTimeout(r, 60))
+        return Response.json({ data: {} })
+      }
+      if (u.includes("/message")) {
+        return Response.json({ data: [{ text: "MATCH-BYTES submitted" }] })
+      }
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const driver = new OpenCodeSessionDriver({
+      baseUrl: "http://127.0.0.1:40999",
+      password: "testpw",
+      fetchImpl,
+      pollIntervalMs: 5,
+    })
+    const result = await driver.run({
+      workerIndex: 0,
+      workerNumber: 1,
+      worker: 0,
+      agentId: "testbox-99-abcd1234-w1",
+      agent_id: "testbox-99-abcd1234-w1",
+      title: "aesir:nwn2main.exe:0x00010000",
+      providerId: "meta_ember",
+      providerID: "meta_ember",
+      opencodeProviderId: "meta_ember",
+      model: "muse-ember-1.1",
+      modelId: "muse-ember-1.1",
+      modelID: "muse-ember-1.1",
+      normalizedModel: "muse-ember-1.1",
+      claimModel: "meta_ember:muse-ember-1.1",
+      binary: "nwn2main.exe",
+      unit: "0x00010000",
+      workspace: "/tmp/aesir-drv-test",
+      cwd: "/tmp/aesir-drv-test/work",
+      packDir: "/tmp/aesir-drv-test/packs",
+      pack_dir: "/tmp/aesir-drv-test/packs",
+      workDir: "/tmp/aesir-drv-test/work",
+      outputDir: "/tmp/aesir-drv-test/work",
+      work_dir: "/tmp/aesir-drv-test/work",
+      sourcePath: "/tmp/aesir-drv-test/work/x.cpp",
+      source_path: "/tmp/aesir-drv-test/work/x.cpp",
+      prompt: "solve the unit",
+      permissions: [{ action: "shell", resource: "*", effect: "deny" }],
+      permission: [{ action: "shell", resource: "*", effect: "deny" }],
+      mcp: {
+        serverName: "nwn2",
+        name: "nwn2",
+        type: "remote",
+        url: "https://nwn2.dnd35tools.top/mcp",
+        headers: { Authorization: "Bearer ak_secret_9999" },
+        oauth: false,
+        protocol: "auto",
+      },
+      mcpServer: {
+        serverName: "nwn2",
+        name: "nwn2",
+        type: "remote",
+        url: "https://nwn2.dnd35tools.top/mcp",
+        headers: { Authorization: "Bearer ak_secret_9999" },
+        oauth: false,
+        protocol: "auto",
+      },
+      mcpServers: ["nwn2"],
+      packFiles: [],
+      signal: new AbortController().signal,
+    })
+
+    expect(result.sessionId).toBe("ses_drv")
+    expect(result.submitted).toBe(true)
+    const put = requests.find((r) => r.method === "PUT" && r.url.includes("/api/experimental/mcp/nwn2"))
+    expect(put).toBeTruthy()
+    expect((put!.body as Record<string, unknown>).config).toMatchObject({
+      type: "remote",
+      url: "https://nwn2.dnd35tools.top/mcp",
+      headers: { Authorization: "Bearer ak_secret_9999" },
+      oauth: false,
+    })
+    const create = requests.find((r) => r.method === "POST" && r.url.endsWith("/api/session"))
+    expect(create).toBeTruthy()
+    expect((create!.body as Record<string, unknown>).model).toEqual({ providerID: "meta_ember", id: "muse-ember-1.1" })
+    expect((create!.body as Record<string, unknown>).permissions).toEqual([
+      { action: "shell", resource: "*", effect: "deny" },
+    ])
+    expect(requests.some((r) => r.url.includes("/prompt"))).toBe(true)
+    expect(requests.some((r) => r.url.includes("/wait"))).toBe(true)
+  })
+})

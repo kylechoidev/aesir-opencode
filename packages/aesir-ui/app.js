@@ -1,0 +1,1707 @@
+/* ==========================================================================
+   Project Aesir — Contributor UI logic (packages/aesir-ui/app.js)
+   Vanilla ES module, zero build step, zero framework dependencies.
+   The server serves this file (and graph.js / styles.css) directly.
+
+   Strict SETI@home mode: friendly, clean, one Start/Stop button for
+   non-programmers. Meta AI Ember 1.1 is simply pre-selected by default
+   (helpful link to dev.meta.ai) and users can freely switch to any other
+   provider with remembered per-provider keys & models — completely free,
+   simple, and welcoming for everyone.
+
+   Endpoints (specs 02 §3, 03 §6, 04 §2.9–2.12):
+     GET  /aesir/status            snapshot (setup / pairing / account / pool)
+     GET  /aesir/progress          community progress (fallback: /api/v1/progress)
+     POST /aesir/setup/auto-detect find the GoG NWN2 1.23 folder
+     POST /aesir/setup/browse-game verify a folder server-side
+     POST /aesir/setup/run         one-click kit + toolchain (fallback: /aesir/setup)
+     POST /aesir/setup/pair/start  GitHub device-code pairing
+     POST /aesir/setup/pair/cancel cancel pairing
+     POST /aesir/setup/key         manual Aesir key fallback
+     POST /aesir/pick-folder       folder picker fallback (plain browser)
+     GET  /aesir/providers         curated providers + live models
+     GET|POST /aesir/config        selection, provider defs, keys (write-only)
+     POST /aesir/providers/test    cheap connection probe
+     POST /aesir/worker/start      Start Helping
+     POST /aesir/worker/stop       Stop Helping
+     GET  /aesir/events            SSE stream (auto-reconnect)
+   Keys are write-only here: typed keys are sent once, never echoed back,
+   never logged, and the field is cleared immediately after saving.
+   ========================================================================== */
+
+import { createProgressGraph, formatBytes } from "./graph.js";
+
+const $ = (id) => document.getElementById(id);
+
+/* ------------------------------------------------------------------ utils */
+
+const intFmt = new Intl.NumberFormat();
+const fmtInt = (n) => intFmt.format(Math.max(0, Math.round(Number(n) || 0)));
+
+/**
+ * Redact anything key-shaped before it reaches the screen or log.
+ * Mirrors the server-side shared pattern set (SECRET-01): `LLM_`, `oc_sk_`,
+ * `sk-ant-`, `sk-or-v1-`, `sk-`, `AIza`, `ak_`, `Bearer …`, `token=` /
+ * `x-aesir-token:` values, and URL userinfo.
+ */
+export function scrub(text) {
+  return String(text ?? "")
+    .replace(/Bearer\s+[A-Za-z0-9._\-~+/=]{4,}/gi, "Bearer …")
+    .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@:]+(?::[^\s/@]*)?@/g, "$1…@")
+    .replace(/LLM_[A-Za-z0-9_\-]{4,}/g, "…")
+    .replace(/oc_sk_[A-Za-z0-9_\-]{4,}/g, "…")
+    .replace(/sk-ant-[A-Za-z0-9_\-]{4,}/g, "…")
+    .replace(/sk-or-v1-[A-Za-z0-9_\-]{4,}/g, "…")
+    .replace(/AIza[A-Za-z0-9_\-]{4,}/g, "…")
+    .replace(/\bak_[A-Za-z0-9_\-]{4,}/g, "ak_…")
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{8,}/g, "…")
+    .replace(/sk-[A-Za-z0-9_\-]{4,}/g, "sk-…")
+    .replace(
+      /(api[_-]?key|apikey|auth[_-]?token|access[_-]?token|x-api-key|x-goog-api-key|token|x-aesir-token|x-aesir-launcher-token)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      "$1=…",
+    )
+    .replace(/(authorization\s*[:=]\s*)\S+/gi, "$1…");
+}
+
+function clock(ts) {
+  const d = typeof ts === "number" && Number.isFinite(ts)
+    ? new Date(ts * 1000 > 8.64e12 ? ts : ts * 1000 < 0 ? Date.now() : (ts > 1e12 ? ts : ts * 1000))
+    : new Date();
+  // SSE ts may be seconds or ms; normalise into a sane Date.
+  const t = typeof ts === "number" && Number.isFinite(ts) ? ts : Date.now();
+  const ms = t > 1e12 ? t : t * 1000;
+  const date = new Date(ms > 0 && ms < 8.64e12 ? ms : Date.now());
+  void d;
+  return date.toLocaleTimeString([], { hour12: false });
+}
+
+/** Unwrap {data:{…}} / {result:{…}} envelopes; pass anything else through. */
+function unwrap(payload) {
+  if (payload && typeof payload === "object") {
+    if (payload.data && typeof payload.data === "object") return payload.data;
+    if (payload.result && typeof payload.result === "object") return payload.result;
+  }
+  return payload ?? {};
+}
+
+function pick(obj, names) {
+  for (const n of names) {
+    if (obj && obj[n] !== undefined && obj[n] !== null && obj[n] !== "") return obj[n];
+  }
+  return undefined;
+}
+
+class ApiError extends Error {
+  constructor(message, status, code) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/**
+ * Small JSON fetch with timeout. Throws ApiError with the server's friendly
+ * message ({error:{code,message}} or {message}) when available.
+ */
+async function api(path, { method = "GET", body, timeoutMs = 30000 } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let res;
+  try {
+    // F-01: the initial authorized navigation mints an HttpOnly session
+    // cookie (see router.ts), so same-origin fetch authenticates via the
+    // cookie alone; `credentials: "same-origin"` makes that explicit and
+    // works even where WebView2 header injection is unavailable. When the
+    // launcher injected the token global, present it as Bearer too.
+    const tokenGlobal = typeof window !== "undefined" ? window.__AESIR_LAUNCHER_TOKEN : undefined;
+    res = await fetch(path, {
+      method,
+      signal: ctrl.signal,
+      credentials: "same-origin",
+      headers: {
+        Accept: "application/json",
+        ...(typeof tokenGlobal === "string" && tokenGlobal ? { Authorization: `Bearer ${tokenGlobal}` } : {}),
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch (e) {
+    clearTimeout(timer);
+    throw new ApiError(
+      e && e.name === "AbortError" ? "That took too long — please try again." : "Couldn't reach the local helper — is Project Aesir running?",
+      0,
+      e && e.name === "AbortError" ? "timeout" : "network_error",
+    );
+  }
+  clearTimeout(timer);
+
+  const text = await res.text().catch(() => "");
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+
+  if (!res.ok) {
+    const errObj = json && typeof json === "object" ? (json.error ?? json) : null;
+    const message = scrub(
+      (errObj && (errObj.message || errObj.error)) ||
+      json?.message ||
+      `Request failed (${res.status})`,
+    );
+    const code = (errObj && (errObj.code || errObj.error_code)) || "";
+    throw new ApiError(message, res.status, code);
+  }
+  return json;
+}
+
+/** Try paths in order; only a 404 falls through to the next candidate. */
+async function apiAny(paths, opts) {
+  let lastErr;
+  for (const p of paths) {
+    try {
+      return await api(p, opts);
+    } catch (e) {
+      lastErr = e;
+      if (!(e instanceof ApiError) || e.status !== 404) throw e;
+    }
+  }
+  throw lastErr;
+}
+
+/* --------------------------------------------------------------- DOM refs */
+
+const els = {
+  sseStatus: $("sse-status"),
+  communityPct: $("community-pct"),
+  communityBar: $("community-bar"),
+  communityFill: $("community-fill"),
+  communityDetail: $("community-detail"),
+  communityHelpers: $("community-helpers"),
+
+  gameBadge: $("game-badge"),
+  gamePath: $("game-path"),
+  browseGame: $("browse-game"),
+  verifyGame: $("verify-game"),
+  autodetectGame: $("autodetect-game"),
+  gameDetail: $("game-detail"),
+  gameMsg: $("game-msg"),
+
+  kitBadge: $("kit-badge"),
+  kitPct: $("kit-pct"),
+  kitBar: $("kit-bar"),
+  kitFill: $("kit-fill"),
+  kitMsg: $("kit-msg"),
+  setupKit: $("setup-kit"),
+
+  pairBadge: $("pair-badge"),
+  pairStart: $("pair-start"),
+  pairBox: $("pair-box"),
+  pairCode: $("pair-code"),
+  pairLink: $("pair-link"),
+  pairCancel: $("pair-cancel"),
+  pairMsg: $("pair-msg"),
+  aesirKey: $("aesir-key"),
+  saveAesirKey: $("save-aesir-key"),
+
+  providerSelect: $("provider-select"),
+  metaHelp: $("meta-help"),
+  providerHelp: $("provider-help"),
+  modelSelect: $("model-select"),
+  modelCustom: $("model-custom"),
+  customBaseRow: $("custom-base-row"),
+  customBaseUrl: $("custom-base-url"),
+  apiKey: $("api-key"),
+  keySavedBadge: $("key-saved-badge"),
+  saveKey: $("save-key"),
+  testProvider: $("test-provider"),
+  providerMsg: $("provider-msg"),
+
+  workerCount: $("worker-count"),
+  capApiCalls: $("cap-api-calls"),
+  capMatches: $("cap-matches"),
+
+  startStop: $("start-stop"),
+  poolBadge: $("pool-badge"),
+  startHint: $("start-hint"),
+
+  tileFunctions: $("tile-functions"),
+  tileBytes: $("tile-bytes"),
+  tileAssists: $("tile-assists"),
+  tileHelpers: $("tile-helpers"),
+
+  graphCanvas: $("progress-graph"),
+  activityFeed: $("activity-feed"),
+  techDrawer: $("tech-drawer"),
+  techLog: $("tech-log"),
+  clearTech: $("clear-tech"),
+};
+
+let graph = null;
+
+/* ------------------------------------------------------------------ state */
+
+const state = {
+  providers: [],               // normalised rows from /aesir/providers
+  running: false,
+  phase: "idle",               // running | pausing | paused | idle
+  counters: { matches: 0, bytes: 0, assists: 0 },
+  helpers: null,               // community active helpers (from progress)
+  gameFolder: "",              // last verified folder (if any)
+  gameOk: false,
+  accountSig: "",
+  setupPoll: null,
+  seenEvents: new Set(),       // SSE id dedupe
+  applyingRemote: false,       // guards persist-on-change loops
+  persistTimer: 0,
+  lastFeedMsg: "",
+  lastFeedAt: 0,
+  pendingStart: false,
+};
+
+/* ------------------------------------------------------------- tiny views */
+
+function setPill(el, text, kind = "") {
+  if (!el) return;
+  el.textContent = text;
+  el.className = `pill${kind ? ` pill-${kind}` : ""}`;
+}
+
+function setMsg(el, text, kind = "") {
+  if (!el) return;
+  el.textContent = text ? scrub(text) : "";
+  el.className = `small msg${kind ? ` ${kind}` : ""}`;
+}
+
+function setBar(barEl, fillEl, pct) {
+  const p = Math.max(0, Math.min(100, Number(pct) || 0));
+  if (fillEl) fillEl.style.width = `${p}%`;
+  if (barEl) barEl.setAttribute("aria-valuenow", String(Math.round(p)));
+}
+
+function logTech(kind, message) {
+  if (!els.techLog) return;
+  const li = document.createElement("li");
+  if (kind === "error") li.className = "t-error";
+  const t = document.createElement("span");
+  t.className = "t-time";
+  t.textContent = `${clock(Date.now())} `;
+  const k = document.createElement("span");
+  k.className = "t-kind";
+  k.textContent = `[${kind}] `;
+  li.append(t, k, document.createTextNode(scrub(message)));
+  els.techLog.appendChild(li);
+  while (els.techLog.children.length > 200) els.techLog.firstElementChild.remove();
+  if (els.techDrawer && els.techDrawer.open) els.techLog.scrollTop = els.techLog.scrollHeight;
+}
+
+/** Friendly live feed (newest first). Server strings go through textContent. */
+function addActivity(message, kind = "") {
+  if (!els.activityFeed) return;
+  const text = scrub(message).trim();
+  if (!text) return;
+  const now = Date.now();
+  if (text === state.lastFeedMsg && now - state.lastFeedAt < 2500) return;
+  state.lastFeedMsg = text;
+  state.lastFeedAt = now;
+
+  const empty = els.activityFeed.querySelector(".activity-empty");
+  if (empty) empty.remove();
+
+  const li = document.createElement("li");
+  if (kind) li.className = `kind-${kind}`;
+  const when = document.createElement("span");
+  when.className = "when";
+  when.textContent = clock(now);
+  li.append(document.createTextNode(text), when);
+  els.activityFeed.prepend(li);
+  while (els.activityFeed.children.length > 30) els.activityFeed.lastElementChild.remove();
+}
+
+function updateTiles() {
+  if (els.tileFunctions) els.tileFunctions.textContent = fmtInt(state.counters.matches);
+  if (els.tileBytes) els.tileBytes.textContent = formatBytes(state.counters.bytes);
+  if (els.tileAssists) els.tileAssists.textContent = fmtInt(state.counters.assists);
+  if (els.tileHelpers) els.tileHelpers.textContent = state.helpers === null ? "—" : fmtInt(state.helpers);
+}
+
+function pushGraph() {
+  if (!graph) return;
+  try {
+    graph.push({ bytes: state.counters.bytes, functions: state.counters.matches });
+  } catch {
+    /* graph is decorative — never break the app */
+  }
+}
+
+/* -------------------------------------------------------- community progress */
+
+async function loadProgress() {
+  try {
+    const payload = await apiAny(["/aesir/progress", "/api/v1/progress"], { timeoutMs: 15000 });
+    const d = unwrap(payload);
+    const src = (d && typeof d === "object" && (d.progress ?? d.community ?? d.stats)) || d;
+
+    // F-03 defence in depth: the server now aggregates `binaries[]` into the
+    // flat counters, but if a raw coordinator shape ever reaches the UI
+    // again, sum it here instead of rendering NaN/"Underway".
+    const binaries = Array.isArray(src && src.binaries) ? src.binaries : null;
+    const sumBinaries = (keys) =>
+      binaries
+        ? binaries.reduce((acc, b) => {
+            for (const k of keys) {
+              const v = b && typeof b === "object" ? b[k] : undefined;
+              if (typeof v === "number" && Number.isFinite(v)) return acc + v;
+            }
+            return acc;
+          }, 0)
+        : NaN;
+
+    const funcsMatched =
+      Number(pick(src, ["functions_matched", "matched_functions", "functionsMatched", "funcs_matched", "matched"])) ||
+      sumBinaries(["verified", "units_verified", "functions_matched"]);
+    const funcsTotal =
+      Number(pick(src, ["functions_total", "total_functions", "functionsTotal", "funcs_total", "total"])) ||
+      sumBinaries(["units", "functions_total", "total"]);
+    const bytesMatched =
+      Number(pick(src, ["bytes_matched", "matched_bytes", "bytesMatched"])) ||
+      sumBinaries(["verified_bytes", "bytes", "bytes_matched"]);
+    const bytesTotal =
+      Number(pick(src, ["bytes_total", "total_bytes", "bytesTotal"])) || sumBinaries(["bytes_total", "bytes"]);
+    const helpers = pick(src, ["active_helpers", "helpers_online", "online_helpers", "activeHelpers", "helpers", "contributors_online"]);
+
+    let pct = Number(pick(src, ["pct", "percent", "percentage", "progress_pct", "completion_pct", "progress_percent"]));
+    if (!(pct >= 0)) {
+      if (bytesTotal > 0) pct = (bytesMatched / bytesTotal) * 100;
+      else if (funcsTotal > 0) pct = (funcsMatched / funcsTotal) * 100;
+      else pct = NaN;
+    }
+
+    if (Number.isFinite(helpers)) {
+      state.helpers = Number(helpers);
+      updateTiles();
+    }
+
+    if (Number.isFinite(pct)) {
+      const shown = pct >= 99.95 ? "100%" : `${pct.toFixed(1).replace(/\.0$/, "")}%`;
+      els.communityPct.textContent = shown;
+      setBar(els.communityBar, els.communityFill, pct);
+      const parts = [];
+      if (funcsTotal > 0) parts.push(`${fmtInt(funcsMatched)} of ${fmtInt(funcsTotal)} functions`);
+      if (bytesTotal > 0) parts.push(`${formatBytes(bytesMatched)} of ${formatBytes(bytesTotal)} recovered`);
+      els.communityDetail.textContent = parts.length ? parts.join(" · ") : "Recovery in progress — thank you, helpers!";
+    } else {
+      els.communityPct.textContent = "Underway";
+      els.communityDetail.textContent = "The community is restoring NWN2 function by function.";
+    }
+    if (Number.isFinite(helpers)) {
+      els.communityHelpers.textContent = `${fmtInt(helpers)} helpers online now`;
+    }
+  } catch (e) {
+    els.communityDetail.textContent = "Community progress will appear when the helper connects.";
+    logTech("info", `Community progress unavailable: ${e.message}`);
+  }
+}
+
+/* ------------------------------------------------------------- game folder */
+
+function renderGame(result) {
+  if (!result || typeof result !== "object") {
+    if (!state.gameOk) setPill(els.gameBadge, "Not found yet", "warn");
+    return;
+  }
+  const verified = result.verified_files;
+  const count = Array.isArray(verified)
+    ? verified.length
+    : verified && typeof verified === "object"
+      ? Object.keys(verified).length
+      : Number(result.verified_count ?? result.verified_files_count ?? 0) || 0;
+  const core = Number(result.core_count ?? 0) || 0;
+
+  if (result.ok) {
+    state.gameOk = true;
+    if (result.folder) {
+      state.gameFolder = String(result.folder);
+      if (document.activeElement !== els.gamePath) els.gamePath.value = state.gameFolder;
+    }
+    setPill(els.gameBadge, `Verified ✓ ${count} files`, "ok");
+    const base = state.gameFolder ? state.gameFolder.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : "";
+    els.gameDetail.textContent = `${base ? `${base} · ` : ""}GoG 1.23 matched · ${core}/8 core binaries ready`;
+    if (result.message) setMsg(els.gameMsg, result.message, "ok");
+  } else {
+    state.gameOk = false;
+    if (result.is_wrong_version) {
+      setPill(els.gameBadge, "Different edition", "err");
+    } else if (Array.isArray(result.locked_files) && result.locked_files.length > 0) {
+      setPill(els.gameBadge, "Files in use", "warn");
+    } else if (Array.isArray(result.mismatched_files) && result.mismatched_files.length > 0) {
+      setPill(els.gameBadge, "Files don't match", "err");
+    } else {
+      setPill(els.gameBadge, "Not verified yet", "warn");
+    }
+    els.gameDetail.textContent = count > 0 ? `${count} files matched so far` : "";
+    setMsg(els.gameMsg, result.message || "Pick the folder that contains nwn2main.exe, then press Verify.", "warn");
+  }
+}
+
+async function verifyGame(folder) {
+  const path = (folder ?? els.gamePath.value ?? "").trim().replace(/^["']+|["']+$/g, "");
+  if (!path) {
+    setMsg(els.gameMsg, "Paste or browse to your NWN2 folder first.", "warn");
+    els.gamePath.focus();
+    return null;
+  }
+  setMsg(els.gameMsg, "Checking your game folder locally…");
+  try {
+    const payload = await apiAny(["/aesir/setup/browse-game"], {
+      method: "POST",
+      body: { folder: path },
+      timeoutMs: 120000,
+    });
+    const result = unwrap(payload);
+    renderGame(result);
+    logTech("info", `Game folder check: ${result.ok ? "verified" : "not verified"} (${result.message || path})`);
+    return result;
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) {
+      try {
+        const payload = await api("/aesir/setup/browse-game", {
+          method: "POST",
+          body: { path },
+          timeoutMs: 120000,
+        });
+        const result = unwrap(payload);
+        renderGame(result);
+        return result;
+      } catch (e2) {
+        setMsg(els.gameMsg, e2.message, "err");
+        logTech("error", `Game folder check failed: ${e2.message}`);
+        return null;
+      }
+    }
+    setMsg(els.gameMsg, e.message, "err");
+    logTech("error", `Game folder check failed: ${e.message}`);
+    return null;
+  }
+}
+
+async function autoDetect({ quiet = false } = {}) {
+  if (!quiet) setMsg(els.gameMsg, "Looking for your GoG NWN2 install…");
+  try {
+    const payload = await api("/aesir/setup/auto-detect", {
+      method: "POST",
+      body: {},
+      timeoutMs: 180000,
+    });
+    const d = unwrap(payload);
+    const found = d.found ?? d.result ?? null;
+    if (found && found.ok) {
+      renderGame(found);
+      if (els.gamePath.value !== state.gameFolder) els.gamePath.value = state.gameFolder;
+      addActivity("Found your GoG NWN2 1.23 folder automatically ✓", "match");
+      return found;
+    }
+    if (found) renderGame(found);
+    const cands = Array.isArray(d.candidates) ? d.candidates.slice(0, 5) : [];
+    if (cands.length) logTech("info", `Auto-detect candidates checked: ${cands.map((c) => String(c).split(/[\\/]/).pop()).join(", ")}`);
+    if (!quiet) {
+      setPill(els.gameBadge, "Not found yet", "warn");
+      setMsg(els.gameMsg, "Couldn't find it automatically — press Browse and pick the folder containing nwn2main.exe.", "warn");
+    }
+    return null;
+  } catch (e) {
+    logTech("info", `Auto-detect unavailable: ${e.message}`);
+    if (!quiet) setMsg(els.gameMsg, "Automatic search isn't available — press Browse to pick your folder.", "warn");
+    return null;
+  }
+}
+
+/* Native folder picker: WebView2 IPC first (launcher), server endpoint
+   second (plain browser), manual path always available as the fallback. */
+let pendingPick = null;
+
+function pickFolderNative(currentPath) {
+  return new Promise((resolve) => {
+    let done = false;
+    let t1 = 0;
+    let t2 = 0;
+    const pickId = `pick-${Date.now().toString(36)}`;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(t1);
+      clearTimeout(t2);
+      if (pendingPick === finish) pendingPick = null;
+      resolve(value || null);
+    };
+    pendingPick = finish;
+
+    // Primary contract for the embedded launcher (04 §2.11): plain-string
+    // message, answered via window.__aesirFolderPicked below.
+    try {
+      window.ipc.postMessage("pick-folder");
+    } catch {
+      finish(null);
+      return;
+    }
+    // Some launcher builds expect the JSON form — offer it if the plain
+    // string goes unanswered, so both shapes work.
+    t1 = setTimeout(() => {
+      try {
+        window.ipc.postMessage(JSON.stringify({
+          type: "aesir:pick-folder",
+          id: pickId,
+          title: "Browse NWN2 Folder",
+          defaultPath: currentPath || "",
+        }));
+      } catch { /* manual fallback remains */ }
+      t2 = setTimeout(() => finish(null), 30000);
+    }, 1500);
+  });
+}
+
+/* Launcher replies: window.__aesirFolderPicked("<id>", "<path or null>") */
+window.__aesirFolderPicked = (...args) => {
+  let path = null;
+  if (args.length >= 2) path = args[1];
+  else if (args.length === 1 && typeof args[0] === "string" && /[\\/]/.test(args[0])) path = args[0];
+  if (pendingPick) pendingPick(path ? String(path) : null);
+};
+
+async function browseForGame() {
+  const current = els.gamePath.value.trim();
+  if (window.ipc && typeof window.ipc.postMessage === "function") {
+    setMsg(els.gameMsg, "Choose your NWN2 folder in the dialog…");
+    const path = await pickFolderNative(current);
+    if (path) {
+      els.gamePath.value = path;
+      await verifyGame(path);
+      return;
+    }
+    setMsg(els.gameMsg, "No folder chosen — you can paste the path above and press Verify.", "warn");
+    els.gamePath.focus();
+    return;
+  }
+  // Plain-browser fallback: ask the local server to open the dialog.
+  try {
+    const payload = await api("/aesir/pick-folder", {
+      method: "POST",
+      body: { title: "Browse NWN2 Folder", defaultPath: current || undefined },
+      timeoutMs: 120000,
+    });
+    const d = unwrap(payload);
+    const path = d.path ?? d.folder ?? null;
+    if (path) {
+      els.gamePath.value = String(path);
+      await verifyGame(String(path));
+      return;
+    }
+  } catch (e) {
+    logTech("info", `Server folder picker unavailable: ${e.message}`);
+  }
+  setMsg(els.gameMsg, "Type or paste your NWN2 folder path above, then press Verify.", "warn");
+  els.gamePath.focus();
+}
+
+/* ------------------------------------------------------------- kit setup */
+
+function renderKit(setup) {
+  if (!setup || typeof setup !== "object") return;
+  const pct = Number(setup.pct ?? setup.percent ?? 0) || 0;
+  const stage = String(setup.stage ?? "idle");
+
+  if (stage === "running") {
+    setPill(els.kitBadge, "Setting up…", "gold");
+    setBar(els.kitBar, els.kitFill, pct);
+    els.kitPct.textContent = `${Math.round(pct)}%`;
+    if (setup.message) setMsg(els.kitMsg, setup.message);
+    return;
+  }
+  if (stage === "done") {
+    const ok = setup.toolchain_ok === true || (setup.doctor && setup.doctor.ok === true);
+    setPill(els.kitBadge, ok ? "Ready ✓" : "Almost — check details", ok ? "ok" : "warn");
+    setBar(els.kitBar, els.kitFill, ok ? 100 : pct);
+    els.kitPct.textContent = ok ? "100%" : `${Math.round(pct)}%`;
+    setMsg(els.kitMsg, setup.message || (ok ? "Compiler & checker kit ready." : "Setup finished — see the Technical Log if anything looks off."), ok ? "ok" : "warn");
+    stopSetupPoll();
+    return;
+  }
+  if (stage === "failed") {
+    setPill(els.kitBadge, "Setup hit a snag", "err");
+    setBar(els.kitBar, els.kitFill, pct);
+    els.kitPct.textContent = `${Math.round(pct)}%`;
+    setMsg(els.kitMsg, setup.message || "Setup didn't finish — press the button to try again, or open the Technical Log.", "err");
+    stopSetupPoll();
+    return;
+  }
+  // idle
+  if (setup.toolchain_ok === true) {
+    setPill(els.kitBadge, "Ready ✓", "ok");
+    setBar(els.kitBar, els.kitFill, 100);
+    els.kitPct.textContent = "100%";
+    if (setup.message) setMsg(els.kitMsg, setup.message, "ok");
+  } else if (!els.kitBadge.textContent.includes("Setting up")) {
+    setPill(els.kitBadge, "Not set up yet", "");
+    if (!state.setupPoll) {
+      setBar(els.kitBar, els.kitFill, pct);
+      els.kitPct.textContent = pct > 0 ? `${Math.round(pct)}%` : "—";
+    }
+  }
+}
+
+function startSetupPoll() {
+  stopSetupPoll();
+  state.setupPoll = setInterval(async () => {
+    try {
+      const st = unwrap(await api("/aesir/status", { timeoutMs: 10000 }));
+      if (st && st.setup) renderKit(st.setup);
+    } catch { /* SSE is primary; polling is a safety net */ }
+  }, 3000);
+}
+
+function stopSetupPoll() {
+  if (state.setupPoll) {
+    clearInterval(state.setupPoll);
+    state.setupPoll = null;
+  }
+}
+
+async function startSetup() {
+  els.setupKit.disabled = true;
+  setPill(els.kitBadge, "Setting up…", "gold");
+  setMsg(els.kitMsg, "Starting one-click setup…");
+  els.setupKit.textContent = "Setting up…";
+  const body = {};
+  const folder = (state.gameFolder || els.gamePath.value || "").trim();
+  if (folder) body.game_dir = folder;
+  try {
+    await apiAny(["/aesir/setup/run", "/aesir/setup"], { method: "POST", body, timeoutMs: 60000 });
+    startSetupPoll();
+    setMsg(els.kitMsg, "Working… progress appears here live. This can take a few minutes the first time.");
+    addActivity("One-click setup started — compiler & checker kit downloading…", "progress");
+    logTech("info", "Kit setup requested (POST /aesir/setup/run)");
+  } catch (e) {
+    setPill(els.kitBadge, "Setup didn't start", "err");
+    setMsg(els.kitMsg, e.message, "err");
+    logTech("error", `Setup request failed: ${e.message}`);
+    els.setupKit.disabled = false;
+    els.setupKit.textContent = "Set Up Automatically";
+  }
+}
+
+/* --------------------------------------------------------------- pairing */
+
+function safeHttpUrl(u) {
+  try {
+    const url = new URL(String(u));
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+function renderPairCode(code, url) {
+  const u = safeHttpUrl(url);
+  if (code) {
+    els.pairCode.textContent = String(code);
+    els.pairBox.hidden = false;
+  }
+  if (u) els.pairLink.href = u;
+  if (code || u) els.pairBox.hidden = false;
+}
+
+function renderPairing(pairing, account) {
+  const acct = account && typeof account === "object" ? account : null;
+  const handle = acct && acct.handle ? ` @${acct.handle}` : "";
+  const st = pairing && typeof pairing === "object" ? String(pairing.state ?? "idle") : "idle";
+
+  if (st === "paired" || (acct && acct.handle)) {
+    setPill(els.pairBadge, `Connected ✓${handle}`, "ok");
+    els.pairBox.hidden = true;
+    if (acct && acct.paused_until) {
+      setMsg(els.pairMsg, `Your community account is paused until ${acct.paused_until}. Helpers can check details in their account page.`, "warn");
+    } else if (pairing && pairing.key_hint) {
+      setMsg(els.pairMsg, `Signed in${handle} · key ${pairing.key_hint}`, "ok");
+    } else {
+      setMsg(els.pairMsg, `Signed in${handle} — thank you!`, "ok");
+    }
+    return;
+  }
+  if (st === "awaiting") {
+    setPill(els.pairBadge, "Waiting for approval…", "gold");
+    if (pairing.user_code || pairing.verification_url) {
+      renderPairCode(pairing.user_code || "", pairing.verification_url || pairing.verification_uri_complete || "");
+    }
+    setMsg(els.pairMsg, "Approve the code in your browser, then this page updates by itself.");
+    return;
+  }
+  if (st === "failed") {
+    setPill(els.pairBadge, "Pairing failed", "err");
+    els.pairBox.hidden = true;
+    setMsg(els.pairMsg, "That pairing attempt didn't complete — press Connect with GitHub for a fresh code.", "warn");
+    return;
+  }
+  // idle
+  if (pairing && pairing.key_hint) {
+    setPill(els.pairBadge, "Connected ✓", "ok");
+    setMsg(els.pairMsg, `Key ${pairing.key_hint} on file.`, "ok");
+  } else {
+    setPill(els.pairBadge, "Not connected", "");
+  }
+}
+
+async function pairStart() {
+  els.pairStart.disabled = true;
+  setMsg(els.pairMsg, "Starting GitHub pairing…");
+  try {
+    const payload = await apiAny(["/aesir/setup/pair/start", "/aesir/pair/start"], {
+      method: "POST",
+      body: {},
+      timeoutMs: 30000,
+    });
+    const d = unwrap(payload);
+    const code = d.user_code ?? d.code ?? "";
+    const url = d.verification_uri_complete ?? d.verification_url ?? d.verification_uri ?? d.url ?? "";
+    renderPairCode(code, url);
+    setPill(els.pairBadge, "Waiting for approval…", "gold");
+    setMsg(els.pairMsg, "Enter the code on the approval page — the link opens in your system browser.");
+    // The server tries to open the approval page itself; if it couldn't
+    // (e.g. headless), open it from here (the click is the user gesture).
+    // Inside the launcher WebView2, target=_blank links are handed to the
+    // system browser by the native side.
+    if (d.opened === false && safeHttpUrl(url)) {
+      try { window.open(safeHttpUrl(url), "_blank", "noopener"); } catch { /* link is shown anyway */ }
+    }
+    logTech("info", `Pairing started${code ? `, code ${code}` : ""}`);
+  } catch (e) {
+    setMsg(els.pairMsg, e.message, "err");
+    logTech("error", `Pairing start failed: ${e.message}`);
+  } finally {
+    els.pairStart.disabled = false;
+  }
+}
+
+async function pairCancel() {
+  els.pairBox.hidden = true;
+  setPill(els.pairBadge, "Not connected", "");
+  setMsg(els.pairMsg, "Pairing cancelled.");
+  try {
+    await apiAny(["/aesir/setup/pair/cancel", "/aesir/pair/cancel"], { method: "POST", body: {}, timeoutMs: 10000 });
+  } catch (e) {
+    logTech("info", `Pairing cancel: ${e.message}`);
+  }
+}
+
+async function saveManualKey() {
+  const key = els.aesirKey.value.trim();
+  if (!key) {
+    setMsg(els.pairMsg, "Paste your Aesir key first (ak_…).", "warn");
+    els.aesirKey.focus();
+    return;
+  }
+  els.saveAesirKey.disabled = true;
+  setMsg(els.pairMsg, "Checking and saving your key…");
+  try {
+    const payload = await apiAny(["/aesir/setup/key", "/aesir/pair/key"], {
+      method: "POST",
+      body: { api_key: key },
+      timeoutMs: 30000,
+    });
+    els.aesirKey.value = "";
+    const st = unwrap(payload);
+    if (st && (st.pairing || st.account)) renderSnapshot(st);
+    else await loadStatus();
+    setPill(els.pairBadge, "Connected ✓", "ok");
+    setMsg(els.pairMsg, "Key saved ✓ — you're connected. Thank you!", "ok");
+    addActivity("Community account connected ✓", "match");
+    logTech("info", "Manual Aesir key saved");
+  } catch (e) {
+    setMsg(els.pairMsg, e.message, "err");
+    logTech("error", `Saving Aesir key failed: ${e.message}`);
+  } finally {
+    els.saveAesirKey.disabled = false;
+  }
+}
+
+/* -------------------------------------------------------------- providers */
+
+/* Built-in fallback (curated order, spec 02 §3.3) used only if the local
+   server hasn't answered /aesir/providers yet. Meta Ember first. */
+const FALLBACK_PROVIDERS = [
+  {
+    id: "meta_ember", provider_id: "meta_ember", name: "Meta AI — Ember 1.1", company: "Meta",
+    base_url: "https://api.meta.ai/v1", env_vars: ["META_API_KEY", "META_MODEL_API_KEY"],
+    default_model: "muse-ember-1.1", models: [{ id: "muse-ember-1.1", name: "Muse Ember 1.1" }],
+    connected: false, promotion: null, restrictions: [], custom: { base_url_editable: false, model_input: true },
+  },
+  { id: "google", provider_id: "google", name: "Gemini (Google)", company: "Google", env_vars: ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "anthropic", provider_id: "anthropic", name: "Anthropic", company: "Anthropic", env_vars: ["ANTHROPIC_API_KEY"], models: [{ id: "claude-sonnet-4-5", name: "claude-sonnet-4-5" }], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "openrouter", provider_id: "openrouter", name: "OpenRouter", company: "OpenRouter", env_vars: ["OPENROUTER_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "opencode-go", provider_id: "opencode-go", name: "OpenCode Go", company: "OpenCode", env_vars: ["OPENCODE_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "openai", provider_id: "openai", name: "OpenAI", company: "OpenAI", env_vars: ["OPENAI_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "deepseek", provider_id: "deepseek", name: "DeepSeek", company: "DeepSeek", env_vars: ["DEEPSEEK_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "custom", provider_id: "custom", name: "Custom (OpenAI-compatible)", company: "Custom", models: [], connected: false, custom: { base_url_editable: true, model_input: true } },
+];
+
+function normaliseModels(row) {
+  const raw = Array.isArray(row.models) ? row.models : [];
+  const out = [];
+  for (const m of raw) {
+    if (typeof m === "string" && m.trim()) {
+      out.push({ id: m.trim(), label: m.trim() });
+    } else if (m && typeof m === "object") {
+      const id = String(pick(m, ["id", "model_id", "modelID", "model"]) ?? "").trim();
+      if (!id) continue;
+      out.push({ id, label: String(pick(m, ["name", "label", "title"]) ?? id) });
+    }
+  }
+  return out;
+}
+
+function normaliseProvider(row) {
+  const id = String(row.provider_id ?? row.id ?? "").trim();
+  if (!id) return null;
+  return {
+    id,
+    name: String(row.name ?? id),
+    company: String(row.company ?? ""),
+    base_url: String(row.base_url ?? row.baseURL ?? ""),
+    env_vars: Array.isArray(row.env_vars) ? row.env_vars.map(String) : [],
+    default_model: row.default_model ? String(row.default_model) : "",
+    models: normaliseModels(row),
+    connected: Boolean(row.connected ?? row.has_api_key ?? row.hasApiKey),
+    custom: {
+      base_url_editable: Boolean(row.custom && row.custom.base_url_editable),
+      model_input: !(row.custom && row.custom.model_input === false),
+    },
+    raw: row,
+  };
+}
+
+function currentProvider() {
+  return state.providers.find((p) => p.id === els.providerSelect.value) || null;
+}
+
+function currentModelId() {
+  const custom = els.modelCustom.value.trim();
+  if (custom) return custom;
+  return els.modelSelect.value || "";
+}
+
+function renderModels(provider, preferredModel = "") {
+  const models = provider ? provider.models : [];
+  const prev = preferredModel || currentModelId();
+  els.modelSelect.replaceChildren();
+  if (models.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "Models load from your provider — or type one below";
+    els.modelSelect.appendChild(opt);
+    els.modelSelect.value = "";
+    return;
+  }
+  for (const m of models) {
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    opt.textContent = m.label;
+    if (m.id === prev) opt.selected = true;
+    els.modelSelect.appendChild(opt);
+  }
+  const valid = models.some((m) => m.id === prev);
+  const fallback = provider && provider.default_model && models.some((m) => m.id === provider.default_model)
+    ? provider.default_model
+    : models[0].id;
+  els.modelSelect.value = valid ? prev : fallback;
+}
+
+function updateProviderChrome() {
+  const p = currentProvider();
+  const isMeta = Boolean(p && p.id === "meta_ember");
+  if (els.metaHelp) els.metaHelp.hidden = !isMeta;
+
+  const showBase = Boolean(p && (p.custom.base_url_editable || p.id === "custom"));
+  els.customBaseRow.hidden = !showBase;
+  if (showBase && p.base_url && !els.customBaseUrl.value) els.customBaseUrl.value = p.base_url;
+
+  const saved = Boolean(p && p.connected);
+  els.keySavedBadge.hidden = !saved;
+
+  if (!p) {
+    els.providerHelp.textContent = "";
+    return;
+  }
+  if (saved) {
+    els.providerHelp.textContent = `✓ ${p.name} is connected — your saved key is used automatically. Type a new key only to replace it.`;
+  } else if (p.env_vars.length) {
+    els.providerHelp.textContent = `Paste a ${p.name} key (${p.env_vars.join(" / ")}) — saved securely on this computer, never shown again.`;
+  } else {
+    els.providerHelp.textContent = `Paste your ${p.name} key — saved securely on this computer, never shown again.`;
+  }
+}
+
+function renderProviders(rows, selected) {
+  state.providers = rows;
+  const prevId = els.providerSelect.value;
+  els.providerSelect.replaceChildren();
+  for (const p of rows) {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = p.connected ? `${p.name} ✓` : p.name;
+    els.providerSelect.appendChild(opt);
+  }
+  const wanted = (selected && selected.provider_id) || prevId || (rows[0] && rows[0].id) || "";
+  els.providerSelect.value = rows.some((p) => p.id === wanted) ? wanted : (rows[0] ? rows[0].id : "");
+  const provider = currentProvider();
+  renderModels(provider, selected && selected.model_id ? String(selected.model_id) : "");
+  updateProviderChrome();
+}
+
+async function loadProviders() {
+  try {
+    const payload = await api("/aesir/providers", { timeoutMs: 20000 });
+    const d = unwrap(payload);
+    const rawRows = Array.isArray(d.providers) ? d.providers : Array.isArray(d) ? d : [];
+    const rows = rawRows.map(normaliseProvider).filter(Boolean);
+    if (rows.length === 0) throw new Error("empty provider list");
+    renderProviders(rows, d.selected ?? null);
+    logTech("info", `Loaded ${rows.length} AI providers`);
+  } catch (e) {
+    logTech("info", `Provider list from server unavailable (${e.message}) — showing built-in list.`);
+    renderProviders(FALLBACK_PROVIDERS.map(normaliseProvider).filter(Boolean), { provider_id: "meta_ember", model_id: "muse-ember-1.1" });
+  }
+  // Merge redacted saved-state (has_api_key) from /aesir/config.
+  await refreshConfigState({ quiet: true });
+}
+
+/** GET /aesir/config — redacted effective config; updates "Saved ✓" only. */
+async function refreshConfigState({ quiet = false } = {}) {
+  try {
+    const payload = await api("/aesir/config", { timeoutMs: 15000 });
+    const d = unwrap(payload);
+    applyConfigView(d);
+    return d;
+  } catch (e) {
+    if (!quiet) logTech("info", `Saved config unavailable: ${e.message}`);
+    return null;
+  }
+}
+
+function applyConfigView(d) {
+  if (!d || typeof d !== "object") return;
+  const provMap = d.providers && typeof d.providers === "object" ? d.providers : null;
+  if (provMap) {
+    for (const p of state.providers) {
+      const entry = provMap[p.id];
+      if (entry && (entry.has_api_key === true || entry.configured === true && entry.has_api_key !== false)) {
+        if (entry.has_api_key === true) p.connected = true;
+      }
+    }
+    // Refresh option labels with ✓ for connected providers.
+    const current = els.providerSelect.value;
+    for (const opt of els.providerSelect.options) {
+      const row = state.providers.find((p) => p.id === opt.value);
+      if (row) opt.textContent = row.connected ? `${row.name} ✓` : row.name;
+    }
+    els.providerSelect.value = current;
+  }
+  updateProviderChrome();
+}
+
+/**
+ * Persist the current selection (and optionally a freshly typed key).
+ * Key material goes only into this request body — never into the page,
+ * logs, or the config file (the server stores it in its credential store).
+ */
+async function persistSelection({ apiKey = "" } = {}) {
+  const provider = currentProvider();
+  const pid = provider ? provider.id : els.providerSelect.value;
+  const mid = currentModelId();
+  if (!pid) return null;
+
+  const body = {};
+  if (mid) body.default_model = { provider_id: pid, model_id: mid, variant: null };
+
+  const baseUrl = els.customBaseUrl.value.trim();
+  const customModel = els.modelCustom.value.trim();
+  const isCustomRow = Boolean(provider && (provider.custom.base_url_editable || provider.id === "custom"));
+
+  if (isCustomRow && (baseUrl || mid)) {
+    body.provider = {
+      id: pid,
+      name: provider ? provider.name : "Custom (OpenAI-compatible)",
+      package: "@opencode/ai/providers/openai-compatible",
+      ...(baseUrl ? { base_url: baseUrl } : {}),
+      ...(mid ? { models: { [mid]: { name: mid, model_id: mid } } } : {}),
+    };
+  } else if (customModel) {
+    body.provider = {
+      id: pid,
+      models: { [customModel]: { name: customModel, model_id: customModel } },
+    };
+  }
+
+  if (state.gameFolder) body.game_dir = state.gameFolder;
+  if (apiKey) body.api_key = apiKey;
+
+  const payload = await api("/aesir/config", { method: "POST", body, timeoutMs: 30000 });
+  const d = unwrap(payload);
+  // The field is cleared by the caller after success; never echo the key.
+  applyConfigView(d);
+  return d;
+}
+
+function persistSoon() {
+  if (state.applyingRemote) return;
+  clearTimeout(state.persistTimer);
+  state.persistTimer = setTimeout(async () => {
+    if (state.running) return; // switch after stopping (server enforces this too)
+    try {
+      await persistSelection();
+    } catch (e) {
+      logTech("info", `Saving your choice for next time: ${e.message}`);
+    }
+  }, 400);
+}
+
+const TEST_ERRORS = {
+  auth_failed: "That key wasn't accepted — double-check you pasted the whole key.",
+  billing_or_forbidden: "The provider refused the request (billing or permission) — check their dashboard.",
+  model_not_found: "That model id wasn't found at this provider — try another model.",
+  rate_limited: "Rate limited — wait a moment and try again.",
+  network_error: "Couldn't reach the provider — check the base URL and your connection.",
+  timeout: "That took too long — please try again.",
+};
+
+async function testConnection() {
+  const provider = currentProvider();
+  const pid = provider ? provider.id : els.providerSelect.value;
+  if (!pid) {
+    setMsg(els.providerMsg, "Pick a provider first.", "warn");
+    return;
+  }
+  els.testProvider.disabled = true;
+  setMsg(els.providerMsg, "Testing your connection…");
+  const body = { provider_id: pid, probe: "models" };
+  const mid = currentModelId();
+  if (mid) body.model_id = mid;
+  const baseUrl = els.customBaseUrl.value.trim();
+  if (!els.customBaseRow.hidden && baseUrl) body.base_url = baseUrl;
+  const typedKey = els.apiKey.value.trim();
+  if (typedKey) body.api_key = typedKey; // ephemeral: tested, not persisted here
+
+  try {
+    const payload = await apiAny(["/aesir/providers/test"], { method: "POST", body, timeoutMs: 30000 });
+    const d = unwrap(payload);
+    if (d.ok) {
+      const bits = [];
+      if (d.status) bits.push(`HTTP ${d.status}`);
+      if (typeof d.latency_ms === "number") bits.push(`${Math.round(d.latency_ms)} ms`);
+      if (typeof d.models_seen === "number") bits.push(`${d.models_seen} models seen`);
+      if (d.probe_used) bits.push(`via ${d.probe_used}`);
+      setMsg(els.providerMsg, `Connected ✓${bits.length ? ` (${bits.join(" · ")})` : ""} — you're all set.`, "ok");
+      logTech("info", `Connection test OK for ${pid}${bits.length ? ` (${bits.join(", ")})` : ""}`);
+    } else {
+      const friendly = TEST_ERRORS[d.error_code] || d.message || "The test didn't pass.";
+      setMsg(els.providerMsg, friendly, "err");
+      logTech("error", `Connection test failed for ${pid}: ${scrub(friendly)}`);
+    }
+  } catch (e) {
+    const friendly = TEST_ERRORS[e.code] || e.message;
+    setMsg(els.providerMsg, friendly, "err");
+    logTech("error", `Connection test failed for ${pid}: ${friendly}`);
+  } finally {
+    els.testProvider.disabled = false;
+  }
+}
+
+async function saveKeyFlow() {
+  const key = els.apiKey.value.trim();
+  const provider = currentProvider();
+  if (!key) {
+    if (provider && provider.connected) {
+      setMsg(els.providerMsg, "A key is already saved ✓ — type a new one only to replace it.", "ok");
+    } else {
+      setMsg(els.providerMsg, "Paste your API key first, then press Save key.", "warn");
+      els.apiKey.focus();
+    }
+    return;
+  }
+  els.saveKey.disabled = true;
+  setMsg(els.providerMsg, "Saving your key securely…");
+  try {
+    await persistSelection({ apiKey: key });
+    els.apiKey.value = "";
+    els.keySavedBadge.hidden = false;
+    if (provider) provider.connected = true;
+    updateProviderChrome();
+    setMsg(els.providerMsg, "Key saved ✓ — now testing it…");
+    logTech("info", `API key saved for ${provider ? provider.id : "provider"} (value not shown)`);
+    await testConnection();
+  } catch (e) {
+    setMsg(els.providerMsg, e.message, "err");
+    logTech("error", `Saving your key failed: ${e.message}`);
+  } finally {
+    els.saveKey.disabled = false;
+  }
+}
+
+/* ----------------------------------------------------------- status/snapshot */
+
+function renderPool(pool, identity) {
+  const p = pool && typeof pool === "object" ? pool : {};
+  const running = p.running === true || p.phase === "running";
+  const phase = String(p.phase ?? (running ? "running" : "paused"));
+  state.running = running;
+  state.phase = running ? "running" : phase === "pausing" ? "pausing" : phase;
+
+  if (typeof p.matches === "number") state.counters.matches = p.matches;
+  if (typeof p.bytes === "number") state.counters.bytes = p.bytes;
+  if (typeof p.assists === "number") state.counters.assists = p.assists;
+  updateTiles();
+  pushGraph();
+
+  // F-04: only adopt server caps when they differ from the inputs' current
+  // values AND the user hasn't just typed a new value (activeElement guard
+  // above covers focus; while running, caps are read-only context). The
+  // server now seeds pool.caps from the persisted config when idle, so
+  // saved values round-trip instead of snapping back to 200/50.
+  const caps = p.caps && typeof p.caps === "object" ? p.caps : null;
+  if (caps) {
+    if (Number.isFinite(caps.max_api_calls_session) && document.activeElement !== els.capApiCalls) {
+      if (els.capApiCalls.value !== String(caps.max_api_calls_session)) {
+        els.capApiCalls.value = String(caps.max_api_calls_session);
+      }
+    }
+    if (Number.isFinite(caps.max_matches_session) && document.activeElement !== els.capMatches) {
+      if (els.capMatches.value !== String(caps.max_matches_session)) {
+        els.capMatches.value = String(caps.max_matches_session);
+      }
+    }
+  }
+
+  if (state.phase === "pausing") {
+    setPill(els.poolBadge, "Pausing…", "warn");
+    els.startStop.disabled = true;
+    els.startStop.textContent = "Stopping…";
+    els.startStop.className = "btn btn-primary btn-xl";
+  } else if (running) {
+    setPill(els.poolBadge, "● Helping now", "ok");
+    els.startStop.disabled = false;
+    els.startStop.textContent = "■ Stop Helping";
+    els.startStop.className = "btn btn-danger btn-xl";
+    const who = identity && identity.provider_id ? ` with ${identity.provider_id}` : "";
+    els.startHint.textContent = `Helping now${who} — thank you! Unfinished work is always handed back cleanly when you stop.`;
+  } else {
+    setPill(els.poolBadge, state.phase === "paused" ? "Paused" : "Idle", "");
+    els.startStop.disabled = false;
+    els.startStop.textContent = "▶ Start Helping";
+    els.startStop.className = "btn btn-primary btn-xl";
+    els.startHint.textContent = "One button does the rest. You can stop anytime — unfinished work is always handed back cleanly, no penalty.";
+  }
+
+  // Sync provider/model selects from the running identity (without persisting).
+  if (identity && identity.provider_id && !state.running) {
+    const row = state.providers.find((r) => r.id === identity.provider_id);
+    if (row && els.providerSelect.value !== row.id) {
+      state.applyingRemote = true;
+      els.providerSelect.value = row.id;
+      renderModels(row, identity.model_id ? String(identity.model_id) : "");
+      updateProviderChrome();
+      state.applyingRemote = false;
+    }
+  }
+}
+
+function renderAccount(account) {
+  if (!account || typeof account !== "object") return;
+  const claims = Array.isArray(account.claims) ? account.claims.length : 0;
+  const verified7d = Number(account.verified_7d ?? 0) || 0;
+  const sig = [account.handle, account.tier, claims, account.paused_until].join("|");
+  if (sig !== state.accountSig) {
+    state.accountSig = sig;
+    const bits = [];
+    if (account.handle) bits.push(`@${account.handle}`);
+    if (account.tier) bits.push(String(account.tier));
+    if (verified7d > 0) bits.push(`${fmtInt(verified7d)} matched (7d)`);
+    if (bits.length) logTech("info", `Community account: ${bits.join(" · ")}`);
+  }
+}
+
+function renderSnapshot(status) {
+  if (!status || typeof status !== "object") return;
+  if (status.setup) {
+    renderKit(status.setup);
+    if (status.setup.game) renderGame(status.setup.game);
+  }
+  if (status.pairing || status.account) renderPairing(status.pairing, status.account);
+  renderAccount(status.account);
+  if (status.pool || status.identity) renderPool(status.pool, status.identity);
+  const pairHeld = status.pairing && (status.pairing.state === "paired" || status.pairing.key_hint);
+  if (pairHeld && status.pairing.state !== "awaiting") {
+    els.pairBox.hidden = true;
+    els.setupKit.textContent = "Set Up Automatically";
+    els.setupKit.disabled = false;
+  }
+}
+
+async function loadStatus() {
+  try {
+    const payload = await api("/aesir/status", { timeoutMs: 20000 });
+    const st = unwrap(payload);
+    if (st && typeof st === "object" && (st.setup || st.pool || st.pairing)) {
+      renderSnapshot(st);
+      return st;
+    }
+  } catch (e) {
+    logTech("info", `Status snapshot unavailable: ${e.message}`);
+  }
+  return null;
+}
+
+/* --------------------------------------------------------------- start/stop */
+
+function parseCount(input, fallback, min, max) {
+  const n = parseInt(input && input.value, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+async function startHelping() {
+  if (state.pendingStart) return;
+  state.pendingStart = true;
+  els.startStop.disabled = true;
+  els.startStop.textContent = "Starting…";
+
+  const provider = currentProvider();
+  const pid = provider ? provider.id : els.providerSelect.value;
+  const mid = currentModelId();
+  const workers = parseCount(els.workerCount, 1, 1, 12);
+  const maxApiCalls = parseCount(els.capApiCalls, 200, 1, 100000);
+  const maxMatches = parseCount(els.capMatches, 50, 1, 100000);
+
+  try {
+    // Remember the choice (and a freshly typed key) before starting.
+    const typedKey = els.apiKey.value.trim();
+    try {
+      await persistSelection({ apiKey: typedKey });
+      if (typedKey) {
+        els.apiKey.value = "";
+        els.keySavedBadge.hidden = false;
+        if (provider) provider.connected = true;
+        updateProviderChrome();
+      }
+    } catch (e) {
+      logTech("info", `Couldn't save your choice first (${e.message}) — starting anyway.`);
+    }
+
+    const body = { workers, max_api_calls_session: maxApiCalls, max_matches_session: maxMatches };
+    if (pid) body.provider_id = pid;
+    if (mid) body.model_id = mid;
+    const baseUrl = els.customBaseUrl.value.trim();
+    if (!els.customBaseRow.hidden && baseUrl) body.base_url = baseUrl;
+
+    await apiAny(["/aesir/worker/start"], { method: "POST", body, timeoutMs: 60000 });
+
+    // Fresh session → fresh graph and tiles (server counters confirm them).
+    state.counters = { matches: 0, bytes: 0, assists: 0 };
+    updateTiles();
+    if (graph) { try { graph.reset(); } catch { /* noop */ } }
+    pushGraph();
+    renderPool({ running: true, phase: "running", matches: 0, bytes: 0, assists: 0 }, { provider_id: pid, model_id: mid });
+    addActivity("You're helping now — recovered functions will appear live below. Thank you!", "match");
+    logTech("info", `Started helping (${pid}${mid ? `:${mid}` : ""}, ${workers} worker${workers === 1 ? "" : "s"})`);
+    loadProgress().catch(() => {});
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409 && /setup/i.test(e.message)) {
+      setMsg(els.kitMsg, "Finish steps 1–2 above, then press Start Helping.", "warn");
+      addActivity("Almost there — finish the game folder & kit setup first (steps 1–2).", "error");
+    } else if (e instanceof ApiError && e.status === 409) {
+      setMsg(els.providerMsg, e.message, "warn");
+      addActivity("Already helping — press Stop Helping if you'd like a break.", "progress");
+      await loadStatus();
+    } else {
+      setMsg(els.providerMsg, e.message, "err");
+      addActivity(`Couldn't start: ${e.message}`, "error");
+    }
+    logTech("error", `Start failed: ${e.message}`);
+    await loadStatus();
+  } finally {
+    state.pendingStart = false;
+    els.startStop.disabled = false;
+    if (!state.running) {
+      els.startStop.textContent = "▶ Start Helping";
+      els.startStop.className = "btn btn-primary btn-xl";
+    }
+  }
+}
+
+async function stopHelping() {
+  els.startStop.disabled = true;
+  els.startStop.textContent = "Stopping…";
+  setPill(els.poolBadge, "Pausing…", "warn");
+  try {
+    await apiAny(["/aesir/worker/stop"], { method: "POST", body: {}, timeoutMs: 30000 });
+    addActivity("Pausing — handing unfinished work back cleanly…", "progress");
+    logTech("info", "Stop requested");
+  } catch (e) {
+    setMsg(els.providerMsg, e.message, "err");
+    logTech("error", `Stop failed: ${e.message}`);
+    await loadStatus();
+  } finally {
+    renderPool({ running: false, phase: "paused" }, null);
+    els.startStop.disabled = false;
+  }
+}
+
+function onStartStop() {
+  if (state.pendingStart) return;
+  if (state.running || state.phase === "pausing") stopHelping();
+  else startHelping();
+}
+
+/* --------------------------------------------------------------------- SSE */
+
+const SSE_KINDS = [
+  "setup_progress", "setup_done", "pair_code", "pair_done", "status",
+  "info", "tech", "error", "progress", "match", "assist", "account", "snapshot",
+];
+
+let eventSource = null;
+let sseRetry = null;
+let sseDelay = 1000;
+let sseGeneration = 0;
+
+function routeEvent(ev, eventType = "") {
+  if (!ev || typeof ev !== "object") return;
+  if (ev.id !== undefined && ev.id !== null) {
+    const key = String(ev.id);
+    if (state.seenEvents.has(key)) return;
+    state.seenEvents.add(key);
+    if (state.seenEvents.size > 1000) state.seenEvents.clear();
+  }
+  const kind = String(ev.kind || ev.type || (eventType && eventType !== "message" ? eventType : "") || "message");
+  const message = scrub(ev.message || "");
+  const ts = typeof ev.ts === "number" ? ev.ts : Date.now();
+
+  switch (kind) {
+    case "setup_progress": {
+      const pct = Number(ev.pct ?? ev.percent ?? 0) || 0;
+      setPill(els.kitBadge, "Setting up…", "gold");
+      setBar(els.kitBar, els.kitFill, pct);
+      els.kitPct.textContent = `${Math.round(pct)}%`;
+      if (message) setMsg(els.kitMsg, message);
+      logTech("info", message || `Setup ${Math.round(pct)}%`);
+      break;
+    }
+    case "setup_done": {
+      stopSetupPoll();
+      els.setupKit.disabled = false;
+      els.setupKit.textContent = "Set Up Automatically";
+      if (ev.ok) {
+        setPill(els.kitBadge, "Ready ✓", "ok");
+        setBar(els.kitBar, els.kitFill, 100);
+        els.kitPct.textContent = "100%";
+        setMsg(els.kitMsg, message || "Compiler & checker kit ready.", "ok");
+        addActivity("Compiler & checker kit ready ✓", "match");
+      } else {
+        setPill(els.kitBadge, "Setup hit a snag", "err");
+        setMsg(els.kitMsg, message || "Setup didn't finish — press the button to try again.", "err");
+        addActivity(`Setup hit a snag${message ? `: ${message}` : ""}`, "error");
+      }
+      logTech(ev.ok ? "info" : "error", `Setup done (ok=${Boolean(ev.ok)}): ${message}`);
+      loadStatus().catch(() => {});
+      break;
+    }
+    case "pair_code": {
+      renderPairCode(String(ev.code ?? ev.user_code ?? ""), String(ev.url ?? ev.verification_url ?? ""));
+      setPill(els.pairBadge, "Waiting for approval…", "gold");
+      setMsg(els.pairMsg, "Enter the code on the approval page — it opens in your system browser.");
+      logTech("info", `Pairing code issued${ev.code ? `: ${ev.code}` : ""}`);
+      break;
+    }
+    case "pair_done": {
+      if (ev.ok) {
+        els.pairBox.hidden = true;
+        setPill(els.pairBadge, "Connected ✓", "ok");
+        setMsg(els.pairMsg, message || "Connected ✓ — thank you!", "ok");
+        addActivity("Community account connected ✓", "match");
+      } else {
+        setPill(els.pairBadge, "Pairing failed", "err");
+        setMsg(els.pairMsg, message || "Pairing didn't complete — press Connect with GitHub for a fresh code.", "warn");
+        addActivity("GitHub pairing didn't complete — try again whenever you're ready.", "error");
+      }
+      logTech(ev.ok ? "info" : "error", `Pairing done (ok=${Boolean(ev.ok)}): ${message}`);
+      loadStatus().catch(() => {});
+      break;
+    }
+    case "status": {
+      const st = String(ev.state ?? "");
+      if (st === "running") {
+        renderPool({ running: true, phase: "running" }, null);
+        if (message) addActivity(message, "progress");
+      } else if (st === "pausing") {
+        setPill(els.poolBadge, "Pausing…", "warn");
+        if (message) addActivity(message, "progress");
+      } else if (st === "paused") {
+        renderPool({ running: false, phase: "paused" }, null);
+        if (message) addActivity(message, "progress");
+        else addActivity("Paused — press Start Helping whenever you're ready.", "progress");
+      }
+      logTech("info", message || `Pool ${st}`);
+      break;
+    }
+    case "match": {
+      if (typeof ev.matches === "number") state.counters.matches = ev.matches;
+      else state.counters.matches += 1;
+      if (typeof ev.bytes_matched === "number") state.counters.bytes = ev.bytes_matched;
+      else if (typeof ev.bytes === "number") state.counters.bytes = ev.bytes;
+      else if (typeof ev.unit_size === "number") state.counters.bytes += ev.unit_size;
+      updateTiles();
+      pushGraph();
+      addActivity(
+        message || `Matched ${ev.fn_name || "a function"}${ev.unit_size ? ` (${fmtInt(ev.unit_size)} bytes)` : ""} — byte-perfect ✓`,
+        "match",
+      );
+      logTech("info", message || `Match: ${ev.fn_name || ""}`);
+      break;
+    }
+    case "assist": {
+      if (typeof ev.assists === "number") state.counters.assists = ev.assists;
+      else state.counters.assists += 1;
+      updateTiles();
+      addActivity(message || `Near-miss assist shared${ev.fn_name ? ` for ${ev.fn_name}` : ""} — helps other helpers ✓`, "assist");
+      logTech("info", message || `Assist: ${ev.fn_name || ""}`);
+      break;
+    }
+    case "progress": {
+      if (message) addActivity(message, "progress");
+      logTech("info", message);
+      void ts;
+      break;
+    }
+    case "info": {
+      if (message) addActivity(message, "");
+      logTech("info", message);
+      break;
+    }
+    case "error": {
+      if (message) addActivity(message, "error");
+      logTech("error", message);
+      break;
+    }
+    case "tech": {
+      logTech("tech", message);
+      break;
+    }
+    case "account": {
+      const data = ev.status_data && typeof ev.status_data === "object" ? ev.status_data : ev;
+      renderAccount(data.account ?? data);
+      if (data.pairing || data.account) renderPairing(data.pairing, data.account ?? data);
+      logTech("info", message || "Account status updated");
+      break;
+    }
+    case "snapshot": {
+      const st = ev.status && typeof ev.status === "object" ? ev.status : ev;
+      renderSnapshot(st);
+      logTech("info", "Live snapshot received");
+      break;
+    }
+    default: {
+      logTech(kind, message || JSON.stringify(scrubbedPreview(ev)));
+      break;
+    }
+  }
+}
+
+function scrubbedPreview(ev) {
+  try {
+    const s = JSON.stringify(ev);
+    return s.length > 240 ? `${s.slice(0, 240)}…` : s;
+  } catch {
+    return "(unserialisable event)";
+  }
+}
+
+function parseSSEData(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return { kind: "message", message: raw };
+  }
+}
+
+function connectSSE() {
+  if (sseRetry) {
+    clearTimeout(sseRetry);
+    sseRetry = null;
+  }
+  try {
+    if (eventSource) eventSource.close();
+  } catch { /* noop */ }
+  const gen = ++sseGeneration;
+
+  let es;
+  try {
+    es = new EventSource("/aesir/events");
+  } catch (e) {
+    logTech("error", `Live stream unavailable: ${e.message}`);
+    scheduleReconnect(gen);
+    return;
+  }
+  eventSource = es;
+
+  es.onopen = () => {
+    if (gen !== sseGeneration) return;
+    sseDelay = 1000;
+    setPill(els.sseStatus, "Live ✓", "ok");
+    logTech("info", "Live stream connected");
+    // Resync once per (re)connect; the server also sends a fresh snapshot.
+    loadStatus().catch(() => {});
+  };
+
+  es.onmessage = (e) => {
+    if (gen !== sseGeneration) return;
+    const data = parseSSEData(e.data);
+    if (data) routeEvent(data);
+  };
+
+  for (const kind of SSE_KINDS) {
+    es.addEventListener(kind, (e) => {
+      if (gen !== sseGeneration) return;
+      const data = parseSSEData(e.data);
+      if (data) routeEvent(data, kind);
+    });
+  }
+
+  es.onerror = () => {
+    if (gen !== sseGeneration) return;
+    setPill(els.sseStatus, "Reconnecting…", "warn");
+    try { es.close(); } catch { /* noop */ }
+    scheduleReconnect(gen);
+  };
+}
+
+function scheduleReconnect(gen) {
+  if (gen !== sseGeneration) return;
+  if (sseRetry) clearTimeout(sseRetry);
+  const wait = Math.min(sseDelay, 15000);
+  sseRetry = setTimeout(() => {
+    sseDelay = Math.min(sseDelay * 2, 15000);
+    connectSSE();
+  }, wait);
+}
+
+/* --------------------------------------------------------------------- init */
+
+function wireEvents() {
+  els.browseGame.addEventListener("click", () => { browseForGame().catch(() => {}); });
+  els.verifyGame.addEventListener("click", () => { verifyGame().catch(() => {}); });
+  els.autodetectGame.addEventListener("click", () => { autoDetect().catch(() => {}); });
+  els.gamePath.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      verifyGame().catch(() => {});
+    }
+  });
+
+  els.setupKit.addEventListener("click", () => { startSetup().catch(() => {}); });
+
+  els.pairStart.addEventListener("click", () => { pairStart().catch(() => {}); });
+  els.pairCancel.addEventListener("click", () => { pairCancel().catch(() => {}); });
+  els.saveAesirKey.addEventListener("click", () => { saveManualKey().catch(() => {}); });
+  els.aesirKey.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveManualKey().catch(() => {});
+    }
+  });
+
+  els.providerSelect.addEventListener("change", () => {
+    const provider = currentProvider();
+    els.modelCustom.value = "";
+    renderModels(provider);
+    updateProviderChrome();
+    setMsg(els.providerMsg, "");
+    persistSoon();
+  });
+
+  els.modelSelect.addEventListener("change", () => {
+    els.modelCustom.value = "";
+    persistSoon();
+  });
+
+  els.modelCustom.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    const id = els.modelCustom.value.trim();
+    if (!id) return;
+    if (![...els.modelSelect.options].some((o) => o.value === id)) {
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = id;
+      els.modelSelect.appendChild(opt);
+    }
+    els.modelSelect.value = id;
+    setMsg(els.providerMsg, `Using custom model “${id}” — press Save key or Test Connection when ready.`, "ok");
+    persistSoon();
+  });
+  els.modelCustom.addEventListener("change", () => {
+    const id = els.modelCustom.value.trim();
+    if (id) persistSoon();
+  });
+
+  els.saveKey.addEventListener("click", () => { saveKeyFlow().catch(() => {}); });
+  els.testProvider.addEventListener("click", () => { testConnection().catch(() => {}); });
+  els.apiKey.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveKeyFlow().catch(() => {});
+    }
+  });
+
+  els.startStop.addEventListener("click", onStartStop);
+  els.clearTech.addEventListener("click", () => {
+    els.techLog.replaceChildren();
+    logTech("info", "Technical log cleared");
+  });
+
+  window.addEventListener("pagehide", () => {
+    try { if (eventSource) eventSource.close(); } catch { /* noop */ }
+  });
+}
+
+async function init() {
+  try {
+    graph = createProgressGraph(els.graphCanvas);
+  } catch (e) {
+    logTech("error", `Live graph unavailable: ${e.message}`);
+    graph = null;
+  }
+
+  wireEvents();
+  updateTiles();
+  setPill(els.gameBadge, "Checking…", "");
+  setPill(els.kitBadge, "Not checked yet", "");
+
+  logTech("info", "Project Aesir Contributor UI ready");
+
+  const [status] = await Promise.all([
+    loadStatus(),
+    loadProviders(),
+    loadProgress(),
+  ]);
+
+  // Friendly auto-detect once, if the server doesn't already know a folder.
+  const knownGame = status && status.setup && status.setup.game && status.setup.game.ok;
+  if (!knownGame && !state.gameOk) {
+    autoDetect({ quiet: true }).catch(() => {});
+  }
+
+  connectSSE();
+  setInterval(() => { loadProgress().catch(() => {}); }, 30000);
+  // Keep the graph's time axis moving while helping (flat lines extend).
+  setInterval(() => { if (state.running) pushGraph(); }, 5000);
+}
+
+init().catch((e) => {
+  logTech("error", `Startup problem: ${e.message}`);
+});

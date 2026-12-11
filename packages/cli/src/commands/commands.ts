@@ -648,6 +648,30 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         stdio: Flag.Boolean("stdio").pipe(Flag.withDefault(false)),
       },
     }),
+    Spec.make("aesir", {
+      description: "Start the Aesir contributor server (loopback API with the Aesir UI at /)",
+      params: {
+        hostname: Flag.String("hostname").pipe(
+          Flag.withDescription("Bind hostname (default: 127.0.0.1)"),
+          Flag.withDefault("127.0.0.1"),
+        ),
+        port: Flag.Int("port").pipe(
+          Flag.withDescription("Bind port (default: 0, an ephemeral free port)"),
+          Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 65_535 }))),
+          Flag.withDefault(0),
+        ),
+        open: Flag.Boolean("open").pipe(
+          Flag.withDescription("Open the Aesir UI in the system browser (standalone use, without the launcher)"),
+          Flag.withDefault(false),
+        ),
+        uiDir: Flag.String("ui-dir").pipe(
+          Flag.withDescription(
+            "Directory containing the Aesir UI (index.html); defaults to AESIR_UI_DIR or the bundled aesir-ui/",
+          ),
+          Flag.optional,
+        ),
+      },
+    }),
   ],
 })
 

@@ -1,0 +1,307 @@
+/**
+ * Solver prompts + session permission lockdown for the Aesir hybrid loop.
+ *
+ * Sources: docs/aesir/03_hybrid_loop_spec.md sections 5.3-5.5 and
+ * docs/aesir/01_server_arch.md section 3.4. One claimed unit is solved by one
+ * fresh OpenCode session: `buildUnitSolvePrompt` is the initial user message
+ * for that session, and `buildAesirSessionPermissions` is the
+ * `Permission.Ruleset` passed at session create (session rules layer after
+ * agent rules, last matching rule wins).
+ *
+ * Nothing provider-specific is encoded here: no usage limits, dates, or
+ * model-specific plumbing. The controller passes `{providerID, modelID}`
+ * and the exact model-scoped `agent_id`; this module only embeds them.
+ */
+
+import type { Permission } from "@opencode/schema/permission"
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+function pythonPrefix(python: string | string[] | undefined): string {
+  const joined = Array.isArray(python) ? python.join(" ").trim() : (python ?? "").trim()
+  const display = joined || "python3"
+  // An argv prefix that already ends in `-I` (e.g. resolvePythonCommand()
+  // output `["/path/python3", "-I"]`) must not gain a second `-I`.
+  return display === "-I" || display.endsWith(" -I") ? display : `${display} -I`
+}
+
+function toSlashes(path: string): string {
+  return path.replaceAll("\\", "/")
+}
+
+function dirnameSlash(path: string): string {
+  const s = toSlashes(path).replace(/\/+$/, "")
+  const idx = s.lastIndexOf("/")
+  if (idx < 0) return "."
+  if (idx === 0) return "/"
+  return s.slice(0, idx)
+}
+
+function isAbsoluteSlash(path: string): boolean {
+  const s = toSlashes(path)
+  return s.startsWith("/") || /^[A-Za-z]:\//.test(s)
+}
+
+/** Path as a permission resource: workspace-relative when under the workspace. */
+function resourceForPath(path: string, workspaceDir?: string): string {
+  const s = toSlashes(path).trim()
+  if (workspaceDir) {
+    const ws = toSlashes(workspaceDir).trim().replace(/\/+$/, "")
+    if (ws && s === ws) return "."
+    if (ws && s.startsWith(`${ws}/`)) return s.slice(ws.length + 1)
+  }
+  return s
+}
+
+function funNameFor(address: string | undefined, fnName: string | undefined): string | undefined {
+  if (fnName && fnName.trim()) return fnName.trim()
+  if (!address) return undefined
+  const hex = address.trim().replace(/^0x/i, "")
+  if (!/^[0-9a-fA-F]+$/.test(hex)) return undefined
+  return `FUN_${hex.padStart(8, "0").slice(-8).toUpperCase()}`
+}
+
+// ---------------------------------------------------------------------------
+// buildUnitSolvePrompt (03_hybrid_loop_spec.md section 5.4)
+// ---------------------------------------------------------------------------
+
+export interface UnitSolvePromptParams {
+  /** Exact binary name from the claim, e.g. `nwn2main.exe`. */
+  binary: string
+  /** Claimed unit id/address, e.g. `0x00401230`. */
+  unit: string
+  /** Unit address; defaults to `unit`. Alias: `unitAddress`. */
+  address?: string
+  unitAddress?: string
+  /** Unit size in bytes. Alias: `unitSize`. */
+  size?: number
+  unitSize?: number
+  /** Local pack directory materialised by the controller. Alias: `localPackDir`. */
+  packDir: string
+  localPackDir?: string
+  /** Source output file path the session must write. Alias: `sourceOutputPath`. */
+  sourcePath: string
+  sourceOutputPath?: string
+  /** Exact model-scoped agent id from the controller (section 1). Alias: `agent_id`. */
+  agentId?: string
+  agent_id?: string
+  /** Python display/prefix (e.g. `python3`, a path, or `[".../python3", "-I"]`). */
+  python?: string | string[]
+  /** Checker/lint script paths relative to the workspace. */
+  checkScript?: string
+  lintScript?: string
+  /** Function name (`FUN_<8hex>`); derived from the address when omitted. */
+  fnName?: string
+  symbol?: string
+  /** Checker-attempt budget for this unit (default 10 per section 5.3). */
+  maxAttemptsPerUnit?: number
+  maxAttempts?: number
+  [key: string]: unknown
+}
+
+/**
+ * Build the crisp initial prompt for ONE claimed unit in a fresh session.
+ * Always embeds the exact controller-provided `agent_id` (never invented
+ * here) and the fully-resolved checker/lint commands.
+ */
+export function buildUnitSolvePrompt(params: UnitSolvePromptParams): string {
+  const binary = (params.binary ?? "").trim()
+  const unit = (params.unit ?? "").trim()
+  const packDir = (params.packDir ?? params.localPackDir ?? "").trim()
+  const sourcePath = (params.sourcePath ?? params.sourceOutputPath ?? "").trim()
+  const agentId = (params.agentId ?? params.agent_id ?? "").trim()
+  if (!binary) throw new Error("buildUnitSolvePrompt requires binary")
+  if (!unit) throw new Error("buildUnitSolvePrompt requires unit")
+  if (!packDir) throw new Error("buildUnitSolvePrompt requires packDir (local pack directory)")
+  if (!sourcePath) throw new Error("buildUnitSolvePrompt requires sourcePath (source output file)")
+  if (!agentId) {
+    throw new Error(
+      "buildUnitSolvePrompt requires agentId (the exact model-scoped agent_id from the controller)",
+    )
+  }
+
+  const address = (params.address ?? params.unitAddress ?? unit).trim() || unit
+  const size = params.size ?? params.unitSize
+  const fnName = funNameFor(address, params.fnName ?? params.symbol)
+  const py = pythonPrefix(params.python)
+  const checkScript = (params.checkScript ?? "scripts/nwn2check.py").trim()
+  const lintScript = (params.lintScript ?? "scripts/nwn2lint.py").trim()
+  const attempts = params.maxAttemptsPerUnit ?? params.maxAttempts ?? 10
+
+  const checkBase = `${py} ${checkScript} --binary ${binary} --unit ${unit} --src ${sourcePath}`
+  const checkCmd = `${checkBase} --listing --json`
+  const probeCmd = `${checkBase} --probe-flags --json`
+  const lintCmd = `${py} ${lintScript} --binary ${binary} --unit ${unit} --src ${sourcePath} --json`
+  const regionCmd =
+    typeof size === "number" && size >= 650 ? `${checkBase} --region-score --json` : undefined
+
+  const lines: string[] = [
+    "You are a C++ decompilation engineer matching NWN2 Complete (GoG 1.23) x86 machine code byte-for-byte.",
+    "Solve exactly this one claimed unit in this fresh session.",
+    "",
+    "Target",
+    `- Binary: ${binary}`,
+    `- Unit: ${unit}`,
+    ...(fnName ? [`- Function: ${fnName} at ${address}`] : [`- Address: ${address}`]),
+    ...(typeof size === "number" ? [`- Size: ${size} bytes`] : ["- Size: see the pack"]),
+    `- Pack directory: ${toSlashes(packDir)}`,
+    `- Source file to write: ${toSlashes(sourcePath)}`,
+    `- agent_id: ${agentId}`,
+    "",
+    "Rules",
+    "- Compiler: VC++ 2005 SP1 (VC8, /O2 /MD /EHsc /Gy). The goal is a byte-for-byte match: MATCH-BYTES.",
+    "- No inline asm: never use __asm or equivalent. Express everything in C++ the VC8 compiler spells the same way.",
+    "- Q1-Q15 lint must be clean: no Ghidra leftovers (param_N, uVar*, local_*, CONCAT*, in_EAX), no sequential names (v1/r1/n1/argN), declare - never define - other FUN_/DAT_ symbols, and Q3_GEIGER1 is a refusal, never debt.",
+    "- Comments: never mention AI, tools, or assistants in comments. Keep comments about the code only.",
+    `- First line of the source includes the pack types header (${toSlashes(packDir)}/types.h) exactly as the pack specifies; name the function ${fnName ?? unit} (extern "C" free function or thiscall member, per the pack).`,
+    "",
+    "Workflow",
+    "1. Read the pack directory (types.h first, then the disassembly/target files).",
+    `2. Write the source file at ${toSlashes(sourcePath)}.`,
+    `3. Run exactly: ${checkCmd}`,
+    `   Probe variant: ${probeCmd}`,
+    `4. Run exactly: ${lintCmd}`,
+    "5. Iterate on the first differing byte until the checker reports MATCH-BYTES and lint is clean.",
+    ...(regionCmd ? [`6. Large unit: you may also run ${regionCmd}`] : []),
+    "",
+    "MCP (Aesir)",
+    `- Use this exact agent_id for every MCP call: ${agentId}. Never invent, change, or reuse a different agent_id.`,
+    `- attempt: report each checker result (verdict and match percent) via the attempt tool with binary ${binary}, unit ${unit}, agent_id ${agentId}.`,
+    "- save_draft: for a near-miss assist at >=50% match that improved on the starting draft, save the draft via save_draft so it can be shared for co-credit.",
+    `- submit: only on MATCH-BYTES with clean lint, call submit with binary ${binary}, unit ${unit}, agent_id ${agentId} and the matched source.`,
+    "",
+    `Budget: at most ${attempts} checker attempts for this unit.`,
+    "Finish by stating MATCH-BYTES (after submit) or gave up with the best match percent reached.",
+  ]
+  return `${lines.join("\n")}\n`
+}
+
+// ---------------------------------------------------------------------------
+// buildAesirSessionPermissions (01_server_arch.md section 3.4)
+// ---------------------------------------------------------------------------
+
+export interface AesirSessionPermissionsOptions {
+  /** Aesir workspace root; unit paths under it become relative resources. */
+  workspaceDir?: string
+  /** Unit scratch directory edits are confined to (preferred scoping). */
+  unitDir?: string
+  /** Alias for `unitDir`. */
+  scratchDir?: string
+  /** Claimed source file; its directory is the edit scope when no unitDir. */
+  sourcePath?: string
+  /** Python display/prefix; allow rules are built from it (default python3). */
+  python?: string | string[]
+  /** Checker/lint script paths (defaults: scripts/nwn2check.py, scripts/nwn2lint.py). */
+  checkScript?: string
+  lintScript?: string
+  /** MCP server name for the `<server>_*` allow (default `aesir`). */
+  mcpServer?: string
+  [key: string]: unknown
+}
+
+/**
+ * Exact `Permission.Ruleset` locking a unit session down (last match wins):
+ * read/glob/grep inside the workspace, edit/write only inside the unit's
+ * scratch directory, shell only for the nwn2check/nwn2lint commands, no web,
+ * no external directories, Aesir MCP tools allowed.
+ *
+ * Dual spellings are deliberate: the task contract names `bash`/`aesir_*`,
+ * while the engine in 01_server_arch.md section 3.4 registers the shell tool
+ * as `shell` and normalizes MCP actions to `<server>_<tool>` (server `nwn2`
+ * => `nwn2_*`). Mirroring both keeps the lockdown intact under either naming.
+ */
+export function buildAesirSessionPermissions(
+  opts: AesirSessionPermissionsOptions = {},
+): Permission.Ruleset {
+  const workspaceDir = opts.workspaceDir?.trim() || undefined
+  const unitDirRaw =
+    opts.unitDir?.trim() ||
+    opts.scratchDir?.trim() ||
+    (opts.sourcePath ? dirnameSlash(opts.sourcePath) : undefined) ||
+    workspaceDir
+  if (!unitDirRaw) {
+    throw new Error(
+      "buildAesirSessionPermissions requires unitDir, scratchDir, sourcePath, or workspaceDir to scope edit access",
+    )
+  }
+  const unitResource = resourceForPath(unitDirRaw, workspaceDir)
+  const sourceResource = opts.sourcePath ? resourceForPath(opts.sourcePath, workspaceDir) : undefined
+  const py = pythonPrefix(opts.python)
+  const checkScript = toSlashes((opts.checkScript ?? "scripts/nwn2check.py").trim())
+  const lintScript = toSlashes((opts.lintScript ?? "scripts/nwn2lint.py").trim())
+  const mcpServer =
+    (opts.mcpServer ?? "aesir").trim().replaceAll(/[^A-Za-z0-9_-]/g, "_") || "aesir"
+
+  // Schema Ruleset is readonly; accumulate mutably and widen at the end.
+  const rules: Permission.Rule[] = []
+  const add = (action: string, resource: string, effect: "allow" | "deny") => {
+    rules.push({ action, resource, effect })
+  }
+
+  // Read-only inspection inside the workspace. The `*` allow is first,
+  // then absolute-path and `..` traversal denies override it in-engine,
+  // and the blanket external_directory deny below is the primary
+  // outside-workspace gate for resolved paths.
+  for (const action of ["read", "glob", "grep"] as const) {
+    add(action, "*", "allow")
+    add(action, "/*", "deny")
+    add(action, "*..*", "deny")
+  }
+
+  // Edits confined to the unit's scratch directory (and the exact source
+  // file). Baseline deny first, scoped allows next, traversal deny LAST so
+  // `<unitDir>/../../x` can never slip through a prefix allow.
+  const unitPatterns = new Set<string>()
+  if (isAbsoluteSlash(unitDirRaw)) unitPatterns.add(`${toSlashes(unitDirRaw).replace(/\/+$/, "")}/*`)
+  unitPatterns.add(unitResource === "." || unitResource === "" ? "*" : `${unitResource}/*`)
+  for (const action of ["edit", "write", "patch"] as const) {
+    add(action, "*", "deny")
+    add(action, "/*", "deny")
+    for (const pattern of unitPatterns) add(action, pattern, "allow")
+    if (sourceResource) add(action, sourceResource, "allow")
+    add(action, "*..*", "deny")
+  }
+
+  // Shell: only the checker and the linter, via the resolved Python prefix
+  // (`<python> -I scripts/nwn2check.py ...`), program head verified. NEVER
+  // add `*${script}` suffix patterns (P0-1): `*` compiles to `.*` over the
+  // whole subcommand, so `python3 -c "…" scripts/nwn2check.py x` or
+  // `cp evil.py scripts/nwn2check.py` would match and run arbitrary code.
+  //
+  // Ordering note: `*` compiles to `.*` and matches EVERY command, so under
+  // last-match-wins a blanket deny placed last would shadow the checker
+  // allows entirely. The universal deny therefore goes FIRST and the scoped
+  // allows after it; arbitrary commands (`rm`, `curl`, ...) match only the
+  // deny and stay denied, while the exact checker/lint prefixes win.
+  for (const action of ["bash", "shell"] as const) {
+    add(action, "*", "deny")
+    for (const script of [checkScript, lintScript]) {
+      add(action, `${py} ${script}`, "allow")
+      add(action, `${py} ${script} *`, "allow")
+    }
+  }
+
+  // No network, no outside-workspace access, no human prompts, no sub-agents,
+  // no Code Mode escape hatch.
+  for (const action of [
+    "webfetch",
+    "websearch",
+    "external_directory",
+    "doom_loop",
+    "skill",
+    "question",
+    "task",
+    "execute",
+  ] as const) {
+    add(action, "*", "deny")
+  }
+
+  // Aesir MCP tools (both server namings; see the doc comment above).
+  add(`${mcpServer}_*`, "*", "allow")
+  add("aesir_*", "*", "allow")
+  add("nwn2_*", "*", "allow")
+
+  return rules as Permission.Ruleset
+}
