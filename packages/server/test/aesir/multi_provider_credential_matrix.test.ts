@@ -9,11 +9,14 @@
 //   `provider.integrationID ?? Integration.ID.make(selected.providerID)` — canonical is
 //   NEVER used for credential lookup (meta_ember stays meta_ember, NOT meta).
 // - POST /api/session sends { providerID: opencodeProviderId, id: modelId }.
-// - buildOpenCodeProviderConfig writes the legacy V1 config shape (`provider`,
-//   `options.baseURL`, `npm`) which core normalizes into native v2 settings.
+// - buildOpenCodeProviderConfig writes OpenCode's NATIVE v2 config shape
+//   (`providers.<opId>` with `package`, `canonical`, `settings.baseURL`) plus a native
+//   `{providerID, model}` selection. The legacy V1 `provider`/`npm` shape is NOT used:
+//   its migrator derives the package from `npm` only and drops `package`/`canonical`,
+//   which sent `openrouter` and `meta_ember` to the generic OpenAI-compatible package.
 //
-// This test only asserts Aesir-side behavior (builders + sync functions). It does not
-// edit routes.ts/hybrid_pool.ts.
+// Section 4 runs the written config through the REAL core `ConfigNormalize.normalize`
+// and `AISDKNative.rewrite` to prove each provider resolves to its exact runtime package.
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
@@ -21,6 +24,9 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { Schema } from "effect";
 import { Credential } from "@opencode/schema/credential";
+import { ConfigNormalize } from "@opencode/core/config/normalize";
+import { AISDKNative } from "@opencode/core/aisdk-native";
+import { Provider } from "@opencode/core/provider";
 import {
   AesirConfigStore,
   createDefaultConfig,
@@ -261,12 +267,15 @@ describe("multi-provider credential matrix — registry & builder", () => {
       expect(cfg.defaultModel).toBe(cfg.modelRef);
       expect(cfg.coordinatorRef).toBe(`${row.aesirId}:${model}`);
 
-      const block = cfg.provider[row.opId]!;
+      const block = cfg.providers[row.opId]!;
       expect(block).toBeDefined();
-      expect(block.npm).toBe(row.npm);
+      expect(Object.keys(cfg.providers)).toEqual([row.opId]);
       expect(block.package).toBe(row.pkg);
-      expect((block.options as Record<string, unknown>).baseURL).toBe(row.baseURL);
+      expect(block).not.toHaveProperty("npm");
+      expect(block).not.toHaveProperty("options");
+      expect(block.settings.baseURL).toBe(row.baseURL);
       expect(block.models).toEqual({ [model]: { name: expect.any(String) } });
+      expect(cfg.opencodeConfig).toEqual({ providers: cfg.providers, model: { providerID: row.opId, model } });
       if (row.canonical) expect(block.canonical).toBe(row.canonical);
       else expect(block.canonical).toBeUndefined();
       if (row.envVars.length > 0) expect(block.env).toEqual(row.envVars);
@@ -274,7 +283,7 @@ describe("multi-provider credential matrix — registry & builder", () => {
 
       // Key lives ONLY in `auth`, keyed by the OpenCode id — never in the block.
       expect(cfg.auth).toEqual({ [row.opId]: { type: "api", key } });
-      expect(JSON.stringify(cfg.provider)).not.toContain(key);
+      expect(JSON.stringify(cfg.providers)).not.toContain(key);
       expect(JSON.stringify(block)).not.toContain("apiKey");
     });
   }
@@ -319,15 +328,16 @@ describe("multi-provider credential matrix — file sync", () => {
         expect(configText).not.toContain(key);
         const ocConfig = JSON.parse(configText) as Record<string, unknown>;
         const model = row.aesirId === "custom" ? CUSTOM_MODEL : row.defaultModel!;
-        expect(ocConfig.model).toBe(`${row.opId}/${model}`);
+        expect(ocConfig.model).toEqual({ providerID: row.opId, model });
+        expect(ocConfig.provider).toBeUndefined();
 
-        const providers = ocConfig.provider as Record<string, Record<string, unknown>>;
+        const providers = ocConfig.providers as Record<string, Record<string, unknown>>;
         const block = providers[row.opId]!;
         expect(block).toBeDefined();
-        const options = block.options as Record<string, unknown>;
-        expect(options.baseURL).toBe(row.baseURL);
-        expect(options.apiKey).toBeUndefined();
-        expect(block.npm).toBe(row.npm);
+        const settings = block.settings as Record<string, unknown>;
+        expect(settings.baseURL).toBe(row.baseURL);
+        expect(settings.apiKey).toBeUndefined();
+        expect(block.npm).toBeUndefined();
         expect(block.package).toBe(row.pkg);
         if (row.canonical) expect(block.canonical).toBe(row.canonical);
 
@@ -350,10 +360,10 @@ describe("multi-provider credential matrix — file sync", () => {
       await syncToOpenCodeAuth(anth, { configDir: ocDir });
 
       const ocConfig = JSON.parse(await readFile(path.join(ocDir, "opencode.json"), "utf8")) as Record<string, unknown>;
-      const providers = ocConfig.provider as Record<string, Record<string, unknown>>;
+      const providers = ocConfig.providers as Record<string, Record<string, unknown>>;
       expect(providers.meta_ember).toBeDefined();
       expect(providers.anthropic).toBeDefined();
-      expect(ocConfig.model).toBe("anthropic/claude-sonnet-4-5");
+      expect(ocConfig.model).toEqual({ providerID: "anthropic", model: "claude-sonnet-4-5" });
 
       const auth = JSON.parse(await readFile(path.join(ocDir, "auth.json"), "utf8")) as Record<string, unknown>;
       expect(auth.meta_ember).toEqual({ type: "api", key: PROVIDER_KEYS.meta_ember });
@@ -366,11 +376,11 @@ describe("multi-provider credential matrix — file sync", () => {
       const ocDir = path.join(dir, "opencode");
       await syncToOpenCodeAuth(configFor(ROWS.find((r) => r.aesirId === "custom")!), { configDir: ocDir });
       const ocConfig = JSON.parse(await readFile(path.join(ocDir, "opencode.json"), "utf8")) as Record<string, unknown>;
-      const providers = ocConfig.provider as Record<string, Record<string, unknown>>;
-      const options = providers.custom?.options as Record<string, unknown>;
-      expect(options.baseURL).toBe(CUSTOM_BASE_URL);
-      expect(options.provider).toBe("custom");
-      expect(ocConfig.model).toBe(`custom/${CUSTOM_MODEL}`);
+      const providers = ocConfig.providers as Record<string, Record<string, unknown>>;
+      const settings = providers.custom?.settings as Record<string, unknown>;
+      expect(settings.baseURL).toBe(CUSTOM_BASE_URL);
+      expect(settings.provider).toBe("custom");
+      expect(ocConfig.model).toEqual({ providerID: "custom", model: CUSTOM_MODEL });
       expect(JSON.stringify(ocConfig)).not.toContain(PROVIDER_KEYS.custom!);
     });
   });
@@ -536,8 +546,8 @@ describe("multi-provider credential matrix — store round-trip", () => {
       expect(synced.opencodeProviderId).toBe("custom");
       expect(synced.modelRef).toBe(`custom/${CUSTOM_MODEL}`);
       const ocConfig = JSON.parse(await readFile(path.join(ocDir, "opencode.json"), "utf8")) as Record<string, unknown>;
-      const providers = ocConfig.provider as Record<string, Record<string, unknown>>;
-      expect((providers.custom?.options as Record<string, unknown>).baseURL).toBe(CUSTOM_BASE_URL);
+      const providers = ocConfig.providers as Record<string, Record<string, unknown>>;
+      expect((providers.custom?.settings as Record<string, unknown>).baseURL).toBe(CUSTOM_BASE_URL);
 
       // Live side for custom through the store must not throw (empty-preset baseURL trap).
       const { fetchFn, calls } = mockFetch((url, init) =>
@@ -590,5 +600,148 @@ describe("multi-provider credential matrix — store round-trip", () => {
     delete process.env.OPENCODE_API_KEY;
     delete process.env.META_API_KEY;
     delete process.env.META_MODEL_API_KEY;
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Runtime package resolution through the REAL core config pipeline
+//
+// The written opencode.json is fed to core's `ConfigNormalize.normalize`, then each
+// provider (and its configured model) goes through `AISDKNative.rewrite` exactly as the
+// provider editor fold does (`packages/core/src/provider.ts` `update` / `models.update`).
+// ---------------------------------------------------------------------------
+
+type RuntimeTarget = {
+  package?: string;
+  canonical?: string;
+  settings?: Record<string, unknown>;
+  headers?: Record<string, string>;
+  body?: Record<string, unknown>;
+  models?: Record<string, { package?: string; canonical?: string; settings?: Record<string, unknown> }>;
+};
+
+function resolveRuntime(ocConfig: unknown) {
+  const result = ConfigNormalize.normalize(ocConfig);
+  if (result.type !== "normalized") throw new Error(`config rejected: ${JSON.stringify(result.diagnostics)}`);
+  const providers = structuredClone(result.encoded.providers ?? {}) as Record<string, RuntimeTarget>;
+  const resolved = Object.fromEntries(
+    Object.entries(providers).map(([providerID, provider]) => {
+      AISDKNative.rewrite(provider, {
+        builtins: Provider.builtinPackages,
+        specifier: provider.package,
+        providerID,
+        canonical: provider.canonical,
+      });
+      const models = Object.fromEntries(
+        Object.entries(provider.models ?? {}).map(([modelID, model]) => {
+          const target = { ...model };
+          AISDKNative.rewrite(target, {
+            builtins: Provider.builtinPackages,
+            specifier: target.package ?? provider.package,
+            providerID,
+            canonical: target.canonical ?? provider.canonical,
+            modelID,
+          });
+          return [modelID, target.package ?? provider.package];
+        }),
+      );
+      return [providerID, { ...provider, modelPackages: models }];
+    }),
+  );
+  return { resolved, encoded: result.encoded, diagnostics: result.diagnostics };
+}
+
+describe("multi-provider credential matrix — runtime package resolution (real core normalize + rewrite)", () => {
+  for (const row of ROWS) {
+    test(`${row.aesirId} resolves to exactly ${row.pkg} with integrationID=${row.opId}`, async () => {
+      await withTempDir(async (dir) => {
+        const ocDir = path.join(dir, "opencode");
+        await syncToOpenCodeAuth(configFor(row), { configDir: ocDir });
+        const written = JSON.parse(await readFile(path.join(ocDir, "opencode.json"), "utf8")) as unknown;
+        const runtime = resolveRuntime(written);
+        const model = row.aesirId === "custom" ? CUSTOM_MODEL : row.defaultModel!;
+
+        expect(runtime.diagnostics).toEqual([]);
+        // The providers map key is the configured provider id, which core uses as the
+        // integration (credential) id — the same id syncToLiveCredential POSTs.
+        expect(Object.keys(runtime.resolved)).toEqual([row.opId]);
+        const provider = runtime.resolved[row.opId]!;
+        expect(provider).not.toHaveProperty("integrationID");
+        expect(provider.package).toBe(row.pkg);
+        expect(provider.modelPackages).toEqual({ [model]: row.pkg });
+        expect(provider.canonical).toBe(row.canonical ?? undefined);
+        expect(provider.settings?.baseURL).toBe(row.baseURL);
+        expect(runtime.encoded.model).toEqual({ providerID: row.opId, model });
+        expect(JSON.stringify(runtime.encoded)).not.toContain(PROVIDER_KEYS[row.aesirId]!);
+      });
+    });
+  }
+
+  test("the two previously-broken providers no longer fall back to generic openai-compatible", () => {
+    for (const aesirId of ["openrouter", "meta_ember"]) {
+      const cfg = buildOpenCodeProviderConfig(selectionFor(ROWS.find((r) => r.aesirId === aesirId)!));
+      const provider = resolveRuntime(cfg.opencodeConfig).resolved[cfg.opencodeProviderId]!;
+      expect(provider.package).not.toBe("@opencode/ai/providers/openai-compatible");
+    }
+    const meta = resolveRuntime(
+      buildOpenCodeProviderConfig(selectionFor(ROWS.find((r) => r.aesirId === "meta_ember")!)).opencodeConfig,
+    ).resolved.meta_ember!;
+    expect(meta.package).toBe("@opencode/ai/providers/meta/chat");
+    expect(meta.canonical).toBe("meta");
+    expect(Provider.builtinPackages.has(meta.package!)).toBe(true);
+  });
+
+  test("custom keeps the user's baseURL and its provider identity through rewrite", () => {
+    const cfg = buildOpenCodeProviderConfig(selectionFor(ROWS.find((r) => r.aesirId === "custom")!));
+    const custom = resolveRuntime(cfg.opencodeConfig).resolved.custom!;
+    expect(custom.package).toBe("@opencode/ai/providers/openai-compatible");
+    expect(custom.settings).toEqual({ baseURL: CUSTOM_BASE_URL, provider: "custom" });
+  });
+
+  test("all 8 providers coexist in one file: each resolves independently, no conflicts", async () => {
+    await withTempDir(async (dir) => {
+      const ocDir = path.join(dir, "opencode");
+      for (const row of ROWS) await syncToOpenCodeAuth(configFor(row), { configDir: ocDir });
+      const runtime = resolveRuntime(JSON.parse(await readFile(path.join(ocDir, "opencode.json"), "utf8")));
+      expect(runtime.diagnostics).toEqual([]);
+      expect(Object.fromEntries(Object.entries(runtime.resolved).map(([id, p]) => [id, p.package]))).toEqual(
+        Object.fromEntries(ROWS.map((r) => [r.opId, r.pkg])),
+      );
+      // Last write wins the selection.
+      expect(runtime.encoded.model).toEqual({ providerID: "custom", model: CUSTOM_MODEL });
+    });
+  });
+
+  test("upgrade: stale legacy V1 `provider.<opId>` from older Aesir builds is replaced, user providers kept", async () => {
+    await withTempDir(async (dir) => {
+      const ocDir = path.join(dir, "opencode");
+      const configPath = path.join(ocDir, "opencode.json");
+      await syncToOpenCodeAuth(configFor(ROWS.find((r) => r.aesirId === "anthropic")!), { configDir: ocDir });
+      const seeded = JSON.parse(await readFile(configPath, "utf8")) as Record<string, unknown>;
+      await Bun.write(
+        configPath,
+        JSON.stringify({
+          ...seeded,
+          theme: "user-theme",
+          provider: {
+            // What pre-fix Aesir wrote (V1): resolves to generic openai-compatible.
+            meta_ember: { npm: "@ai-sdk/openai-compatible", canonical: "meta", options: { baseURL: "https://api.meta.ai/v1" } },
+            // A user-owned legacy provider that must survive untouched.
+            ollama: { npm: "@ai-sdk/openai-compatible", options: { baseURL: "http://localhost:11434/v1" } },
+          },
+        }),
+      );
+
+      await syncToOpenCodeAuth(configFor(ROWS.find((r) => r.aesirId === "meta_ember")!), { configDir: ocDir });
+      const written = JSON.parse(await readFile(configPath, "utf8")) as Record<string, unknown>;
+      expect(Object.keys(written.provider as Record<string, unknown>)).toEqual(["ollama"]);
+      expect(written.theme).toBe("user-theme");
+
+      const runtime = resolveRuntime(written);
+      expect(runtime.diagnostics.filter((d) => d.kind === "conflict")).toEqual([]);
+      expect(runtime.resolved.meta_ember!.package).toBe("@opencode/ai/providers/meta/chat");
+      expect(runtime.resolved.anthropic!.package).toBe("@opencode/ai/providers/anthropic");
+      expect(runtime.resolved.ollama!.package).toBe("@opencode/ai/providers/openai-compatible");
+    });
   });
 });

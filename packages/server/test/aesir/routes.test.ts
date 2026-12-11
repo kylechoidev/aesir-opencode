@@ -4,8 +4,12 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Hono } from "hono"
+import { Effect } from "effect"
+import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { AesirConfigStore } from "../../src/aesir/config"
+import { createAesirTransform } from "../../src/aesir/router"
 import { AesirController, createAesirRouter, createAesirStaticRouter, type AesirControllerOptions } from "../../src/aesir/routes"
+import type { AesirEvent } from "../../src/aesir/types"
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -883,5 +887,305 @@ describe("GET /aesir/status snapshot shape", () => {
     expect(typeof pool.phase).toBe("string")
     expect(pool.caps).toBeDefined()
     expect(body.identity).toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R3 P0-1 / P0-2 / R5 P1-1: account status whitelist on every sink
+// ---------------------------------------------------------------------------
+
+/**
+ * The real coordinator `POST /api/v1/status` body (`api.py` `tool_status`,
+ * `accounts.py` `rolling_7d_strikes` / `live_claims`), plus planted
+ * key-shaped strings and extra fields that must never reach the browser.
+ */
+const REAL_COORD_STATUS = {
+  handle: "octocat",
+  tier: "regular",
+  paused_until: null,
+  banked_quota_resets: 1,
+  banked_reset_progress: { large_funcs_verified: 3, needed: 5 },
+  strikes: 1,
+  strikes_7d: { strike_count: 2, verdicts_7d: 40, ratio: 0.05, pause_threshold_active: false },
+  lapsed_24h: { lapsed: 0, finished: 4 },
+  verifications: { verified: 17, failed: 1, refused_standards: 0, needs_review: 0, pending: 2 },
+  quotas: {
+    max_claims: 4,
+    active_claims: 1,
+    daily_submissions_cap: 50,
+    daily_submissions_used: 3,
+    banked_quota_resets: 1,
+    pending_cap: 10,
+    pending_now: 2,
+    claim_paused_until: null,
+    submit_paused_until: null,
+  },
+  limits: { requests_per_minute: { limit: 60, usage: 1, scope: "this key", window_seconds: 60 } },
+  never_limited: ["giveup", "status"],
+  tiers: { regular: { open: 4 } },
+  claims: [
+    {
+      claim_id: 7,
+      binary: "nwn2server",
+      unit: "0x00419c20",
+      lease_until: "2026-12-12T03:00:00Z",
+      created: "2026-12-12T02:00:00Z",
+      agent_id: "host-1234abcd-w1",
+      pack_version: "v1",
+      tu_id: null,
+      this_key: true,
+      echoed_key: "ak_LEAKEDclaimsecret9999",
+    },
+  ],
+  problems: [],
+  news: [{ text: "sk-ant-LEAKEDnewssecret0000" }],
+  kit_version: "kit-1",
+  grace_notice: null,
+  debug_echo: "Bearer ak_LEAKEDtopsecret1111",
+}
+
+const EXPECTED_ACCOUNT = {
+  handle: "octocat",
+  tier: "regular",
+  claims: [{ binary: "nwn2server", unit: "0x00419c20", agent_id: "host-1234abcd-w1", lease_until: "2026-12-12T03:00:00Z" }],
+  verified_7d: 17,
+  strikes_7d: 2,
+  paused_until: null,
+  max_claims: 4,
+}
+
+/** Markers that only exist in raw (unwhitelisted) coordinator fields. */
+const RAW_ONLY_MARKERS = ["LEAKED", "this_key", "pack_version", "claim_id", "echoed_key", "debug_echo", "news", "limits"]
+
+function expectNoRawStatusFields(serialized: string) {
+  for (const marker of RAW_ONLY_MARKERS) expect(serialized).not.toContain(marker)
+}
+
+/** Fake coordinator: device-code pairing that approves on the first poll, then the real status body. */
+const fakeCoordFetch = (async (input: string | URL | Request) => {
+  const url = String(input instanceof Request ? input.url : input)
+  if (url.endsWith("/api/v1/device/code"))
+    return Response.json({
+      user_code: "WDJB-MJHT",
+      device_code: "dev-code-1",
+      verification_uri: "https://coord.test/approve",
+      interval: 1,
+      expires_in: 900,
+    })
+  if (url.endsWith("/api/v1/device/token")) return Response.json({ access_token: "ak_pairedsecretkey4242", token_type: "Bearer" })
+  if (url.endsWith("/api/v1/status")) return Response.json(REAL_COORD_STATUS)
+  return Response.json({ error: "not_found", message: url }, { status: 404 })
+}) as typeof fetch
+
+async function makeCoordController() {
+  const root = await tmpDir()
+  const workspace = join(root, "workspace")
+  await mkdir(workspace, { recursive: true })
+  const controller = new AesirController({
+    configStore: new AesirConfigStore({ dir: join(root, "data") }),
+    launcherToken: "harness-token",
+    coordFetch: fakeCoordFetch,
+    coordBaseUrl: "https://coord.test",
+    openBrowser: () => false,
+    // Skip the real >=3 s pairing poll interval.
+    pairingSleep: async () => undefined,
+    workspace,
+    uiDir: await writeFakeUi(root),
+  })
+  const app = new Hono().route("/aesir", createAesirRouter(controller))
+  return { controller, app }
+}
+
+async function readFirstSseFrame(app: Hono): Promise<Record<string, unknown>> {
+  const abort = new AbortController()
+  const res = await app.request("/aesir/events", {
+    signal: abort.signal,
+    headers: { Authorization: "Bearer harness-token", "Accept-Encoding": "identity" },
+  })
+  expect(res.status).toBe(200)
+  const reader = res.body!.getReader()
+  const decoder = new TextDecoder()
+  let buf = ""
+  while (!buf.includes("\n\n")) {
+    const chunk = await reader.read()
+    if (chunk.done) break
+    buf += decoder.decode(chunk.value, { stream: true })
+  }
+  abort.abort()
+  await reader.cancel().catch(() => undefined)
+  return JSON.parse(buf.split("\n").find((l) => l.startsWith("data:"))!.slice(5).trim()) as Record<string, unknown>
+}
+
+describe("account status never leaks raw coordinator fields (R3 P0-1/P0-2, R5 P1-1)", () => {
+  test("pair_done, snapshot SSE and GET /aesir/status carry only the whitelisted real-shape account", async () => {
+    const h = await makeCoordController()
+    const events: AesirEvent[] = []
+    const unsub = h.controller.hub.subscribe((e) => events.push(e))
+
+    const started = await h.app.request("/aesir/pair/start", jsonInit({}))
+    expect(started.status).toBe(200)
+    const deadline = Date.now() + 4000
+    while (Date.now() < deadline && !events.some((e) => e.kind === "pair_done")) await Bun.sleep(5)
+    unsub()
+
+    const pairDone = events.find((e) => e.kind === "pair_done")
+    expect(pairDone).toBeDefined()
+    if (pairDone?.kind !== "pair_done") throw new Error("pair_done missing")
+    expect(pairDone.ok).toBe(true)
+    expect(pairDone.status_data).toEqual(EXPECTED_ACCOUNT)
+    // No hub event of any kind (pair_done, snapshot, tech logs) carries a raw field or the paired key.
+    const allEvents = JSON.stringify(events)
+    expectNoRawStatusFields(allEvents)
+    expect(allEvents).not.toContain("ak_pairedsecretkey4242")
+    const snapshot = events.findLast((e) => e.kind === "snapshot")
+    if (snapshot?.kind !== "snapshot") throw new Error("snapshot missing")
+    expect(snapshot.status.account).toEqual(EXPECTED_ACCOUNT)
+
+    const statusText = await (await h.app.request("/aesir/status", authGet)).text()
+    expectNoRawStatusFields(statusText)
+    expect((JSON.parse(statusText) as Record<string, unknown>).account).toEqual(EXPECTED_ACCOUNT)
+
+    const frame = await readFirstSseFrame(h.app)
+    expect(frame.kind).toBe("snapshot")
+    expectNoRawStatusFields(JSON.stringify(frame))
+    expect((frame.status as Record<string, unknown>).account).toEqual(EXPECTED_ACCOUNT)
+  })
+
+  test("manual key save maps real status telemetry (verifications.verified, strikes_7d object, lease_until)", async () => {
+    const h = await makeCoordController()
+    const events: AesirEvent[] = []
+    const unsub = h.controller.hub.subscribe((e) => events.push(e))
+    const res = await h.app.request("/aesir/setup/key", jsonInit({ api_key: "ak_manualsecretkey4242" }))
+    unsub()
+    expect(res.status).toBe(200)
+    const reply = await res.text()
+    expectNoRawStatusFields(reply)
+    expect((JSON.parse(reply) as Record<string, unknown>).account).toEqual(EXPECTED_ACCOUNT)
+    expect(h.controller.getAccount()).toEqual(EXPECTED_ACCOUNT)
+    const account = events.find((e) => e.kind === "account")
+    if (account?.kind !== "account") throw new Error("account event missing")
+    expect(account.status_data).toEqual(EXPECTED_ACCOUNT)
+    expectNoRawStatusFields(JSON.stringify(events))
+  })
+
+  test("setAccount and directly published snapshots are whitelisted too", async () => {
+    const h = await makeHarness()
+    h.controller.setAccount(REAL_COORD_STATUS)
+    expect(h.controller.getAccount()).toEqual(EXPECTED_ACCOUNT)
+    const events: AesirEvent[] = []
+    const unsub = h.controller.hub.subscribe((e) => events.push(e))
+    const status = h.controller.getStatus()
+    h.controller.hub.publish({ kind: "snapshot", status: { ...status, account: REAL_COORD_STATUS as never } })
+    h.controller.hub.publish({ kind: "pair_done", gen: 1, ok: true, status_data: REAL_COORD_STATUS })
+    unsub()
+    expectNoRawStatusFields(JSON.stringify(events))
+    const snapshot = events[0]
+    if (snapshot?.kind !== "snapshot") throw new Error("snapshot missing")
+    expect(snapshot.status.account).toEqual(EXPECTED_ACCOUNT)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R3 P2-4: the hub scrubs every free-text field of every event kind
+// ---------------------------------------------------------------------------
+
+describe("hub scrubs secrets on every event kind (R3 P2-4)", () => {
+  test("match/assist/status/setup_done/setup_progress strings are redacted centrally", async () => {
+    const h = await makeHarness()
+    const SECRETS = ["sk-ant-hubsecret123456", "ak_hubfnsecret7777", "LLM_hubsecret8888", "ghp_hubsecret99999999"]
+    const events: AesirEvent[] = []
+    const unsub = h.controller.hub.subscribe((e) => events.push(e))
+    h.controller.hub.publish({ kind: "match", message: `matched with ${SECRETS[0]}`, fn_name: SECRETS[1], worker: 1 })
+    h.controller.hub.publish({ kind: "assist", message: `assist ${SECRETS[2]}`, fn_name: `fn ${SECRETS[3]}` })
+    h.controller.hub.publish({ kind: "status", state: "running", message: `go ${SECRETS[0]}` })
+    h.controller.hub.publish({ kind: "setup_done", ok: false, stage: SECRETS[1], message: `fail ${SECRETS[2]}` })
+    h.controller.hub.publish({ kind: "setup_progress", pct: 10, message: `token=${SECRETS[3]}` })
+    unsub()
+
+    expect(events.map((e) => e.kind)).toEqual(["match", "assist", "status", "setup_done", "setup_progress"])
+    const serialized = JSON.stringify(events)
+    for (const secret of SECRETS) expect(serialized).not.toContain(secret)
+    const match = events[0]
+    if (match?.kind !== "match") throw new Error("match missing")
+    expect(match.message).toBe("matched with [REDACTED]")
+    expect(match.fn_name).toBe("[REDACTED]")
+    expect(match.worker).toBe(1)
+    const assist = events[1]
+    if (assist?.kind !== "assist") throw new Error("assist missing")
+    expect(assist.message).toBe("assist [REDACTED]")
+    expect(assist.fn_name).toBe("fn [REDACTED]")
+    // The ring buffer replayed to late SSE subscribers holds the scrubbed copies only.
+    const replayed = JSON.stringify(h.controller.hub.replay(0))
+    expect(replayed).toContain("matched with [REDACTED]")
+    for (const secret of SECRETS) expect(replayed).not.toContain(secret)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// R3 P1: `?auth_token=` refused on /aesir/* by the outer (process) router
+// ---------------------------------------------------------------------------
+
+describe("outer router refuses ?auth_token= on /aesir/* (R3 P1)", () => {
+  async function makeOuter() {
+    const root = await tmpDir()
+    const workspace = join(root, "workspace")
+    await mkdir(workspace, { recursive: true })
+    const app = createAesirTransform({
+      token: "outer-token",
+      password: "outer-pass",
+      uiDir: await writeFakeUi(root),
+      dataDir: join(root, "data"),
+      workspace,
+    })(Effect.succeed(HttpServerResponse.empty({ status: 404 })))
+    return (path: string, init?: RequestInit) =>
+      Effect.runPromise(
+        app.pipe(
+          Effect.provideService(HttpServerRequest.HttpServerRequest, HttpServerRequest.fromWeb(new Request(`http://localhost${path}`, init))),
+          Effect.scoped,
+          Effect.map((response) => HttpServerResponse.toWeb(response)),
+        ),
+      )
+  }
+
+  const AUTH_TOKEN = Buffer.from("opencode:outer-pass", "utf8").toString("base64")
+  const startBody = JSON.stringify({ workers: 1, provider_id: "meta_ember", model_id: "muse-ember-1.1" })
+
+  test("valid ?auth_token= is 401 on /aesir/config and /aesir/worker/start; header spellings still work", async () => {
+    const call = await makeOuter()
+
+    expect((await call(`/aesir/config?auth_token=${AUTH_TOKEN}`)).status).toBe(401)
+    const start = await call(`/aesir/worker/start?auth_token=${AUTH_TOKEN}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: startBody,
+    })
+    expect(start.status).toBe(401)
+    // Refused outright, even alongside an otherwise valid credential.
+    const mixed = await call(`/aesir/config?auth_token=${AUTH_TOKEN}`, { headers: { authorization: "Bearer outer-token" } })
+    expect(mixed.status).toBe(401)
+
+    // Positive controls: the same password as Basic, and the launcher Bearer, authorize.
+    expect((await call("/aesir/config", { headers: { authorization: `Basic ${AUTH_TOKEN}` } })).status).toBe(200)
+    expect((await call("/aesir/config", { headers: { authorization: "Bearer outer-token" } })).status).toBe(200)
+    const startAuthed = await call("/aesir/worker/start", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer outer-token" },
+      body: startBody,
+    })
+    expect(startAuthed.status).not.toBe(401)
+  })
+
+  test("GET /?token= document-load bootstrap still mints the HttpOnly cookie, which authorizes /aesir/*", async () => {
+    const call = await makeOuter()
+    const doc = await call("/?token=outer-token")
+    expect(doc.status).toBe(200)
+    const cookie = doc.headers.get("set-cookie") ?? ""
+    expect(cookie).toContain("aesir_launcher_token=outer-token")
+    expect(cookie).toContain("HttpOnly")
+    expect(cookie).toContain("Path=/aesir/")
+    expect(cookie).toContain("SameSite=Strict")
+    expect((await call("/aesir/config", { headers: { cookie: "aesir_launcher_token=outer-token" } })).status).toBe(200)
+    // ?token= stays refused on API paths (AUTH-02).
+    expect((await call("/aesir/config?token=outer-token")).status).toBe(401)
   })
 })

@@ -61,6 +61,23 @@ export function scrubSecrets(input: string, secrets: string[] = []): string {
 /** Port of the Python `_scrub`: known secrets + `ak_…` + provider-key regexes. */
 export const scrub = scrubSecrets
 
+/**
+ * `scrubSecrets` applied to every string inside a JSON-shaped value (keys are
+ * kept). Used for coordinator payloads that end up on errors, logs, or the UI,
+ * so an echoed key never rides along in `CoordError.payload` or `status()`.
+ * Values are walked rather than re-parsed from scrubbed JSON text because the
+ * `token=`-style patterns could otherwise eat JSON punctuation.
+ */
+export function scrubDeep<T>(value: T, secrets: string[] = []): T {
+  const walk = (v: unknown, depth: number): unknown => {
+    if (typeof v === "string") return scrubSecrets(v, secrets)
+    if (!v || typeof v !== "object" || depth > 32) return v
+    if (Array.isArray(v)) return v.map((item) => walk(item, depth + 1))
+    return Object.fromEntries(Object.entries(v).map(([k, item]) => [k, walk(item, depth + 1)]))
+  }
+  return walk(value, 0) as T
+}
+
 function extractErrorCode(payload: unknown): string | undefined {
   if (!payload || typeof payload !== "object") return undefined
   const p = payload as CoordErrorPayload
@@ -86,7 +103,9 @@ export class CoordError extends Error {
   readonly payload: unknown
 
   constructor(init: { status: number | null; code?: string; payload?: unknown; message?: string }) {
-    const message = init.message ?? extractErrorMessage(init.payload) ?? extractErrorCode(init.payload)
+    // Pattern-scrub the payload-derived fallback too; `request()` always
+    // passes an already-scrubbed message, but external callers may not.
+    const message = init.message ?? scrubSecrets(extractErrorMessage(init.payload) ?? extractErrorCode(init.payload) ?? "")
     super(message ? `coordinator ${init.status ?? "network"}: ${message}` : `coordinator ${init.status ?? "network"}`)
     this.name = "CoordError"
     this.status = init.status
@@ -225,6 +244,10 @@ export class CoordClient {
     return scrubSecrets(text, this.secrets)
   }
 
+  private scrubPayload<T>(value: T): T {
+    return scrubDeep(value, this.secrets)
+  }
+
   /** Stream the body with the byte cap enforced as bytes arrive (KIT-02). */
   private async readBodyCapped(response: Response): Promise<string> {
     const body = (response as Response).body as ReadableStream<Uint8Array> | null
@@ -331,7 +354,7 @@ export class CoordClient {
         message: this.scrub(
           `coordinator returned an HTML page instead of JSON (${response.status} ${method} ${path}); check the base URL or sign-in state`,
         ),
-        payload: text.slice(0, 200),
+        payload: this.scrub(text.slice(0, 200)),
       })
     }
 
@@ -346,7 +369,7 @@ export class CoordClient {
           status: response.status,
           code: "invalid_json",
           message: this.scrub(`coordinator returned non-JSON (${response.status} ${method} ${path})`),
-          payload: text.slice(0, 200),
+          payload: this.scrub(text.slice(0, 200)),
         })
       }
     }
@@ -357,7 +380,7 @@ export class CoordClient {
       throw new CoordError({
         status: response.status,
         code,
-        payload,
+        payload: this.scrubPayload(payload),
         message: this.scrub(message ?? code ?? `coordinator error ${response.status} (${method} ${path})`),
       })
     }
@@ -397,12 +420,22 @@ export class CoordClient {
 
   // -- Authenticated ---------------------------------------------------------
 
-  /** `POST /api/v1/start_here` -- capability attestation per agent id. */
-  startHere(caps: SessionCaps, options: { signal?: AbortSignal } = {}): Promise<CoordStartHereResponse> {
+  /**
+   * `POST /api/v1/start_here` -- capability attestation per agent id. A thin
+   * pass-through: the server validates the body, and the pool builds the full
+   * `SessionCaps` contract (failing loudly without a kit) before calling, so
+   * a partial object here only reaches callers that accept a server 400.
+   */
+  startHere(caps: Partial<SessionCaps>, options: { signal?: AbortSignal } = {}): Promise<CoordStartHereResponse> {
     return this.request("POST", "/api/v1/start_here", caps, { auth: true, signal: options.signal })
   }
 
-  /** `POST /api/v1/status` -- account snapshot; never rate-limited. */
+  /**
+   * `POST /api/v1/status` -- account snapshot; never rate-limited. The body
+   * is returned unscrubbed on purpose: the pattern set's unanchored `sk-…`
+   * rule would mangle hostname-derived ids (`mydesk-ab12cd34-w1`) that stale
+   * recovery matches on, so display sinks whitelist/scrub it instead.
+   */
   status(options: { signal?: AbortSignal } = {}): Promise<CoordStatus> {
     return this.request("POST", "/api/v1/status", {}, { auth: true, signal: options.signal })
   }

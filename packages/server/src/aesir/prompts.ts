@@ -19,12 +19,41 @@ import type { Permission } from "@opencode/schema/permission"
 // Shared helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Twin of kit_setup `quoteForDisplay`: an argv element containing whitespace
+ * (`C:\Program Files\...`) is double-quoted so every shell sees one word.
+ */
+function quoteArg(part: string): string {
+  return part.length > 0 && !/\s/.test(part) && !part.includes('"') ? part : `"${part.replaceAll('"', "")}"`
+}
+
 function pythonPrefix(python: string | string[] | undefined): string {
-  const joined = Array.isArray(python) ? python.join(" ").trim() : (python ?? "").trim()
+  // A string is already a display (resolvePythonCommand().display, quoted
+  // when spaced); an argv array is quoted element-wise here.
+  const joined = Array.isArray(python)
+    ? python
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0)
+        .map(quoteArg)
+        .join(" ")
+    : (python ?? "").trim()
   const display = joined || "python3"
   // An argv prefix that already ends in `-I` (e.g. resolvePythonCommand()
   // output `["/path/python3", "-I"]`) must not gain a second `-I`.
   return display === "-I" || display.endsWith(" -I") ? display : `${display} -I`
+}
+
+/**
+ * A quoted (whitespace-containing) interpreter path. PowerShell — the default
+ * OpenCode shell on Windows — parses a leading quoted string as an expression
+ * and never runs it, so such a prefix needs the `&` call operator there.
+ */
+function isQuotedPrefix(py: string): boolean {
+  return py.startsWith('"')
+}
+
+function isWindowsPrefix(py: string): boolean {
+  return /^"?(?:[A-Za-z]:[\\/]|\\\\)/.test(py)
 }
 
 function toSlashes(path: string): string {
@@ -53,6 +82,10 @@ function resourceForPath(path: string, workspaceDir?: string): string {
     if (ws && s.startsWith(`${ws}/`)) return s.slice(ws.length + 1)
   }
   return s
+}
+
+function mcpServerName(raw: string | undefined, fallback: string): string {
+  return (raw ?? fallback).trim().replaceAll(/[^A-Za-z0-9_-]/g, "_") || fallback
 }
 
 function funNameFor(address: string | undefined, fnName: string | undefined): string | undefined {
@@ -98,6 +131,9 @@ export interface UnitSolvePromptParams {
   /** Checker-attempt budget for this unit (default 10 per section 5.3). */
   maxAttemptsPerUnit?: number
   maxAttempts?: number
+  /** MCP server name OpenCode prefixes tools with (`nwn2` => `nwn2_submit`). Alias: `mcpServerName`. */
+  mcpServer?: string
+  mcpServerName?: string
   [key: string]: unknown
 }
 
@@ -129,11 +165,15 @@ export function buildUnitSolvePrompt(params: UnitSolvePromptParams): string {
   const checkScript = (params.checkScript ?? "scripts/nwn2check.py").trim()
   const lintScript = (params.lintScript ?? "scripts/nwn2lint.py").trim()
   const attempts = params.maxAttemptsPerUnit ?? params.maxAttempts ?? 10
+  const mcp = mcpServerName(params.mcpServer ?? params.mcpServerName, "nwn2")
+  const quoted = isQuotedPrefix(py)
+  const windowsQuoted = quoted && isWindowsPrefix(py)
+  const run = windowsQuoted ? `& ${py}` : py
 
-  const checkBase = `${py} ${checkScript} --binary ${binary} --unit ${unit} --src ${sourcePath}`
+  const checkBase = `${run} ${checkScript} --binary ${binary} --unit ${unit} --src ${sourcePath}`
   const checkCmd = `${checkBase} --listing --json`
   const probeCmd = `${checkBase} --probe-flags --json`
-  const lintCmd = `${py} ${lintScript} --binary ${binary} --unit ${unit} --src ${sourcePath} --json`
+  const lintCmd = `${run} ${lintScript} --binary ${binary} --unit ${unit} --src ${sourcePath} --json`
   const regionCmd =
     typeof size === "number" && size >= 650 ? `${checkBase} --region-score --json` : undefined
 
@@ -163,14 +203,23 @@ export function buildUnitSolvePrompt(params: UnitSolvePromptParams): string {
     `3. Run exactly: ${checkCmd}`,
     `   Probe variant: ${probeCmd}`,
     `4. Run exactly: ${lintCmd}`,
+    ...(windowsQuoted
+      ? [
+          "   The Python path contains spaces: keep the double quotes and the leading PowerShell call operator `& ` exactly as shown (drop only the `& ` if your shell is bash).",
+        ]
+      : quoted
+        ? ["   The Python path contains spaces: keep the double quotes exactly; in PowerShell prefix the command with the call operator `& `."]
+        : []),
     "5. Iterate on the first differing byte until the checker reports MATCH-BYTES and lint is clean.",
     ...(regionCmd ? [`6. Large unit: you may also run ${regionCmd}`] : []),
     "",
-    "MCP (Aesir)",
+    "MCP (Aesir coordinator)",
     `- Use this exact agent_id for every MCP call: ${agentId}. Never invent, change, or reuse a different agent_id.`,
-    `- attempt: report each checker result (verdict and match percent) via the attempt tool with binary ${binary}, unit ${unit}, agent_id ${agentId}.`,
-    "- save_draft: for a near-miss assist at >=50% match that improved on the starting draft, save the draft via save_draft so it can be shared for co-credit.",
-    `- submit: only on MATCH-BYTES with clean lint, call submit with binary ${binary}, unit ${unit}, agent_id ${agentId} and the matched source.`,
+    `- Your coordinator tools for this unit are save_draft, submit and giveup (shown with the MCP server prefix, e.g. ${mcp}_submit). There is no attempt tool: never call a tool that is not listed. The matching checker result reaches the coordinator as submit's verdict.`,
+    `- save_draft: for a near-miss assist at >=50% match that improved on the starting draft, call save_draft with binary ${binary}, unit ${unit}, agent_id ${agentId}, source_code (the full current text of ${toSlashes(sourcePath)}), overall_match_pct (your best match percent) and share true, so it can be shared for co-credit.`,
+    `- submit: only on MATCH-BYTES with clean lint, call submit with ALL of: binary ${binary}, unit ${unit}, agent_id ${agentId}, source (the exact full text of ${toSlashes(sourcePath)} that the checker just verified), and verdict (the complete JSON object printed by that MATCH-BYTES \`--json\` checker run, passed verbatim as a JSON object - not a string, not a summary, no fields dropped or edited).`,
+    "  The coordinator rejects submit when verdict is missing, is not MATCH-BYTES, is for another binary/unit, or when the sha256 of source differs from verdict.src_sha256 - so never touch the file between the matching checker run and submit.",
+    `- giveup: if you stop without MATCH-BYTES, call giveup with binary ${binary}, unit ${unit}, agent_id ${agentId} and reason (one line, at most 300 characters); add closest_source_code and closest_match_pct for your best attempt when you have one.`,
     "",
     "Optional funny quips (dashboard only)",
     "- Outside of code blocks (in your normal assistant chat text ONLY), once every few tool turns you may emit a single short, funny 1-line quip prefixed with `[QUIP] ` for the human watching the SETI@home dashboard (e.g. `[QUIP] I am trying my hardest now, human.`, `[QUIP] You try decoding a bunch of nonsensical numbers, human.`, `[QUIP] VC++ 2005 just swapped eax and ecx purely out of spite.`, `[QUIP] Only 4 bytes off — I can smell the match!`).",
@@ -235,8 +284,7 @@ export function buildAesirSessionPermissions(
   const py = pythonPrefix(opts.python)
   const checkScript = toSlashes((opts.checkScript ?? "scripts/nwn2check.py").trim())
   const lintScript = toSlashes((opts.lintScript ?? "scripts/nwn2lint.py").trim())
-  const mcpServer =
-    (opts.mcpServer ?? "aesir").trim().replaceAll(/[^A-Za-z0-9_-]/g, "_") || "aesir"
+  const mcpServer = mcpServerName(opts.mcpServer, "aesir")
 
   // Schema Ruleset is readonly; accumulate mutably and widen at the end.
   const rules: Permission.Rule[] = []
@@ -280,13 +328,25 @@ export function buildAesirSessionPermissions(
   // allows entirely. The universal deny therefore goes FIRST and the scoped
   // allows after it; arbitrary commands (`rm`, `curl`, ...) match only the
   // deny and stay denied, while the exact checker/lint prefixes win.
+  //
+  // A quoted (spaced) interpreter path also gets the PowerShell call-operator
+  // form `& "<python>" -I <script>`: the PowerShell scanner keeps the literal
+  // `& ` in the resource, and without it PowerShell never runs the exe.
+  //
+  // Redirections are denied LAST so they beat the trailing-`*` allows: `>`
+  // (write anywhere) and `<` (feed an arbitrary file to the checker's stdin).
+  // Both scanners keep the redirect text in the subcommand resource.
+  const heads = isQuotedPrefix(py) ? [py, `& ${py}`] : [py]
   for (const action of ["bash", "shell"] as const) {
     add(action, "*", "deny")
-    for (const script of [checkScript, lintScript]) {
-      add(action, `${py} ${script}`, "allow")
-      add(action, `${py} ${script} *`, "allow")
+    for (const head of heads) {
+      for (const script of [checkScript, lintScript]) {
+        add(action, `${head} ${script}`, "allow")
+        add(action, `${head} ${script} *`, "allow")
+      }
     }
     add(action, "*>*", "deny")
+    add(action, "*<*", "deny")
   }
 
   // No network, no outside-workspace access, no human prompts, no sub-agents,

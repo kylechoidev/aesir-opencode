@@ -83,13 +83,18 @@ describe("buildUnitSolvePrompt", () => {
     expect(prompt.toLowerCase()).toContain("never mention ai")
   })
 
-  test("instructs MCP attempt, save_draft for >=50% assists, and submit on MATCH-BYTES", () => {
+  test("instructs save_draft for >=50% assists and submit (with verdict) on MATCH-BYTES; no attempt tool", () => {
     const prompt = buildUnitSolvePrompt(baseParams())
-    expect(prompt).toContain("attempt")
+    // The live MCP gateway exposes no `attempt` tool (R5 P0-1): the prompt
+    // must say so explicitly instead of directing models to a dead call.
+    expect(prompt).toContain("no attempt tool")
     expect(prompt).toContain("save_draft")
     expect(prompt).toContain(">=50%")
     expect(prompt).toContain("submit")
     expect(prompt).toContain("MATCH-BYTES")
+    // R5 P1-3: submit must carry the verbatim checker verdict object.
+    expect(prompt).toContain("verdict")
+    expect(prompt).toContain("src_sha256")
   })
 
   test("a different agent_id changes only the identity, never a hardcoded id", () => {

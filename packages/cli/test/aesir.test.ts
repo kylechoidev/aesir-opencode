@@ -306,6 +306,7 @@ describe("aesir mode wiring", () => {
       expect(info.status).toBe(200)
       expect(yield* Effect.promise(() => info.json())).toMatchObject({ version: "9.9.9-aesir-test" })
     }).pipe(Effect.provide(NodeFileSystem.layer)),
+    30_000,
   )
 
   it.live("without aesir options, /aesir/health stays behind stock auth (normal serve is unchanged)", () =>

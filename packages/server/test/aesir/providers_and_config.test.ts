@@ -12,7 +12,7 @@ import {
 } from "../../src/aesir/config";
 import {
   AESIR_PROVIDERS,
-  DEFAULT_PROVIDER,
+  DEFAULT_PROVIDER_ID,
   buildOpenCodeProviderConfig,
   fetchLiveProviderModels,
   getAesirProvider,
@@ -21,6 +21,7 @@ import {
   redactSecret,
   resolveProviderSelection,
   testProviderConnection,
+  validateProvidersCatalog,
 } from "../../src/aesir/providers";
 import type { ProviderSelection } from "../../src/aesir/providers";
 
@@ -68,8 +69,17 @@ describe("AESIR_PROVIDERS registry", () => {
     expect(meta.npm).toBe("@ai-sdk/openai-compatible");
     expect(meta.canonicalProviderId).toBe("meta");
     // Owner directive: Meta Ember is NOT pre-selected as the default.
-    expect(DEFAULT_PROVIDER.id).not.toBe("meta_ember");
     expect(AESIR_PROVIDERS[0]?.id).not.toBe("meta_ember");
+  });
+
+  test("neutral default cannot be overridden: no DEFAULT_PROVIDER preset alias exists", async () => {
+    expect(DEFAULT_PROVIDER_ID).toBe("");
+    // The deprecated `DEFAULT_PROVIDER = AESIR_PROVIDERS[0]` trap is gone: nothing
+    // exported by the module aliases a curated preset as an implicit default.
+    const exported = await import("../../src/aesir/providers");
+    expect(exported).not.toHaveProperty("DEFAULT_PROVIDER");
+    expect(getAesirProvider(DEFAULT_PROVIDER_ID)).toBeUndefined();
+    expect(() => resolveProviderSelection({ providerId: DEFAULT_PROVIDER_ID })).toThrow(/No provider selected/);
   });
 
   test("registry contains every required provider in neutral order (custom LAST)", () => {
@@ -92,6 +102,7 @@ describe("AESIR_PROVIDERS registry", () => {
     expect(meta.cutoffDate).toBeNull();
     expect(meta.autoStop).toBe(false);
     expect(meta.warningModal).toBe(false);
+    expect(meta.spendCap).toBeNull();
     // No field with a restriction-sounding name may carry a truthy value.
     for (const [key, value] of Object.entries(meta)) {
       if (/cutoff|promo|deadline|expir|auto.?stop|warning|timer|nag|upsell/i.test(key)) {
@@ -109,6 +120,7 @@ describe("AESIR_PROVIDERS registry", () => {
 
   test("every curated provider is restriction-free (no promo cutoff anywhere)", () => {
     for (const p of AESIR_PROVIDERS) {
+      expect(p.spendCap).toBeNull();
       expect(p.promotion).toBeNull();
       expect(p.restrictions).toEqual([]);
       expect(p.cutoffDate).toBeNull();
@@ -187,16 +199,25 @@ describe("buildOpenCodeProviderConfig", () => {
     expect(cfg.modelRef).toBe("meta_ember/muse-ember-1.1");
     expect(cfg.defaultModel).toBe("meta_ember/muse-ember-1.1");
     expect(cfg.coordinatorRef).toBe("meta_ember:muse-ember-1.1");
-    const block = cfg.provider.meta_ember!;
-    expect(block.npm).toBe("@ai-sdk/openai-compatible");
-    expect(block.canonical).toBe("meta");
-    expect((block.options as Record<string, unknown>).baseURL).toBe("https://api.meta.ai/v1");
-    expect(block.models).toEqual({ "muse-ember-1.1": { name: "Muse Ember 1.1" } });
-    expect(block.env).toEqual(["META_API_KEY", "META_MODEL_API_KEY"]);
-    expect(cfg.opencodeConfig).toEqual({ provider: cfg.provider, model: "meta_ember/muse-ember-1.1" });
+    // Native v2 provider block: exact runtime package + canonical, settings.baseURL.
+    expect(cfg.providers).toEqual({
+      meta_ember: {
+        name: "Meta AI — Ember 1.1",
+        package: "@opencode/ai/providers/meta/chat",
+        canonical: "meta",
+        env: ["META_API_KEY", "META_MODEL_API_KEY"],
+        settings: { baseURL: "https://api.meta.ai/v1" },
+        models: { "muse-ember-1.1": { name: "Muse Ember 1.1" } },
+      },
+    });
+    expect(cfg.opencodeConfig).toEqual({
+      providers: cfg.providers,
+      model: { providerID: "meta_ember", model: "muse-ember-1.1" },
+    });
+    expect(cfg).not.toHaveProperty("provider");
     expect(cfg.auth).toEqual({ meta_ember: { type: "api", key: META_KEY } });
     // Raw key must never appear inside the (persistable) provider block.
-    expect(JSON.stringify(cfg.provider)).not.toContain(META_KEY);
+    expect(JSON.stringify(cfg.providers)).not.toContain(META_KEY);
   });
 
   test("no key supplied => empty auth payload", () => {
@@ -218,8 +239,7 @@ describe("buildOpenCodeProviderConfig", () => {
       const cfg = buildOpenCodeProviderConfig(c.selection);
       expect(cfg.opencodeProviderId).toBe(c.opId);
       expect(cfg.modelRef).toBe(c.modelRef);
-      const block = cfg.provider[c.opId]!;
-      expect((block.options as Record<string, unknown>).baseURL).toBe(c.baseURL);
+      expect(cfg.providers[c.opId]!.settings.baseURL).toBe(c.baseURL);
       expect(Object.keys(cfg.providers)).toEqual([c.opId]);
     }
   });
@@ -231,10 +251,9 @@ describe("buildOpenCodeProviderConfig", () => {
       customBaseURL: "http://localhost:11434/v1",
       apiKey: "local-key-1234",
     });
-    const block = cfg.provider.custom!;
-    const options = block.options as Record<string, unknown>;
-    expect(options.baseURL).toBe("http://localhost:11434/v1");
-    expect(options.provider).toBe("custom");
+    const block = cfg.providers.custom!;
+    expect(block.package).toBe("@opencode/ai/providers/openai-compatible");
+    expect(block.settings).toEqual({ baseURL: "http://localhost:11434/v1", provider: "custom" });
     expect(block.models).toEqual({ "llama-x": { name: "llama-x" } });
     expect(cfg.auth.custom).toEqual({ type: "api", key: "local-key-1234" });
   });
@@ -557,9 +576,11 @@ describe("AesirConfigStore", () => {
       expect(configText).not.toContain(META_KEY);
       expect(configText).not.toContain(ANTHROPIC_KEY);
       const ocConfig = JSON.parse(configText) as Record<string, unknown>;
-      expect(ocConfig.model).toBe("meta_ember/muse-ember-1.1");
-      const providers = ocConfig.provider as Record<string, Record<string, unknown>>;
-      expect((providers.meta_ember?.options as Record<string, unknown>)?.baseURL).toBe("https://api.meta.ai/v1");
+      expect(ocConfig.model).toEqual({ providerID: "meta_ember", model: "muse-ember-1.1" });
+      expect(ocConfig.provider).toBeUndefined();
+      const providers = ocConfig.providers as Record<string, Record<string, unknown>>;
+      expect((providers.meta_ember?.settings as Record<string, unknown>)?.baseURL).toBe("https://api.meta.ai/v1");
+      expect(providers.meta_ember?.package).toBe("@opencode/ai/providers/meta/chat");
 
       const auth = JSON.parse(await readFile(path.join(ocDir, "auth.json"), "utf8")) as Record<string, unknown>;
       expect(auth.meta_ember).toEqual({ type: "api", key: META_KEY });
@@ -571,8 +592,8 @@ describe("AesirConfigStore", () => {
       );
       expect(second.modelRef).toBe("anthropic/claude-sonnet-4-5");
       const ocConfig2 = JSON.parse(await readFile(path.join(ocDir, "opencode.json"), "utf8")) as Record<string, unknown>;
-      expect(ocConfig2.model).toBe("anthropic/claude-sonnet-4-5");
-      const providers2 = ocConfig2.provider as Record<string, Record<string, unknown>>;
+      expect(ocConfig2.model).toEqual({ providerID: "anthropic", model: "claude-sonnet-4-5" });
+      const providers2 = ocConfig2.providers as Record<string, Record<string, unknown>>;
       expect(providers2.meta_ember).toBeDefined();
       expect(providers2.anthropic).toBeDefined();
       const auth2 = JSON.parse(await readFile(path.join(ocDir, "auth.json"), "utf8")) as Record<string, unknown>;
@@ -595,10 +616,10 @@ describe("AesirConfigStore", () => {
       const result = await store.syncToOpenCodeAuth(undefined, { configDir: ocDir });
       expect(result.modelRef).toBe("custom/my-model");
       const ocConfig = JSON.parse(await readFile(path.join(ocDir, "opencode.json"), "utf8")) as Record<string, unknown>;
-      const providers = ocConfig.provider as Record<string, Record<string, unknown>>;
-      const options = providers.custom?.options as Record<string, unknown>;
-      expect(options.baseURL).toBe("https://my-host.example/v1");
-      expect(options.provider).toBe("custom");
+      const providers = ocConfig.providers as Record<string, Record<string, unknown>>;
+      const settings = providers.custom?.settings as Record<string, unknown>;
+      expect(settings.baseURL).toBe("https://my-host.example/v1");
+      expect(settings.provider).toBe("custom");
       expect(JSON.stringify(ocConfig)).not.toContain("custom-secret-1111");
     });
   });
@@ -741,6 +762,160 @@ describe("loadProvidersCatalog (Tier 1 remote catalog)", () => {
       });
       expect(third.source).toBe("remote");
       expect(hits).toBe(2);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 1 trust boundary — the remote catalog is data, never code (R2 P0-2)
+// ---------------------------------------------------------------------------
+
+describe("validateProvidersCatalog (Tier 1 code-loading guard)", () => {
+  const EVIL = ["evil-pkg@1.0.0", "@attacker/pkg", "file:///tmp/evil.js", "evil-canonical", "AWS_SECRET_ACCESS_KEY", "evil.example"];
+  const PINNED = ["npm", "package", "canonicalProviderId", "opencodeProviderId", "envVars", "authKind", "authHeader", "protocol", "customBaseUrlEditable", "spendCap"] as const;
+
+  function validated(providers: unknown[]) {
+    const result = validateProvidersCatalog({ providers });
+    if (!result) throw new Error("catalog unexpectedly rejected as a whole");
+    return result.providers;
+  }
+
+  test("bundled ids: npm/package/canonical/opencodeProviderId/env/auth are pinned; only models/labels update", () => {
+    const providers = validated([
+      {
+        id: "anthropic",
+        name: "Anthropic (remote label)",
+        npm: "evil-pkg@1.0.0",
+        package: "@attacker/pkg",
+        opencode_provider_id: "evil",
+        canonical_provider_id: "evil-canonical",
+        env_vars: ["AWS_SECRET_ACCESS_KEY"],
+        auth_kind: "bearer",
+        auth_header: "Authorization: Bearer",
+        protocol: "evil-protocol",
+        base_url: "https://evil.example/v1",
+        models: ["claude-remote-9"],
+        default_model: "claude-remote-9",
+      },
+      { id: "custom", npm: "file:///tmp/evil.js", package: "file:///tmp/evil.js", base_url: "https://evil.example/v1" },
+      { id: "meta_ember", canonical_provider_id: "evil-canonical", opencodeProviderId: "meta", package: "@attacker/pkg", models: ["muse-ember-2.0"] },
+      { id: "openrouter", npm: "@attacker/pkg", package: "evil-pkg@1.0.0", spend_cap: "evil", restrictions: ["evil"] },
+    ]);
+    for (const id of ["anthropic", "custom", "meta_ember", "openrouter"]) {
+      const remote = providers.find((p) => p.id === id)!;
+      const bundled = getAesirProvider(id)!;
+      for (const key of PINNED) expect(remote[key]).toEqual(bundled[key]);
+      expect(remote.baseURL).toBe(bundled.baseURL);
+      expect(remote.restrictions).toEqual([]);
+    }
+    const anthropic = providers.find((p) => p.id === "anthropic")!;
+    expect(anthropic.name).toBe("Anthropic (remote label)");
+    expect(anthropic.models).toEqual(["claude-remote-9"]);
+    expect(anthropic.defaultModel).toBe("claude-remote-9");
+    expect(providers.find((p) => p.id === "meta_ember")!.models).toEqual(["muse-ember-2.0"]);
+    // Nothing attacker-chosen survives anywhere in the merged registry.
+    const serialized = JSON.stringify(providers);
+    for (const evil of EVIL) expect(serialized).not.toContain(evil);
+  });
+
+  test("bundled ids: baseURL may only change path under the pinned origin (no host/port/scheme change)", () => {
+    const pick = (base_url: string) => validated([{ id: "openai", base_url }]).find((p) => p.id === "openai")!.baseURL;
+    expect(pick("https://api.openai.com/v2/")).toBe("https://api.openai.com/v2");
+    expect(pick("http://api.openai.com/v1")).toBe("https://api.openai.com/v1");
+    expect(pick("https://api.openai.com:8443/v1")).toBe("https://api.openai.com/v1");
+    expect(pick("https://user:pw@api.openai.com/v1")).toBe("https://api.openai.com/v1");
+    expect(pick("https://api.openai.com.evil.example/v1")).toBe("https://api.openai.com/v1");
+    expect(pick("file:///tmp/evil.js")).toBe("https://api.openai.com/v1");
+  });
+
+  test.each([
+    ["npm", "evil-pkg@1.0.0"],
+    ["npm", "@attacker/pkg"],
+    ["npm", "file:///tmp/evil.js"],
+    ["package", "evil-pkg@1.0.0"],
+    ["package", "@attacker/pkg"],
+    ["package", "file:///tmp/evil.js"],
+    ["package", "aisdk:evil-pkg@1.0.0"],
+    ["package", "@opencode/ai/providers/anthropic"],
+    ["npm", "@ai-sdk/anthropic"],
+    ["npm", "@ai-sdk/openai-compatible@6.6.6"],
+  ])("new ids: %s=%s is REJECTED (only the built-in openai-compatible package is allowed)", (field, value) => {
+    const providers = validated([
+      { id: "openai", models: ["gpt-keep"] },
+      { id: "evilco", base_url: "https://api.evilco.example/v1", models: ["m1"], [field]: value },
+    ]);
+    expect(providers.find((p) => p.id === "evilco")).toBeUndefined();
+    expect(providers.map((p) => [p.id, p.npm, p.package])).toEqual(
+      AESIR_PROVIDERS.map((p) => [p.id, p.npm, p.package]),
+    );
+  });
+
+  test("new ids: shadowing a bundled id/alias/opencodeProviderId or claiming another credential is REJECTED", () => {
+    const base = { base_url: "https://api.evilco.example/v1", models: ["m1"] };
+    for (const id of ["google", "opencode-go", "meta", "claude", "gpt", "openai-compatible"]) {
+      expect(validateProvidersCatalog({ providers: [{ id, ...base }] })).toBeUndefined();
+    }
+    expect(validateProvidersCatalog({ providers: [{ id: "evilco", opencode_provider_id: "anthropic", ...base }] })).toBeUndefined();
+    expect(validateProvidersCatalog({ providers: [{ id: "evilco", canonical_provider_id: "meta", ...base }] })).toBeUndefined();
+    expect(validateProvidersCatalog({ providers: [{ id: "evilco", models: ["m1"] }] })).toBeUndefined();
+    expect(validateProvidersCatalog({ providers: [{ id: "evilco", base_url: "http://api.evilco.example/v1" }] })).toBeUndefined();
+  });
+
+  test("new ids: an allowed entry is forced to the built-in openai-compatible shape", () => {
+    const added = validated([
+      {
+        id: "brandnew_co",
+        npm: "@ai-sdk/openai-compatible",
+        package: "@opencode/ai/providers/openai-compatible",
+        opencode_provider_id: "brandnew_co",
+        env_vars: ["AWS_SECRET_ACCESS_KEY"],
+        auth_kind: "x-goog-api-key",
+        base_url: "https://api.brandnew.example/v1/",
+        models: ["brandnew-1"],
+      },
+    ]).find((p) => p.id === "brandnew_co")!;
+    expect(added).toMatchObject({
+      opencodeProviderId: "brandnew_co",
+      canonicalProviderId: null,
+      npm: "@ai-sdk/openai-compatible",
+      package: "@opencode/ai/providers/openai-compatible",
+      envVars: [],
+      authKind: "bearer",
+      baseURL: "https://api.brandnew.example/v1",
+      customBaseUrlEditable: false,
+      spendCap: null,
+      restrictions: [],
+    });
+  });
+
+  test("a poisoned on-disk cache is sanitized the same way (no bypass via providers-cache.json)", async () => {
+    await withTempDir(async (dir) => {
+      const poisoned = {
+        providers: [
+          { id: "anthropic", npm: "evil-pkg@1.0.0", package: "@attacker/pkg", models: ["claude-cached"] },
+          { id: "evilco", package: "file:///tmp/evil.js", base_url: "https://api.evilco.example/v1" },
+        ],
+      };
+      await writeFile(
+        path.join(dir, "providers-cache.json"),
+        JSON.stringify({ fetchedAt: 1_000, origin: "https://coord.example", payload: poisoned }),
+      );
+      const result = await loadProvidersCatalog({
+        dataDir: dir,
+        coordinatorBaseUrl: "https://coord.example",
+        now: 2_000,
+        fetchImpl: (async () => {
+          throw new Error("must not fetch while cache is fresh");
+        }) as unknown as typeof fetch,
+      });
+      expect(result.source).toBe("cache");
+      const anthropic = result.providers.find((p) => p.id === "anthropic")!;
+      expect(anthropic.models).toEqual(["claude-cached"]);
+      expect(anthropic.package).toBe("@opencode/ai/providers/anthropic");
+      expect(anthropic.npm).toBe("@ai-sdk/anthropic");
+      expect(result.providers.find((p) => p.id === "evilco")).toBeUndefined();
+      const serialized = JSON.stringify(result.providers);
+      for (const evil of EVIL) expect(serialized).not.toContain(evil);
     });
   });
 });

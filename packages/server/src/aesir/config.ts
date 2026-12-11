@@ -323,17 +323,23 @@ export async function syncToOpenCodeAuth(
   const configPath = options.configPath ? path.resolve(options.configPath) : path.join(configDir, "opencode.json");
   const authPath = options.authPath ? path.resolve(options.authPath) : path.join(path.dirname(configPath), "auth.json");
 
-  // opencode.json: merge provider block + model; strip any key material.
+  // opencode.json: merge the NATIVE v2 provider block (`providers.<opId>`) +
+  // native model selection. The block is secret-free by construction (the
+  // key only ever goes to auth.json / the live credential store). Older Aesir
+  // builds wrote the legacy V1 `provider.<opId>` entry, whose migrator drops
+  // `package`/`canonical`; remove ours so it cannot conflict with the native
+  // entry, keeping every other (user-owned) legacy provider untouched.
   const existingConfig = (await readJsonObject(configPath)) ?? {};
-  const existingProvider = isRecord(existingConfig.provider) ? existingConfig.provider : {};
-  const block = JSON.parse(JSON.stringify(providerConfig.provider[opId])) as Record<string, unknown>;
-  const blockOptions = isRecord(block.options) ? { ...block.options } : {};
-  delete blockOptions.apiKey;
-  block.options = blockOptions;
+  const existingProviders = isRecord(existingConfig.providers) ? existingConfig.providers : {};
+  const { [opId]: _staleLegacyBlock, ...legacyProviders } = isRecord(existingConfig.provider)
+    ? existingConfig.provider
+    : {};
+  const { provider: _legacyProviderMap, ...rest } = existingConfig;
   const nextConfig: Record<string, unknown> = {
-    ...existingConfig,
-    provider: { ...existingProvider, [opId]: block },
-    model: providerConfig.modelRef,
+    ...rest,
+    ...(Object.keys(legacyProviders).length > 0 ? { provider: legacyProviders } : {}),
+    providers: { ...existingProviders, [opId]: providerConfig.providers[opId] },
+    model: providerConfig.opencodeConfig.model,
   };
   await atomicWriteJson(configPath, nextConfig);
 

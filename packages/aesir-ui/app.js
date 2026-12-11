@@ -66,15 +66,10 @@ export function scrub(text) {
 }
 
 function clock(ts) {
-  const d = typeof ts === "number" && Number.isFinite(ts)
-    ? new Date(ts * 1000 > 8.64e12 ? ts : ts * 1000 < 0 ? Date.now() : (ts > 1e12 ? ts : ts * 1000))
-    : new Date();
   // SSE ts may be seconds or ms; normalise into a sane Date.
   const t = typeof ts === "number" && Number.isFinite(ts) ? ts : Date.now();
   const ms = t > 1e12 ? t : t * 1000;
-  const date = new Date(ms > 0 && ms < 8.64e12 ? ms : Date.now());
-  void d;
-  return date.toLocaleTimeString([], { hour12: false });
+  return new Date(ms > 0 && ms < 8.64e12 ? ms : Date.now()).toLocaleTimeString([], { hour12: false });
 }
 
 /** Unwrap {data:{…}} / {result:{…}} envelopes; pass anything else through. */
@@ -114,16 +109,14 @@ async function api(path, { method = "GET", body, timeoutMs = 30000 } = {}) {
     // F-01: the initial authorized navigation mints an HttpOnly session
     // cookie (see router.ts), so same-origin fetch authenticates via the
     // cookie alone; `credentials: "same-origin"` makes that explicit and
-    // works even where WebView2 header injection is unavailable. When the
-    // launcher injected the token global, present it as Bearer too.
-    const tokenGlobal = typeof window !== "undefined" ? window.__AESIR_LAUNCHER_TOKEN : undefined;
+    // works even where WebView2 header injection is unavailable. The
+    // launcher deliberately never exposes the token to page script.
     res = await fetch(path, {
       method,
       signal: ctrl.signal,
       credentials: "same-origin",
       headers: {
         Accept: "application/json",
-        ...(typeof tokenGlobal === "string" && tokenGlobal ? { Authorization: `Bearer ${tokenGlobal}` } : {}),
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -626,13 +619,13 @@ function describeSlot(slot) {
       };
     case "solving": {
       if (slot.actionKind === "compiling" && recent) {
-        return { phase: "Compiling", phaseClass: "phase-compiling", action: slot.action || "Compiling with VC++ 2005 (nwn2check.py)…" };
+        return { phase: "Compiling", phaseClass: "phase-compiling", action: slot.action || "Compiling with VC++ 2005 & comparing bytes…" };
       }
       if (slot.actionKind === "assist" && recent && slot.action) {
         return { phase: "Compiling", phaseClass: "phase-compiling", action: slot.action };
       }
       if (slot.checks > 0) {
-        return { phase: "Compiling", phaseClass: "phase-compiling", action: "Compiling with VC++ 2005 (nwn2check.py)…" };
+        return { phase: "Compiling", phaseClass: "phase-compiling", action: "Compiling with VC++ 2005 & comparing bytes…" };
       }
       return {
         phase: "AI Thinking",
@@ -1144,7 +1137,7 @@ function friendlyWorkerProgress(ev, message) {
       text: `${who}: compiling ${attempt[2]} with VC++ 2005 — check ${attempt[1]}`,
       kind: "check",
       actionKind: "compiling",
-      action: "Compiling with VC++ 2005 (nwn2check.py)…",
+      action: "Compiling with VC++ 2005 & comparing bytes…",
       unit: attempt[2],
       checks: Number(attempt[1]) || 0,
     };
@@ -1657,12 +1650,15 @@ async function saveManualKey() {
 
 /* Built-in fallback (neutral curated order, spec 02 §3.3) used only if the
    local server hasn't answered /aesir/providers yet. OpenRouter first,
-   Meta Ember in its neutral position — nothing is pre-selected. */
+   Meta Ember in its neutral position — nothing is pre-selected. Ids MUST
+   match the server registry (providers.ts `AESIR_PROVIDERS[].id`) so the
+   per-provider badge merge in applyConfigView keys correctly without
+   relying on the server's alias map. */
 const FALLBACK_PROVIDERS = [
   { id: "openrouter", provider_id: "openrouter", name: "OpenRouter", company: "OpenRouter", env_vars: ["OPENROUTER_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
-  { id: "opencode-go", provider_id: "opencode-go", name: "OpenCode Go", company: "OpenCode", env_vars: ["OPENCODE_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
-  { id: "google", provider_id: "google", name: "Gemini (Google)", company: "Google", env_vars: ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
-  { id: "anthropic", provider_id: "anthropic", name: "Anthropic", company: "Anthropic", env_vars: ["ANTHROPIC_API_KEY"], models: [{ id: "claude-sonnet-4-5", name: "claude-sonnet-4-5" }], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "opencode_go", provider_id: "opencode_go", name: "OpenCode Go", company: "OpenCode", env_vars: ["OPENCODE_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "gemini", provider_id: "gemini", name: "Google Gemini", company: "Google", env_vars: ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "anthropic", provider_id: "anthropic", name: "Anthropic Claude", company: "Anthropic", env_vars: ["ANTHROPIC_API_KEY"], models: [{ id: "claude-sonnet-4-5", name: "claude-sonnet-4-5" }], connected: false, custom: { base_url_editable: false, model_input: true } },
   { id: "openai", provider_id: "openai", name: "OpenAI", company: "OpenAI", env_vars: ["OPENAI_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
   { id: "deepseek", provider_id: "deepseek", name: "DeepSeek", company: "DeepSeek", env_vars: ["DEEPSEEK_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
   {

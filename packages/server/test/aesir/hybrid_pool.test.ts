@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, stat } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, test } from "bun:test"
@@ -322,7 +323,7 @@ describe("1 unit = 1 fresh session lifecycle", () => {
         return { sessionId: "ses_x", outcome: "completed", submitted: false, matched: false, attempts: 1 }
       },
     }
-    const { pool } = await makePool({ coord, driver, maxMatches: 5 })
+    const { pool } = await makePool({ coord, driver, maxMatches: 5, maxApiCalls: 1 })
     await pool.start()
     await waitFor(() => coord.calls.giveup.length >= 1, "giveup")
     await pool.stop()
@@ -484,6 +485,92 @@ describe("injected prompt builder", () => {
   })
 })
 
+describe("safety-net submit (matched but not MCP-submitted)", () => {
+  const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex")
+
+  test("sends the disk source + captured MATCH-BYTES verdict; hash mismatch falls back to giveup", async () => {
+    const coord = makeCoord()
+    const driverSource = "// driver-returned copy (never verified)\nvoid driver_copy() {}\n"
+    const driver: SessionDriver = {
+      async run(req: SessionRunRequest): Promise<SessionRunResult> {
+        // The session leaves its matched source on disk; the driver hands
+        // back an unverified copy whose hash does NOT match the verdict.
+        const onDisk = `// matched source for ${req.unit}\nvoid matched() {}\n`
+        await writeFile(req.sourcePath, onDisk, "utf8")
+        return {
+          sessionId: "ses_safety",
+          outcome: "completed",
+          matched: true,
+          submitted: false,
+          source: driverSource,
+          verdict: {
+            verdict: "MATCH-BYTES",
+            binary: req.binary,
+            unit: req.unit,
+            src_sha256: sha256(onDisk),
+            diff_bytes: 0,
+          },
+          attempts: 1,
+          apiCalls: 1,
+        }
+      },
+    }
+    const { pool } = await makePool({ coord, driver, maxMatches: 1 })
+    await pool.start()
+    await waitFor(() => coord.calls.submit.length >= 1, "safety-net submit")
+    await pool.stop()
+
+    expect(coord.calls.submit.length).toBe(1)
+    const sent = coord.calls.submit[0]!
+    expect(sent.binary).toBe("nwn2main.exe")
+    expect(sent.unit).toBe("0x00010000")
+    // The exact on-disk bytes the checker verified — not the driver's copy.
+    expect(String(sent.source)).toContain("matched source for 0x00010000")
+    expect(String(sent.source)).not.toContain("driver-returned copy")
+    expect(sent.sourceCode).toBe(sent.source)
+    expect(sent.verdict).toMatchObject({ verdict: "MATCH-BYTES", binary: "nwn2main.exe", unit: "0x00010000" })
+    expect(sha256(String(sent.source))).toBe((sent.verdict as { src_sha256: string }).src_sha256)
+    // Accepted submit: no giveup for the matched unit.
+    expect(coord.calls.giveup.some((g) => g.unit === "0x00010000")).toBe(false)
+  })
+
+  test("no verdict matching the on-disk source -> never submits; clean giveup instead", async () => {
+    const coord = makeCoord()
+    const driver: SessionDriver = {
+      async run(req: SessionRunRequest): Promise<SessionRunResult> {
+        await writeFile(req.sourcePath, "// changed after the matching run\n", "utf8")
+        return {
+          sessionId: "ses_stale",
+          outcome: "completed",
+          matched: true,
+          submitted: false,
+          source: "// changed after the matching run\n",
+          verdict: {
+            verdict: "MATCH-BYTES",
+            binary: req.binary,
+            unit: req.unit,
+            src_sha256: sha256("// the bytes the checker actually verified\n"),
+            diff_bytes: 0,
+          },
+          attempts: 1,
+          apiCalls: 1,
+        }
+      },
+    }
+    const { pool } = await makePool({ coord, driver, maxMatches: 5, maxApiCalls: 1 })
+    await pool.start()
+    await waitFor(() => coord.calls.giveup.length >= 1, "safety-net giveup")
+    await pool.stop()
+
+    // A submit whose sha256(source) != verdict.src_sha256 is a guaranteed
+    // 400 live; the pool must not send it, and must not strand the claim.
+    expect(coord.calls.submit).toEqual([])
+    const giveups = coord.calls.giveup.filter((g) => g.unit === "0x00010000")
+    expect(giveups.length).toBe(1)
+    expect(giveups[0]).toMatchObject({ binary: "nwn2main.exe", reason: "unit_not_submitted" })
+  })
+})
+
 describe("OpenCodeSessionDriver (mock fetch)", () => {
   test("attaches MCP with Bearer, creates session with model+permissions, prompts, waits, reports submitted", async () => {
     const requests: Array<{ method: string; url: string; body: unknown }> = []
@@ -497,8 +584,14 @@ describe("OpenCodeSessionDriver (mock fetch)", () => {
           start(controller) {
             const enc = new TextEncoder()
             controller.enqueue(enc.encode(`data: ${JSON.stringify({ id: "e1", type: "server.connected", created: 1, data: { stream: "s1" } })}\n\n`))
-            controller.enqueue(enc.encode(`data: ${JSON.stringify({ id: "e2", type: "session.tool.called", created: 2, data: { sessionID: "ses_drv", name: "nwn2_submit" } })}\n\n`))
-            controller.enqueue(enc.encode(`data: ${JSON.stringify({ id: "e3", type: "session.execution.succeeded", created: 3, data: { sessionID: "ses_drv" } })}\n\n`))
+            // Canonical V2 tool lifecycle (schema session-event Tool.*): the
+            // name rides input.started, the MCP submit arguments ride
+            // tool.called, and `submitted` is only credited on the
+            // tool.success result — correlating all three by call `id`.
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ id: "e2", type: "session.tool.input.started", created: 2, data: { sessionID: "ses_drv", assistantMessageID: "msg_1", id: "call_submit", name: "nwn2_submit" } })}\n\n`))
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ id: "e2b", type: "session.tool.called", created: 2, data: { sessionID: "ses_drv", assistantMessageID: "msg_1", id: "call_submit", input: {}, executed: false } })}\n\n`))
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ id: "e2c", type: "session.tool.success", created: 3, data: { sessionID: "ses_drv", assistantMessageID: "msg_1", id: "call_submit", content: [{ type: "text", text: "submitted" }], executed: true } })}\n\n`))
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ id: "e3", type: "session.execution.succeeded", created: 4, data: { sessionID: "ses_drv" } })}\n\n`))
             controller.close()
           },
         })

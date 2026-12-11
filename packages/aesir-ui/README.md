@@ -11,7 +11,7 @@ files directly (or embed them cleanly). Visual language matches
 |---|---|
 | `index.html` | Single page: community progress, 3 setup cards, Start/Stop, impact tiles, live graph, activity feed, Technical Log drawer. |
 | `styles.css` | Scoped design system (same tokens as `aesir-assets/aesir.css`). |
-| `graph.js` | `createProgressGraph(canvas)` — Canvas 2D live graph of bytes matched (gold) & functions matched (emerald) over session time. HiDPI-aware, responsive resize (window + `ResizeObserver`), ring-buffered series. Also exports `formatBytes`. |
+| `graph.js` | `createProgressGraph(canvas)` — Canvas 2D live graph of bytes matched (gold) & functions matched (emerald) over session time. Plus a teal live-activity heartbeat that breathes while helpers run (even before the first match), check pulses, and a reassuring overlay while bytes = 0. HiDPI-aware, responsive resize (window + `ResizeObserver`), reduced-motion aware, ring-buffered series. Also exports `formatBytes`. |
 | `app.js` | All page logic: REST calls, SSE subscription with auto-reconnect, provider switching, pairing, setup, start/stop. |
 
 ## Experience contract (strict SETI@home mode)
@@ -50,7 +50,8 @@ files directly (or embed them cleanly). Visual language matches
   warning, no nag modal, no upsell. Users can switch freely between providers
   with remembered per-provider keys and models. The provider list is rendered
   from `GET /aesir/providers` in that neutral order; a built-in fallback list
-  with the same order is used only if the server hasn't answered yet.
+  with the same order — and the same registry ids (`gemini`, `opencode_go`, …) — is
+  used only if the server hasn't answered yet.
 - **Live session impact tiles:** Functions Matched, Bytes Matched, Near-Miss Assists,
   Active Helpers — driven by SSE `snapshot`/`match`/`assist` events and the community
   progress endpoint.
@@ -75,6 +76,7 @@ Local server (`/aesir/*`), per specs `02_providers_spec.md` §3,
 | `POST /aesir/setup/key` `{api_key}` | Manual Aesir-key fallback (validated + stored server-side). |
 | `POST /aesir/pick-folder` | Folder-picker fallback when not inside the launcher. |
 | `GET /aesir/providers` | Curated, ordered providers with live models + `selected`. |
+| `POST /aesir/providers/models` `{provider_id, api_key?}` | **↻ Refresh**: live → remote catalog → built-in model discovery (typed-but-unsaved key is ephemeral). |
 | `GET /aesir/config` | Redacted effective config (`has_api_key` only — never key values). |
 | `POST /aesir/config` | Persist default model / provider definition / key (write-only). |
 | `POST /aesir/providers/test` | Cheap `models` probe (typed key is ephemeral here). |

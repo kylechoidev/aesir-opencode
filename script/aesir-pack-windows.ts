@@ -22,7 +22,7 @@
 
 import { createHash, randomBytes } from "node:crypto"
 import { createReadStream } from "node:fs"
-import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { copyFile, cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 
 const PYTHON_VERSION = "3.12.10"
@@ -36,6 +36,9 @@ const zipPath = path.join(distDir, "AesirContributor-win64.zip")
 const shaPath = `${zipPath}.sha256`
 const cacheDir = path.join(distDir, ".cache")
 const cacheZip = path.join(cacheDir, `python-${PYTHON_VERSION}-embed-amd64.zip`)
+// Contributors extract wherever they like (e.g. C:\Users\John Doe\Desktop\...),
+// so the bundle is also smoke-tested from a copy whose path contains spaces.
+const spacedDir = path.join(distDir, ".smoke", "John Doe", "Aesir Contributor")
 
 const launcherCandidates = [
   "aesir-launcher/target/x86_64-pc-windows-msvc/release/AesirContributor.exe",
@@ -297,6 +300,19 @@ async function smokeServer(opencodeExe: string, cwd: string) {
   }
 }
 
+// Re-run the Python and server smokes from a copy of the bundle under a path
+// with spaces: catches any argv/cwd/_pth handling that only works spaceless.
+// This does not cover the AI shell tool's PowerShell command strings.
+async function smokeSpacedPath() {
+  await rm(path.join(distDir, ".smoke"), { recursive: true, force: true })
+  await cp(stageDir, spacedDir, { recursive: true })
+  log(`smoke: spaced-path copy at ${spacedDir}`)
+  smokePython(path.join(spacedDir, "python", "python.exe"))
+  await smokeServer(path.join(spacedDir, "opencode.exe"), spacedDir)
+  await rm(path.join(distDir, ".smoke"), { recursive: true, force: true })
+  log("smoke: spaced install path OK")
+}
+
 // ---------------------------------------------------------------------------
 // Zip
 // ---------------------------------------------------------------------------
@@ -365,8 +381,9 @@ async function main() {
     log(`  python   : ${PYTHON_URL} (pinned sha256 ${PYTHON_SHA256}) -> python/`)
     log(`  _pth     : python312.zip, ., ..\\aesir-assets${toolsDir ? ", ..\\tools" : ""}, import site ${flag("--enable-site") ? "enabled" : "commented (auto-retry if smoke fails)"}`)
     log(`  BUILD_ID : git=${gitSha()} version=${version} timestamp=${new Date().toISOString()}`)
-    log(`  smokes   : opencode.exe --version; python -I imports (PY_OK + extended audit);`) 
-    log(`             opencode.exe aesir --port 0 -> AESIR_READY + GET /aesir/health + POST /aesir/shutdown`)
+    log(`  smokes   : opencode.exe --version; python -I imports (PY_OK + extended audit);`)
+    log(`             opencode.exe aesir --port 0 -> AESIR_READY + GET /aesir/health + POST /aesir/shutdown;`)
+    log(`             python + server smokes again from a spaced-path copy (${spacedDir})`)
     log(`  outputs  : ${zipPath} + ${shaPath}`)
     if (missing.length) log(`  MISSING inputs (${missing.length}): ${missing.join("; ")}`)
     else log("  all local inputs present")
@@ -444,6 +461,7 @@ async function main() {
       smokePython(pyExe)
     }
     await smokeServer(path.join(stageDir, "opencode.exe"), stageDir)
+    await smokeSpacedPath()
   }
 
   await makeZip()

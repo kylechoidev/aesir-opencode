@@ -165,6 +165,11 @@ describe("prompts.ts sync for Windows python displays", () => {
   test("space display (quoted): prompt and rules carry the double-quoted path", () => {
     const rs = rsSpaceQuoted()
     expect(hasRule(rs, "shell", `${DISPLAY_SPACE_QUOTED} scripts/nwn2check.py *`, "allow")).toBe(true)
+    // The prompt leads with the PowerShell call operator so the default
+    // Windows shell actually executes the quoted exe; rules allow BOTH the
+    // plain quoted form (bash/cmd) and the `&`-prefixed form (PowerShell).
+    expect(hasRule(rs, "shell", `& ${DISPLAY_SPACE_QUOTED} scripts/nwn2check.py *`, "allow")).toBe(true)
+    expect(hasRule(rs, "bash", `& ${DISPLAY_SPACE_QUOTED} scripts/nwn2lint.py *`, "allow")).toBe(true)
     const prompt = buildUnitSolvePrompt({
       binary: "nwn2main.exe",
       unit: "0x00401230",
@@ -173,18 +178,18 @@ describe("prompts.ts sync for Windows python displays", () => {
       agentId: "a1",
       python: DISPLAY_SPACE_QUOTED,
     })
-    expect(prompt).toContain(`Run exactly: ${DISPLAY_SPACE_QUOTED} scripts/nwn2check.py`)
+    expect(prompt).toContain(`Run exactly: & ${DISPLAY_SPACE_QUOTED} scripts/nwn2check.py`)
   })
 
-  test("CURRENT GAP: array python prefix is joined unquoted by prompts.ts pythonPrefix", () => {
-    // prompts.ts pythonPrefix() joins string[] with " " and never quotes.
-    // A caller passing resolvePythonCommand().argvPrefix (space path) gets an
-    // unquoted prompt command + unquoted patterns: permission-allowed as a
-    // string, but every shell tokenises it as `C:\Program` + `Files\...`.
-    // The real hybrid_pool flow passes the quoted display string, not argv.
+  test("array python prefix is quoted element-wise by prompts.ts pythonPrefix", () => {
+    // prompts.ts pythonPrefix() now quotes each argv element that contains
+    // whitespace, so a caller passing resolvePythonCommand().argvPrefix
+    // (space path) gets the same quoted prompt command + patterns as the
+    // display-string flow — never an unquoted `C:\Program` tokenisation.
     const rs = rulesFor([PY_SPACE, "-I"])
-    expect(hasRule(rs, "shell", `${PY_SPACE} -I scripts/nwn2check.py *`, "allow")).toBe(true)
-    expect(hasRule(rs, "shell", `"${PY_SPACE}" -I scripts/nwn2check.py *`, "allow")).toBe(false)
+    expect(hasRule(rs, "shell", `"${PY_SPACE}" -I scripts/nwn2check.py *`, "allow")).toBe(true)
+    expect(hasRule(rs, "shell", `& "${PY_SPACE}" -I scripts/nwn2check.py *`, "allow")).toBe(true)
+    expect(hasRule(rs, "shell", `${PY_SPACE} -I scripts/nwn2check.py *`, "allow")).toBe(false)
     const prompt = buildUnitSolvePrompt({
       binary: "nwn2main.exe",
       unit: "0x00401230",
@@ -193,8 +198,8 @@ describe("prompts.ts sync for Windows python displays", () => {
       agentId: "a1",
       python: [PY_SPACE, "-I"],
     })
-    expect(prompt).toContain(`Run exactly: ${PY_SPACE} -I scripts/nwn2check.py`)
-    expect(prompt).not.toContain(`"${PY_SPACE}"`)
+    expect(prompt).toContain(`Run exactly: & "${PY_SPACE}" -I scripts/nwn2check.py`)
+    expect(prompt).not.toContain(`Run exactly: ${PY_SPACE} -I scripts/nwn2check.py`)
   })
 })
 
@@ -285,9 +290,12 @@ describe("evaluate: space bundled python (quoted display)", () => {
     }
   })
 
-  test("PowerShell call-operator form is denied by current rules (no `& ` patterns)", () => {
+  test("PowerShell call-operator form allows for the quoted space prefix only", () => {
+    // A quoted (space-containing) prefix gets the `& "<py>"` heads; a bare
+    // no-space prefix does not (PowerShell runs a bare exe path directly),
+    // so its `&` form stays denied.
     for (const action of ["bash", "shell"]) {
-      expect(eff(rsSpaceQuoted(), action, `& "${PY_SPACE}" -I scripts/nwn2check.py ${CHECK_ARGS}`)).toBe("deny")
+      expect(eff(rsSpaceQuoted(), action, `& "${PY_SPACE}" -I scripts/nwn2check.py ${CHECK_ARGS}`)).toBe("allow")
       expect(eff(rsNospace(), action, `& ${PY_NOSPACE} -I scripts/nwn2check.py ${CHECK_ARGS}`)).toBe("deny")
     }
   })
@@ -417,31 +425,38 @@ describe("scanner integration: space path", () => {
       )
   })
 
-  test("CURRENT GAP (headline): default-shell PowerShell sees no command resource for the quoted form", async () => {
+  test("default-shell PowerShell: quoted head is an expression; the `&` form runs and is allowed", async () => {
     // ShellSelect.win() order on win32 is pwsh > powershell > gitbash > cmd
     // (packages/core/src/shell/select.ts), so the contributor shell is
     // PowerShell unless $SHELL/config explicitly selects bash. In
     // PowerShell a quoted path at statement head is an *expression*, not an
     // invocation: scanPowerShell yields zero commands, ShellPermissions
     // yields zero shell requests, and real PowerShell does not execute the
-    // exe either (the `&` call operator is required). The prompt's exact
-    // command therefore errors in PowerShell instead of running the checker.
+    // exe either (the `&` call operator is required). That is why the
+    // prompt now leads quoted-prefix commands with `& ` and the ruleset
+    // allows both heads.
     for (const shell of [PWSH, POWERSHELL]) {
       const got = await scanned(rsSpaceQuoted(), `"${PY_SPACE}" -I scripts/nwn2check.py ${CHECK_ARGS}`, shell)
       expect(got.resources).toEqual([])
       expect(got.effect).toBe("none")
     }
-    // The form PowerShell *does* execute (`& "..." ...`) is denied today.
+    // The form PowerShell *does* execute (`& "..." ...`) is allowed now.
     for (const shell of [PWSH, POWERSHELL]) {
       const got = await scanned(rsSpaceQuoted(), `& "${PY_SPACE}" -I scripts/nwn2check.py ${CHECK_ARGS}`, shell)
       expect(got.resources).toEqual([`& "${PY_SPACE}" -I scripts/nwn2check.py ${CHECK_ARGS}`])
-      expect(got.effect).toBe("deny")
+      expect(got.effect).toBe("allow")
     }
-    // In bash/cmd the `&` form is opaque to the scanner -> denied outright.
+    // In bash/cmd the `&` form is opaque to the scanner -> denied outright
+    // (bash users drop the `& `, as the prompt instructs).
     for (const shell of [BASH_EXE, CMD_EXE])
       expect(
         (await scanned(rsSpaceQuoted(), `& "${PY_SPACE}" -I scripts/nwn2check.py ${CHECK_ARGS}`, shell)).effect,
       ).toBe("deny")
+    // And the plain quoted form still allows under bash/cmd.
+    for (const shell of [BASH_EXE, CMD_EXE])
+      expect((await scanned(rsSpaceQuoted(), `"${PY_SPACE}" -I scripts/nwn2check.py ${CHECK_ARGS}`, shell)).effect).toBe(
+        "allow",
+      )
   })
 
   test("space path: unquoted and single-quoted forms deny everywhere; chains deny in PowerShell too", async () => {

@@ -24,8 +24,8 @@
  * `AesirSessionPermissionsInput` object shape defined in this file.
  */
 
-import { randomUUID } from "node:crypto"
-import { lstat, mkdir, stat, writeFile } from "node:fs/promises"
+import { createHash, randomUUID } from "node:crypto"
+import { lstat, mkdir, readFile, stat, writeFile } from "node:fs/promises"
 import { cpus } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import {
@@ -39,13 +39,16 @@ import {
   runReportCaps as realRunReportCaps,
   type PythonCommand,
 } from "./kit_setup"
+import { Option, Schema } from "effect"
 import { resolveProviderSelection } from "./providers"
 import type {
   AesirEvent,
   AesirQuip,
+  CheckerVerdict,
   ClaimPack,
   CoordBand,
   CoordClaimResponse,
+  CoordStartHereResponse,
   CoordStatus,
   CoordUnit,
   SessionCaps,
@@ -178,6 +181,11 @@ export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolea
 }
 
 export const sleep = sleepAbortable
+
+/** The machine cannot produce start_here attestation (no kit/python, report-caps failed or incomplete). */
+export class KitAttestationError extends Error {
+  override name = "KitAttestationError"
+}
 
 function errorCodeOf(err: unknown): string | undefined {
   if (err instanceof CoordError) return err.code
@@ -744,7 +752,7 @@ export interface CoordClientLike {
   startHere(
     caps: SessionCaps,
     options?: { signal?: AbortSignal },
-  ): Promise<unknown>
+  ): Promise<CoordStartHereResponse>
   status(options?: { signal?: AbortSignal }): Promise<CoordStatus>
   listBands(
     agentId: string,
@@ -867,13 +875,15 @@ export function defaultBuildUnitSolvePrompt(input: UnitSolvePromptInput): UnitSo
   const python = (input.python ?? input.pythonCmd ?? input.pythonDisplay ?? "").trim()
   const basePrefix = python || "python3"
   const pyPrefix = basePrefix === "-I" || basePrefix.endsWith(" -I") ? basePrefix : `${basePrefix} -I`
+  // PowerShell (the Windows default shell) only runs a quoted exe via `&`.
+  const run = /^"(?:[A-Za-z]:[\\/]|\\\\)/.test(pyPrefix) ? `& ${pyPrefix}` : pyPrefix
   const system = [
     "You are a C++ decompilation engineer matching NWN2 Complete (GoG 1.23) x86 machine code byte-for-byte.",
     "Target VC++ 2005 SP1 with /O2 /MD /EHsc /Gy. Write the file with `edit`, then verify with the allowlisted `bash` checker (`nwn2check` / `nwn2lint`); iterate on the first differing byte.",
-    `Checker: ${pyPrefix} scripts/nwn2check.py --binary ${input.binary} --unit ${input.unit} --src ${input.sourcePath} --listing --json`,
-    `Lint: ${pyPrefix} scripts/nwn2lint.py --binary ${input.binary} --unit ${input.unit} --src ${input.sourcePath} --json`,
+    `Checker: ${run} scripts/nwn2check.py --binary ${input.binary} --unit ${input.unit} --src ${input.sourcePath} --listing --json`,
+    `Lint: ${run} scripts/nwn2lint.py --binary ${input.binary} --unit ${input.unit} --src ${input.sourcePath} --json`,
     "Declare — never define — other FUN_/DAT_ symbols. No __asm, no <windows.h>, no <stdint.h>. No Ghidra leftovers (param_N, uVar*, local_*, CONCAT*, in_EAX) and no sequential v1/r1/n1/argN names.",
-    "When the checker says MATCH-BYTES and nwn2lint is clean, call the MCP submit tool (or finish reporting the match).",
+    "When the checker says MATCH-BYTES and nwn2lint is clean, call the MCP submit tool with binary, unit, agent_id, source (the exact checked file text) and verdict (the complete checker --json object, verbatim). There is no attempt tool.",
   ].join("\n")
   const fn = input.fn_name ?? input.fnName ?? ""
   const header = [
@@ -928,15 +938,20 @@ export function defaultBuildAesirSessionPermissions(
   const pythonDisplay = (input.python ?? input.pythonCmd ?? input.pythonDisplay ?? "").trim()
   const basePrefix = pythonDisplay || "python3"
   const pyPrefix = basePrefix === "-I" || basePrefix.endsWith(" -I") ? basePrefix : `${basePrefix} -I`
+  // A quoted (spaced) interpreter also gets the PowerShell `& "<py>"` form;
+  // `>` and `<` redirections are denied last (mirrors prompts.ts).
+  const heads = pyPrefix.startsWith('"') ? [pyPrefix, `& ${pyPrefix}`] : [pyPrefix]
   for (const action of ["bash", "shell"] as const) {
-    rules.push(
-      { action, resource: "*", effect: "deny" },
-      { action, resource: `${pyPrefix} scripts/nwn2check.py *`, effect: "allow" },
-      { action, resource: `${pyPrefix} scripts/nwn2check.py`, effect: "allow" },
-      { action, resource: `${pyPrefix} scripts/nwn2lint.py *`, effect: "allow" },
-      { action, resource: `${pyPrefix} scripts/nwn2lint.py`, effect: "allow" },
-      { action, resource: "*>*", effect: "deny" },
-    )
+    rules.push({ action, resource: "*", effect: "deny" })
+    for (const head of heads) {
+      rules.push(
+        { action, resource: `${head} scripts/nwn2check.py *`, effect: "allow" },
+        { action, resource: `${head} scripts/nwn2check.py`, effect: "allow" },
+        { action, resource: `${head} scripts/nwn2lint.py *`, effect: "allow" },
+        { action, resource: `${head} scripts/nwn2lint.py`, effect: "allow" },
+      )
+    }
+    rules.push({ action, resource: "*>*", effect: "deny" }, { action, resource: "*<*", effect: "deny" })
   }
   rules.push(
     { action: "webfetch", resource: "*", effect: "deny" },
@@ -1173,6 +1188,8 @@ export interface NormalizedSessionResult {
   apiCalls: number
   matchPct?: number
   source?: string
+  /** Validated `nwn2check.py --json` verdict the driver captured (P0-2). */
+  verdict?: CheckerVerdict
   reason?: string
   message?: string
   /** Structured provider/session error, when the driver surfaced one. */
@@ -1239,6 +1256,8 @@ export function normalizeSessionResult(
   const totalTokens =
     Math.max(0, Math.trunc(pickNumber(rec, "total_tokens", "totalTokens") ?? 0)) ||
     tokensInput + tokensOutput + tokensReasoning
+  // P0-2: the checker verdict must survive normalization for the safety-net submit.
+  const verdict = parseCheckerVerdict(rec.verdict)
   return {
     sessionId: pickString(rec, "sessionId", "session_id"),
     outcome: outcomeRaw || (matched ? "submitted" : "completed"),
@@ -1250,6 +1269,7 @@ export function normalizeSessionResult(
     apiCalls: pickNumber(rec, "apiCalls", "api_calls") ?? 1,
     matchPct: pickNumber(rec, "matchPct", "bestPct", "pct"),
     source: pickString(rec, "source", "sourceCode", "source_code"),
+    ...(verdict ? { verdict } : {}),
     reason: pickString(rec, "reason"),
     message: pickString(rec, "message", "text"),
     ...(structuredError ? { error: structuredError } : {}),
@@ -1260,6 +1280,70 @@ export function normalizeSessionResult(
     tokensReasoning,
     totalTokens,
   }
+}
+
+// ---------------------------------------------------------------------------
+// Checker verdict capture (P0-2)
+// ---------------------------------------------------------------------------
+
+const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
+
+/**
+ * The `nwn2check.py --json` verdict in `raw` (the object itself, or checker
+ * stdout that may carry log lines around the JSON), validated the way the
+ * coordinator's `_verdict` does: string `verdict`, `binary` and `unit`, and
+ * `diff_bytes` a whole number or null. With `binary`/`unit` given it must
+ * also be for that claim (`unit` compared as a hex address).
+ */
+export function parseCheckerVerdict(raw: unknown, binary?: string, unit?: string): CheckerVerdict | undefined {
+  const objects =
+    typeof raw === "string"
+      ? jsonCandidates(raw).flatMap((text) => Option.toArray(decodeJson(text)))
+      : [raw]
+  return objects
+    .map((candidate) => asCheckerVerdict(candidate))
+    .find(
+      (v): v is CheckerVerdict =>
+        v !== undefined &&
+        (binary === undefined || v.binary === binary) &&
+        (unit === undefined || normalizeUnitAddress(v.unit) === normalizeUnitAddress(unit)),
+    )
+}
+
+/** Whole text, the outermost `{…}` span, then single `{…}` lines. */
+function jsonCandidates(text: string): string[] {
+  const trimmed = text.trim()
+  const first = trimmed.indexOf("{")
+  const last = trimmed.lastIndexOf("}")
+  return [
+    trimmed,
+    ...(first >= 0 && last > first ? [trimmed.slice(first, last + 1)] : []),
+    ...trimmed
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("{") && line.endsWith("}"))
+      .reverse(),
+  ]
+}
+
+function asCheckerVerdict(value: unknown): CheckerVerdict | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const rec = value as AnyRecord
+  if (typeof rec.verdict !== "string" || !rec.verdict) return undefined
+  if (typeof rec.binary !== "string" || !rec.binary) return undefined
+  if (typeof rec.unit !== "string" || !rec.unit) return undefined
+  const diff = rec.diff_bytes
+  if (diff !== undefined && diff !== null && !(Number.isInteger(diff) && (diff as number) >= 0)) return undefined
+  return rec as CheckerVerdict
+}
+
+function normalizeUnitAddress(unit: string): string {
+  const hex = /^(?:0x)?([0-9a-f]+)$/i.exec(unit.trim())
+  return hex ? Number.parseInt(hex[1]!, 16).toString(16) : unit.trim().toLowerCase()
+}
+
+function sha256Text(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex")
 }
 
 // ---------------------------------------------------------------------------
@@ -1628,8 +1712,36 @@ export class OpenCodeSessionDriver implements SessionDriver {
     }
     this.running.set(sessionId, runningEntry)
 
-    let submitted = false
     let toolCalls = 0
+    // P0-2: tool calls are correlated by call id so a MATCH-BYTES verdict is
+    // read from a real `nwn2check.py --json` result and `submitted` from a
+    // successful MCP submit result — never from prose or a mere submit call.
+    const toolCallsById = new Map<string, { name?: string; command?: string }>()
+    let matchVerdict: CheckerVerdict | undefined
+    let mcpSubmitted = false
+    const onToolResult = (name: string, command: string, output: string, type: string) => {
+      if (/(?:^|_)submit$/i.test(name)) {
+        if (mcpSubmitted) return
+        mcpSubmitted = true
+        this.notifyActivity(req, {
+          kind: "submitted",
+          type,
+          sessionId,
+          binary: req.binary,
+          unit: req.unit,
+          phase: "submitting",
+          submitted: true,
+          current_action: `Submitted ${req.binary} ${req.unit}`,
+          action: `Submitted ${req.binary} ${req.unit}`,
+          steps: toolCalls,
+          message: `Submitted ${req.unit}`,
+        })
+        return
+      }
+      if (!/nwn2check\.py/i.test(command)) return
+      const verdict = parseCheckerVerdict(output, req.binary, req.unit)
+      if (verdict?.verdict === "MATCH-BYTES") matchVerdict = verdict
+    }
     // -- Live token meter + quip dedupe (per session; see TokenMeter) --
     const tokenMeter = new TokenMeter()
     const seenQuips = new Set<string>()
@@ -1738,6 +1850,49 @@ export class OpenCodeSessionDriver implements SessionDriver {
             if (eventSession && eventSession !== sessionId) continue
             const type = String(evt.type ?? "")
             const nowTs = Date.now()
+            // V2 tool lifecycle: name on input.started, input on called,
+            // output (content text) on success; all keyed by call `id`.
+            // Canonical wire (schema session-event Tool.*): started carries
+            // `name`, called carries `input` + `executed`, success carries
+            // `content` + `executed` (no name/input) — correlate by `id`,
+            // and never drop a success just because its `id` was unseeded.
+            const callId = typeof data.id === "string" ? data.id : ""
+            if (type === "session.tool.input.started" || type === "session.tool.called") {
+              if (callId) {
+                const entry = toolCallsById.get(callId) ?? {}
+                if (typeof data.name === "string" && data.name) entry.name = data.name
+                const command = asRecord(data.input).command
+                if (typeof command === "string") entry.command = command
+                toolCallsById.set(callId, entry)
+              }
+            } else if (type === "session.tool.success") {
+              const entry = callId ? toolCallsById.get(callId) : undefined
+              const output = (Array.isArray(data.content) ? (data.content as unknown[]) : [])
+                .map((c) => asRecord(c))
+                .filter((c) => c.type === "text" && typeof c.text === "string")
+                .map((c) => c.text as string)
+                .join("\n")
+              const successCommand = asRecord(data.input).command
+              onToolResult(
+                entry?.name ?? String(data.name ?? ""),
+                entry?.command ?? (typeof successCommand === "string" ? successCommand : ""),
+                output,
+                type,
+              )
+              if (callId) toolCallsById.delete(callId)
+            }
+            // V1-style projection: one completed tool part carries all three.
+            const toolPart = asRecord(data.part)
+            const toolState = asRecord(toolPart.state)
+            if (type === "message.part.updated" && toolPart.type === "tool" && toolState.status === "completed") {
+              const command = asRecord(toolState.input).command
+              onToolResult(
+                String(toolPart.tool ?? ""),
+                typeof command === "string" ? command : "",
+                typeof toolState.output === "string" ? toolState.output : "",
+                type,
+              )
+            }
             // -- Live tokens + quips from every relevant event shape --
             // Official usage (`tokens.*`, `usage.prompt_tokens`, ...) lives on
             // message.updated info (and sometimes part/data wrappers); reconcile
@@ -1803,7 +1958,6 @@ export class OpenCodeSessionDriver implements SessionDriver {
               const toolName = String(
                 data.name ?? data.tool ?? data.toolName ?? (data.tool ? String(data.tool) : ""),
               )
-              if (/submit/i.test(toolName)) submitted = true
               const isCheck = /nwn2check|nwn2lint/i.test(toolName) || /nwn2check|nwn2lint|MATCH-BYTES/i.test(textBlob)
               const baseAction = describeToolActivity(toolName, req.binary, req.unit, req.size)
               this.notifyActivity(req, {
@@ -1826,7 +1980,6 @@ export class OpenCodeSessionDriver implements SessionDriver {
                 data,
               })
             } else if (/submit/i.test(type)) {
-              submitted = true
               this.notifyActivity(req, {
                 kind: "submitting",
                 type,
@@ -1857,9 +2010,6 @@ export class OpenCodeSessionDriver implements SessionDriver {
                 message: "AI reading assembly & writing C++…",
                 data,
               })
-            }
-            if (typeof observedPct === "number" && Number.isFinite(observedPct) && /MATCH-BYTES/i.test(textBlob)) {
-              submitted = true
             }
             if (type === "permission.asked") {
               const requestId = String(data.requestID ?? data.id ?? "")
@@ -1954,7 +2104,8 @@ export class OpenCodeSessionDriver implements SessionDriver {
       this.running.delete(sessionId)
     }
 
-    // Best-effort result text (MATCH-BYTES / submitted detection).
+    // Best-effort result text (quips + structured errors). Prose never marks
+    // a match: that needs a captured verdict or a successful MCP submit.
     let text = ""
     try {
       const msg = await this.requestJson(
@@ -1990,7 +2141,6 @@ export class OpenCodeSessionDriver implements SessionDriver {
     // deliver `message.part.delta` for short completions). Route through the
     // same dedupe/throttle so it surfaces exactly once.
     if (text) considerQuips(text, Date.now())
-    if (/MATCH-BYTES/i.test(text)) submitted = true
     const timedOut = req.timeoutMs !== undefined && terminalOutcome === "aborted" && !signal.aborted
     // Final message fetch may also carry official usage — reconcile once more
     // (monotonic; a no-op when the SSE stream already delivered it). It may
@@ -2029,8 +2179,9 @@ export class OpenCodeSessionDriver implements SessionDriver {
       session_id: sessionId,
       outcome: finalOutcome,
       status: finalOutcome,
-      matched: submitted,
-      submitted,
+      matched: mcpSubmitted || matchVerdict !== undefined,
+      submitted: mcpSubmitted,
+      ...(matchVerdict ? { verdict: matchVerdict } : {}),
       attempts: toolCalls,
       text: text || undefined,
       tokens_input: finalTokens.tokens_input,
@@ -2239,10 +2390,13 @@ export class AesirHybridPool {
     this.config = cfg
     const flat = options as AnyRecord
 
+    // Neutral-default policy: there is no implicit provider. Hosts must pass
+    // the user's validated selection (routes 400s before constructing).
     const rawProviderId =
-      pickString(flat, "providerId", "provider_id") ??
-      pickString(cfg as AnyRecord, "providerId", "provider_id") ??
-      "meta_ember"
+      pickString(flat, "providerId", "provider_id") ?? pickString(cfg as AnyRecord, "providerId", "provider_id")
+    if (!rawProviderId?.trim()) {
+      throw new Error("AesirHybridPool requires providerId: select a provider explicitly (there is no default provider)")
+    }
     const rawModel =
       pickString(flat, "model", "modelId", "model_id", "modelID") ??
       pickString(cfg as AnyRecord, "model", "modelId", "model_id") ??
@@ -2997,9 +3151,9 @@ export class AesirHybridPool {
       return this.stampCaps(await callHook(hook, pythonCmd), identity)
     }
 
-    // Real path: run report-caps only when a usable kit/python is present;
-    // otherwise synthesise minimal caps so an externally-attested host (and
-    // tests) can still start_here. Production kit hosts take the real path.
+    // Real path: `nwn2check.py --report-caps` is the only source of the
+    // `kit_version` + `detected_*` attestation start_here requires, so a
+    // missing kit/python fails loudly instead of posting doomed `{}` caps.
     const exeDir = dirname(process.execPath)
     const py =
       (pythonCmd as PythonCommand | undefined) ??
@@ -3016,23 +3170,39 @@ export class AesirHybridPool {
         hasScript = false
       }
     }
-    if (py && hasScript) {
-      const got = await realRunReportCaps(this.workspace, py, {
-        agentId: identity.agentId,
-        gameDir: this.gameDir,
-        ...(kitVersion ? { kitVersion } : {}),
-        signal,
-      })
-      return this.stampCaps(got as Record<string, unknown>, identity)
+    if (!py || !hasScript) {
+      throw new KitAttestationError(
+        `cannot attest this machine: ${!py ? "no usable Python was found" : `scripts/nwn2check.py is missing from ${this.workspace}`}. Run kit setup (install/update the contributor kit) and try again.`,
+      )
     }
-    this.emitTech(
-      "runReportCaps unavailable (no python/kit scripts in workspace); using minimal caps",
-    )
-    return this.stampCaps({}, identity)
+    const got = await realRunReportCaps(this.workspace, py, {
+      agentId: identity.agentId,
+      gameDir: this.gameDir,
+      ...(kitVersion ? { kitVersion } : {}),
+      signal,
+    }).catch((e: unknown) => {
+      throw new KitAttestationError(
+        `nwn2check.py --report-caps failed: ${scrubSecrets(errorMessageOf(e))}. Run kit setup (install/update the contributor kit) and check the game directory.`,
+      )
+    })
+    const caps = this.stampCaps(got as Record<string, unknown>, identity)
+    const missing = [
+      ...(typeof caps.kit_version === "string" && caps.kit_version.trim() ? [] : ["kit_version"]),
+      ...(Array.isArray(caps.detected_toolchains) ? [] : ["detected_toolchains"]),
+      ...(Array.isArray(caps.detected_binaries) ? [] : ["detected_binaries"]),
+    ]
+    if (missing.length > 0) {
+      throw new KitAttestationError(
+        `nwn2check.py --report-caps returned no ${missing.join(", ")}; the coordinator's start_here requires them. Update the contributor kit and try again.`,
+      )
+    }
+    return caps
   }
 
   private stampCaps(raw: Record<string, unknown>, identity: AgentIdentity): SessionCaps {
-    const caps: SessionCaps = { ...(raw as SessionCaps) }
+    // Injected hooks/hosts are trusted to supply the start_here contract;
+    // the real report-caps path is checked in obtainCaps.
+    const caps = { ...raw } as SessionCaps
     if (!caps.agent_id && !caps.agentId) caps.agent_id = identity.agentId
     caps.harness = "aesir-opencode"
     caps.model_family = identity.claimModel
@@ -3189,23 +3359,31 @@ export class AesirHybridPool {
       if (signal.aborted) return
 
       // Caps gate + start_here (per worker; no Meta Ember cutoff checks, ever).
-      let caps: SessionCaps
+      let attested: CoordStartHereResponse | undefined
       try {
-        caps = await this.obtainCaps(identity, signal)
-        await this.coordClient.startHere(caps, { signal })
+        const caps = await this.obtainCaps(identity, signal)
+        attested = await this.coordClient.startHere(caps, { signal })
       } catch (e) {
         if (isAgentModelError(e)) {
           this.reportFatal(`agent_model: ${errorMessageOf(e)}`)
           return
         }
+        // No worker can attest without the kit: one clear pool-wide stop.
+        if (e instanceof KitAttestationError) {
+          this.reportFatal(e.message)
+          return
+        }
         this.emitError(`worker ${workerIndex} caps/start_here failed: ${errorMessageOf(e)}`, workerIndex)
         return
       }
-      const verifiedToolchains = caps.verified_toolchains ?? []
-      const verifiedBinaries = caps.verified_binaries ?? []
+      // What the coordinator verified lives on the RESPONSE (`session_caps`);
+      // the request only carries `detected_*`.
+      const verifiedToolchains = attested?.session_caps?.verified_toolchains ?? attested?.verified_toolchains ?? []
+      const verifiedBinaries = attested?.session_caps?.verified_binaries ?? attested?.verified_binaries ?? []
       if (verifiedToolchains.length === 0 || verifiedBinaries.length === 0) {
+        const rejected = attested?.session_caps?.rejected_hashes ?? []
         this.emitTech(
-          `worker ${workerIndex} start_here returned empty verified caps; coordinator will gate claims`,
+          `worker ${workerIndex} start_here verified ${verifiedToolchains.length} toolchain(s) and ${verifiedBinaries.length} binary(ies)${rejected.length > 0 ? ` (rejected: ${rejected.slice(0, 6).join(", ")})` : ""}; the coordinator will refuse claims until the kit toolchain and game binaries attest`,
           workerIndex,
         )
       }
@@ -3792,7 +3970,12 @@ export class AesirHybridPool {
         /compiling|nwn2check|nwn2lint|attempt|checker/.test(kind) ||
         /nwn2check|nwn2lint/i.test(name) ||
         /Compiling with VC/i.test(text)
-      const isSubmit = /submit/.test(kind) || /submit/i.test(name) || ev.phase === "submitting"
+      // P0-2: only a *successful* MCP submit counts as submitted. A mere
+      // submit tool call (kind "submitting" / phase "submitting", no
+      // `submitted` flag) may have been rejected by the coordinator
+      // (missing verdict, hash mismatch); counting it would suppress the
+      // safety-net REST submit and strand the claim.
+      const isSubmit = ev.submitted === true
       const isAssist = /assist|draft|save_draft/.test(kind) || /save_draft|assist/i.test(name)
       const pct =
         typeof ev.bestPct === "number"
@@ -4054,23 +4237,59 @@ export class AesirHybridPool {
         })
       }
       // Safety-net REST submit only when the session matched but did not
-      // itself submit via MCP and handed us source text.
-      if (!submitted && result.source && typeof this.coordClient.submit === "function") {
-        try {
-          await this.coordClient.submit({
-            binary,
-            unit,
-            agentId,
-            agent_id: agentId,
-            source: result.source,
-            sourceCode: result.source,
-            modelName: identity.claimModel,
-            model_name: identity.claimModel,
-            harnessName: "aesir-opencode",
-            harness_name: "aesir-opencode",
-          })
-        } catch (e) {
-          this.emitTech(`safety-net submit failed for ${unit}: ${errorMessageOf(e)}`, workerIndex)
+      // itself submit via MCP. P0-2: the live coordinator rejects submit
+      // without the checker's `verdict` and requires
+      // `sha256(source) == verdict.src_sha256`, so the source sent must be
+      // the exact bytes on disk that the MATCH-BYTES run verified — read
+      // back from `sourcePath` (a driver-returned copy is only a fallback,
+      // and only when its hash matches the verdict). If no trustworthy
+      // source+verdict pair exists, submit nothing and clean-giveup the
+      // claim instead of marking it released and stranding it to lease
+      // expiry.
+      let acceptedByCoordinator = submitted
+      if (!submitted && typeof this.coordClient.submit === "function") {
+        const verdict = result.verdict
+        let sourceText: string | undefined
+        if (verdict?.verdict === "MATCH-BYTES" && typeof verdict.src_sha256 === "string" && verdict.src_sha256) {
+          const expectedHash = verdict.src_sha256.toLowerCase()
+          try {
+            const onDisk = await readFile(sourcePath, "utf8")
+            if (sha256Text(onDisk) === expectedHash) sourceText = onDisk
+          } catch {
+            /* fall through to the driver-returned copy below */
+          }
+          if (
+            sourceText === undefined &&
+            result.source &&
+            sha256Text(result.source) === expectedHash
+          ) {
+            sourceText = result.source
+          }
+        }
+        if (sourceText !== undefined && verdict) {
+          try {
+            await this.coordClient.submit({
+              binary,
+              unit,
+              agentId,
+              agent_id: agentId,
+              source: sourceText,
+              sourceCode: sourceText,
+              verdict,
+              modelName: identity.claimModel,
+              model_name: identity.claimModel,
+              harnessName: "aesir-opencode",
+              harness_name: "aesir-opencode",
+            })
+            acceptedByCoordinator = true
+          } catch (e) {
+            this.emitTech(`safety-net submit failed for ${unit}: ${errorMessageOf(e)}`, workerIndex)
+          }
+        } else {
+          this.emitTech(
+            `safety-net submit unavailable for ${unit}: no MATCH-BYTES verdict matching the source on disk`,
+            workerIndex,
+          )
         }
       }
       // Refresh account snapshot after a match.
@@ -4082,10 +4301,17 @@ export class AesirHybridPool {
         /* ignore */
       }
       this.emit({ kind: "snapshot", status: this.snapshotStatus() })
-      // Matched units are submitted — never giveup.
-      if (this.activeClaims.get(workerIndex) === activeClaim && !activeClaim.released) {
-        activeClaim.released = true
-        this.activeClaims.delete(workerIndex)
+      if (acceptedByCoordinator) {
+        // Matched units are submitted — never giveup.
+        if (this.activeClaims.get(workerIndex) === activeClaim && !activeClaim.released) {
+          activeClaim.released = true
+          this.activeClaims.delete(workerIndex)
+        }
+      } else if (this.activeClaims.get(workerIndex) === activeClaim && !activeClaim.released) {
+        // The coordinator never accepted this match (safety-net submit
+        // impossible or rejected): release the claim with a clean
+        // zero-penalty giveup rather than stranding it until lease expiry.
+        await this.releaseClaim(activeClaim, "unit_not_submitted")
       }
     } else {
       // Not submitted as a match: clean zero-penalty giveup (exactly once).
@@ -4145,8 +4371,9 @@ export class AesirHybridPool {
         workerIndex,
       )
     }
-    // Best-effort source read-back for safety-net submits is left to the
-    // driver result; the pool never trusts prose alone (spec §5.5.2).
+    // Safety-net submits read the matched source back from disk and verify
+    // it against the captured verdict's src_sha256 before sending — the
+    // pool never trusts prose or a bare MATCH-BYTES claim alone (§5.5.2).
   }
 }
 

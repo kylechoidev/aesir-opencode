@@ -34,7 +34,7 @@ import { createHash, timingSafeEqual } from "node:crypto"
 import { readFile, realpath, stat } from "node:fs/promises"
 import path from "node:path"
 import { ServerAuth } from "../auth"
-import { authorizedRequest } from "../middleware/authorization"
+import { AUTH_TOKEN_QUERY, authorizedRequest } from "../middleware/authorization"
 import {
   AESIR_SESSION_COOKIE,
   AesirController,
@@ -137,11 +137,9 @@ function secretEqual(actual: string, expected: string) {
  * The launcher credential, any spelling: Bearer token (or password),
  * `X-Aesir-Launcher-Token`, the HttpOnly session cookie minted by the
  * initial `GET /` bootstrap (F-01: this is what makes same-origin
- * `fetch()` AND `EventSource` authenticate), the stock
- * Basic/`auth_token`/pairing-session cookie checked by `authorizedRequest`
- * against the server password — and, for the `/aesir/events` SSE feed only,
- * the redacted `?auth_token=` query credential (stock spelling; EventSource
- * cannot set headers).
+ * `fetch()` AND `EventSource` authenticate), and the stock Basic header /
+ * pairing-session cookie checked by `authorizedRequest` against the server
+ * password.
  *
  * Fail-closed (P0-2): with no secret configured at all, nothing authorizes.
  * Standalone mode always configures a per-run token/password (see
@@ -152,9 +150,20 @@ function secretEqual(actual: string, expected: string) {
  * it to mint the session cookie. On `/aesir/*` API paths it is refused
  * here (AUTH-02) — the inner guard refuses it too, but we must not let the
  * outer check wave it through first.
+ *
+ * `?auth_token=` (the stock query spelling, which `authorizedRequest` would
+ * otherwise honour on any path) is refused on every `/aesir/*` path (R3
+ * P1): the UI never needs it, and a base64 password in a URL leaks into
+ * logs, history and referrers. An `/aesir/*` request carrying it is denied
+ * outright, even alongside an otherwise valid credential.
  */
 function authorized(request: HttpServerRequest.HttpServerRequest, options: AesirRouterOptions) {
   return Effect.gen(function* () {
+    const parsed = requestURL(request)
+    // An unparseable URL is treated as an API path: no query credential of
+    // any spelling is honoured for it.
+    const apiPath = parsed === undefined || parsed.pathname === "/aesir" || parsed.pathname.startsWith("/aesir/")
+    if (apiPath && (parsed === undefined || parsed.searchParams.has(AUTH_TOKEN_QUERY))) return false
     const secrets = secretsOf(options)
     if (secrets.length > 0) {
       const bearer = /^Bearer\s+(.+)$/i.exec(request.headers.authorization ?? "")?.[1]?.trim()
@@ -163,18 +172,7 @@ function authorized(request: HttpServerRequest.HttpServerRequest, options: Aesir
       // navigation URL. Accepted only for the document load (no `/aesir/`
       // prefix, GET/HEAD) so it can mint the HttpOnly cookie; API paths
       // refuse it even here (AUTH-02). Compared hashed/constant-time.
-      const parsed = (() => {
-        try {
-          return URL.parse(request.url, "http://localhost")
-        } catch {
-          return null
-        }
-      })()
-      const isDocumentLoad =
-        parsed !== null &&
-        (request.method === "GET" || request.method === "HEAD") &&
-        !parsed.pathname.startsWith("/aesir/") &&
-        parsed.pathname !== "/aesir"
+      const isDocumentLoad = !apiPath && (request.method === "GET" || request.method === "HEAD")
       const queryToken = isDocumentLoad ? (parsed?.searchParams.get("token") ?? undefined) : undefined
       const presented = [bearer, request.headers["x-aesir-launcher-token"], cookie, queryToken]
       if (

@@ -346,12 +346,60 @@ export interface WorkerPoolState {
 // Coordinator API responses (03_hybrid_loop_spec.md section 4.4)
 // ---------------------------------------------------------------------------
 
+/** One `nwn2check.py --report-caps` toolchain entry (`api.py` `tool_start_here`). */
+export interface DetectedToolchain {
+  toolchain_id: string
+  compiler_sha256: string
+  backend_sha256?: string
+  [key: string]: unknown
+}
+
+/** One `nwn2check.py --report-caps` binary entry (`api.py` `tool_start_here`). */
+export interface DetectedBinary {
+  binary_id: string
+  pe_sha256: string
+  [key: string]: unknown
+}
+
+export type HostOs = "windows" | "linux_wine" | "macos_wine"
+
+/**
+ * `POST /api/v1/start_here` REQUEST body. `agent_id`, `kit_version`,
+ * `detected_toolchains` and `detected_binaries` are required by the server
+ * (`api.py` `tool_start_here`; MCP schema `start_here.required`); the
+ * `verified_*` lists live only on the response (`StartHereSessionCaps`).
+ */
 export interface SessionCaps {
-  agent_id?: string
-  verified_binaries?: string[]
-  verified_toolchains?: string[]
+  agent_id: string
+  kit_version: string
+  host_os?: HostOs
+  detected_toolchains: DetectedToolchain[]
+  detected_binaries: DetectedBinary[]
   harness?: string
   model_family?: string
+  [key: string]: unknown
+}
+
+/** `start_here` RESPONSE `session_caps`: what the coordinator actually attested. */
+export interface StartHereSessionCaps {
+  verified_toolchains?: string[]
+  verified_binaries?: string[]
+  rejected_hashes?: string[]
+  [key: string]: unknown
+}
+
+/**
+ * The checker's `nwn2check.py --json` verdict object, sent verbatim as
+ * `verdict` on submit. The server requires `verdict` (one of its VERDICTS),
+ * `binary` and `unit` equal to the claim, and for submit `MATCH-BYTES` plus
+ * `src_sha256 == sha256(source)` (`api.py` `_verdict` / `tool_submit`).
+ */
+export interface CheckerVerdict {
+  verdict: string
+  binary: string
+  unit: string
+  src_sha256?: string
+  diff_bytes?: number | null
   [key: string]: unknown
 }
 
@@ -419,7 +467,7 @@ export interface CoordStatus {
 export type AesirCoordStatus = CoordStatus
 
 export interface CoordStartHereResponse {
-  session_caps?: SessionCaps
+  session_caps?: StartHereSessionCaps
   verified_binaries?: string[]
   verified_toolchains?: string[]
   kit_manifest?: KitManifest & { update_required?: boolean }
@@ -564,7 +612,8 @@ export interface SubmitRequest extends CoordCallOptions {
   source?: string
   sourceCode?: string
   source_code?: string
-  verdict?: unknown
+  /** The exact `nwn2check.py --json` object; the server rejects submit without it. */
+  verdict?: CheckerVerdict
   modelName?: string
   model_name?: string
   model?: string

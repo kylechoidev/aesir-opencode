@@ -54,7 +54,7 @@ import {
   type VerifyResult as GogVerifyResult,
 } from "./gog_detect"
 import { ensureKit, ensureToolchain, resolvePythonCommand, type ProgressInfo } from "./kit_setup"
-import { PairingManager, type PairingState } from "./pairing"
+import { PairingManager, type PairingManagerOptions, type PairingState } from "./pairing"
 import {
   AESIR_PROVIDERS,
   fetchLiveProviderModels,
@@ -69,6 +69,7 @@ import type {
   AesirEvent,
   AesirQuip,
   AesirStatus,
+  AesirStatusAccount,
   GogVerificationResult,
   PairingStateInfo,
   PairingStateKind,
@@ -161,27 +162,47 @@ function timingSafeEqual(a: string, b: string): boolean {
  * Whitelist-extract the account/status fields the UI renders (SECRET-04).
  * Raw coordinator objects are open-shaped (`CoordStatus` index signature);
  * forwarding them verbatim on SSE/HTTP would leak any extra field a
- * coordinator adds — including echoed keys.
+ * coordinator adds — including echoed keys. EVERY account sink (`account`
+ * and `pair_done` events, `snapshot`, `GET /aesir/status`) goes through
+ * this one function.
+ *
+ * Maps the real coordinator `POST /api/v1/status` shape (`api.py`
+ * `tool_status`): verified count under `verifications.verified`,
+ * `strikes_7d` as `{strike_count, verdicts_7d, ratio, …}`
+ * (`accounts.py` `rolling_7d_strikes`), claims as
+ * `{claim_id, binary, unit, lease_until, created, agent_id, …}` (no
+ * `state`), and the open-claim cap under `quotas.max_claims`. The flat
+ * numeric `verified_7d`/`strikes_7d` spellings are still read so the
+ * function is idempotent on its own output.
  */
-function sanitizeAccountStatus(raw: unknown): Record<string, unknown> | null {
+function sanitizeAccountStatus(raw: unknown): (AesirStatusAccount & { max_claims: number | null }) | null {
   if (!isRecord(raw)) return null
   const claims = Array.isArray(raw.claims) ? raw.claims : []
-  const safeClaims = claims
-    .filter((c): c is Record<string, unknown> => isRecord(c))
-    .map((c) => ({
-      binary: typeof c.binary === "string" ? scrub(c.binary) : "",
-      unit: typeof c.unit === "string" ? scrub(c.unit) : "",
-      agent_id: typeof c.agent_id === "string" ? scrub(c.agent_id) : "",
-      state: typeof c.state === "string" ? scrub(c.state) : undefined,
-    }))
+  const verifications = isRecord(raw.verifications) ? raw.verifications : {}
+  const strikes = isRecord(raw.strikes_7d) ? raw.strikes_7d.strike_count : raw.strikes_7d
+  const quotas = isRecord(raw.quotas) ? raw.quotas : {}
+  const maxClaims = finiteCount(quotas.max_claims) ?? finiteCount(raw.max_claims)
   return {
     handle: typeof raw.handle === "string" ? scrub(raw.handle) : "",
     tier: typeof raw.tier === "string" ? scrub(raw.tier) : "",
-    claims: safeClaims,
-    verified_7d: typeof raw.verified_7d === "number" && Number.isFinite(raw.verified_7d) ? raw.verified_7d : 0,
-    strikes_7d: typeof raw.strikes_7d === "number" && Number.isFinite(raw.strikes_7d) ? raw.strikes_7d : 0,
+    claims: claims
+      .filter((c): c is Record<string, unknown> => isRecord(c))
+      .map((c) => ({
+        binary: typeof c.binary === "string" ? scrub(c.binary) : "",
+        unit: typeof c.unit === "string" ? scrub(c.unit) : "",
+        agent_id: typeof c.agent_id === "string" ? scrub(c.agent_id) : "",
+        ...(typeof c.lease_until === "string" ? { lease_until: scrub(c.lease_until) } : {}),
+        ...(typeof c.state === "string" ? { state: scrub(c.state) } : {}),
+      })),
+    verified_7d: finiteCount(verifications.verified) ?? finiteCount(raw.verified_7d) ?? 0,
+    strikes_7d: finiteCount(strikes) ?? 0,
     paused_until: typeof raw.paused_until === "string" ? scrub(raw.paused_until) : null,
+    max_claims: maxClaims ?? null,
   }
+}
+
+function finiteCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
 }
 
 /** Whitelist-extract doctor JSON (SECRET-04): known fields only, strings scrubbed. */
@@ -454,6 +475,70 @@ export class AesirEventHub {
     return `evt_${this.seq.toString(36)}${Date.now().toString(36)}`
   }
 
+  /**
+   * SECRET-04 / R3 P2-4: scrub centrally, whatever the producer handed us.
+   * The switch is exhaustive (the `never` default fails typecheck when a
+   * new kind is added), so no event kind can bypass scrubbing; every
+   * free-text field is redacted and every account payload goes through the
+   * `sanitizeAccountStatus` whitelist.
+   */
+  private scrubInput(input: AesirEventInput): AesirEventInput {
+    switch (input.kind) {
+      case "setup_progress":
+      case "status":
+      case "info":
+      case "tech":
+      case "error":
+        return { ...input, message: scrub(input.message) }
+      case "setup_done":
+        return {
+          ...input,
+          message: scrub(input.message),
+          ...(input.stage !== undefined ? { stage: scrub(input.stage) } : {}),
+        }
+      case "pair_code":
+        return { ...input, code: scrub(input.code), url: scrub(input.url) }
+      case "pair_done":
+        return {
+          ...input,
+          ...(input.message !== undefined ? { message: scrub(input.message) } : {}),
+          ...(input.status_data !== undefined ? { status_data: sanitizeAccountStatus(input.status_data) } : {}),
+        }
+      case "account":
+        return { ...input, message: scrub(input.message), status_data: sanitizeAccountStatus(input.status_data) }
+      case "match":
+      case "assist":
+        return {
+          ...input,
+          message: scrub(input.message),
+          ...(input.fn_name !== undefined ? { fn_name: scrub(input.fn_name) } : {}),
+        }
+      case "progress":
+        return {
+          ...input,
+          message: scrub(input.message),
+          ...(input.current_action ? { current_action: scrub(input.current_action) } : {}),
+          ...(input.binary ? { binary: scrub(input.binary) } : {}),
+          ...(input.unit ? { unit: scrub(input.unit) } : {}),
+          ...(input.latest_quip !== undefined ? { latest_quip: this.safeQuip(input.latest_quip) } : {}),
+        }
+      case "quip":
+        return {
+          ...input,
+          text: scrub(input.text).slice(0, 140),
+          ...(input.message ? { message: scrub(input.message).slice(0, 140) } : {}),
+          ...(input.model ? { model: scrub(input.model) } : {}),
+          ...(input.latest_quip !== undefined ? { latest_quip: this.safeQuip(input.latest_quip) } : {}),
+        }
+      case "snapshot":
+        return { ...input, status: { ...input.status, account: sanitizeAccountStatus(input.status.account) } }
+      default: {
+        const unhandled: never = input
+        return unhandled
+      }
+    }
+  }
+
   /** Scrub a quip record (text + model) before it reaches the DOM/SSE. */
   private safeQuip(quip: AesirQuip | null | undefined): AesirQuip | null {
     if (!quip) return null
@@ -466,33 +551,7 @@ export class AesirEventHub {
   }
 
   publish(input: AesirEventInput): AesirEvent {
-    // SECRET-04: scrub centrally, whatever the producer handed us. Live
-    // progress text fields are scrubbed too (binary/unit/action strings).
-    const safeProgress = (p: Extract<AesirEventInput, { kind: "progress" }>): AesirEventInput => ({
-      ...p,
-      message: scrub(p.message),
-      ...(p.current_action ? { current_action: scrub(p.current_action) } : {}),
-      ...(p.binary ? { binary: scrub(p.binary) } : {}),
-      ...(p.unit ? { unit: scrub(p.unit) } : {}),
-      ...(p.latest_quip !== undefined ? { latest_quip: this.safeQuip(p.latest_quip) } : {}),
-    })
-    const safeQuipEvent = (p: Extract<AesirEventInput, { kind: "quip" }>): AesirEventInput => ({
-      ...p,
-      text: scrub(p.text).slice(0, 140),
-      ...(p.message ? { message: scrub(p.message).slice(0, 140) } : {}),
-      ...(p.model ? { model: scrub(p.model) } : {}),
-      ...(p.latest_quip !== undefined ? { latest_quip: this.safeQuip(p.latest_quip) } : {}),
-    })
-    const safeInput: AesirEventInput =
-      input.kind === "account"
-        ? { ...input, message: scrub(input.message), status_data: sanitizeAccountStatus(input.status_data) }
-        : input.kind === "info" || input.kind === "tech" || input.kind === "error"
-          ? { ...input, message: scrub(input.message) }
-          : input.kind === "progress"
-            ? safeProgress(input as Extract<AesirEventInput, { kind: "progress" }>)
-            : input.kind === "quip"
-              ? safeQuipEvent(input as Extract<AesirEventInput, { kind: "quip" }>)
-              : input
+    const safeInput = this.scrubInput(input)
     const event = { ...safeInput, id: this.nextId(), ts: Date.now() } as AesirEvent
     this.ring.push(event)
     if (this.ring.length > RING_BUFFER_SIZE) this.ring.shift()
@@ -591,6 +650,8 @@ export interface AesirControllerOptions {
   onShutdown?: () => void | Promise<void>
   /** Best-effort browser open for the pairing approval page. */
   openBrowser?: (url: string) => boolean | Promise<boolean>
+  /** Pairing poll-interval sleep override (tests skip the real >=3 s wait). */
+  pairingSleep?: PairingManagerOptions["sleep"]
   /** Folder-picker override (tests / non-Windows). */
   pickFolderFn?: (opts: { title?: string; defaultPath?: string }) => Promise<string | null>
   /** Setup-runner override (tests inject a fake kit/toolchain run). */
@@ -876,8 +937,8 @@ export class AesirController {
     return this.account
   }
 
-  setAccount(account: AesirStatus["account"]): void {
-    this.account = account
+  setAccount(account: unknown): void {
+    this.applyAccountStatus(account)
   }
 
   getPairing(): PairingStateInfo {
@@ -901,6 +962,7 @@ export class AesirController {
         await this.configStore.save({ aesirApiKey: key })
       },
       openBrowser: this.opts.openBrowser,
+      sleep: this.opts.pairingSleep,
       log: (message) => this.hub.publish({ kind: "tech", message: scrub(message) }),
       onPairEvent: (event) => {
         if (event.kind === "pair_code") {
@@ -917,11 +979,10 @@ export class AesirController {
             gen: event.gen,
             ok: event.ok,
             ...(event.message ? { message: scrub(event.message) } : {}),
-            ...(event.status_data !== undefined ? { status_data: event.status_data } : {}),
+            // R3 P0-1: never the raw coordinator body — same whitelist as `account`.
+            ...(event.status_data !== undefined ? { status_data: sanitizeAccountStatus(event.status_data) } : {}),
           })
-          if (event.ok && isRecord(event.status_data)) {
-            this.applyAccountStatus(event.status_data as Record<string, unknown>)
-          }
+          if (event.ok && isRecord(event.status_data)) this.applyAccountStatus(event.status_data)
           this.hub.publish({ kind: "snapshot", status: this.getStatus() })
         }
       },
@@ -929,15 +990,13 @@ export class AesirController {
     return this.pairingManager
   }
 
-  private applyAccountStatus(raw: Record<string, unknown>): void {
-    this.account = {
-      handle: str(raw.handle) ?? "",
-      tier: str(raw.tier) ?? "",
-      claims: Array.isArray(raw.claims) ? (raw.claims as AesirStatus["account"] extends { claims: infer C } ? C : never) : [],
-      verified_7d: typeof raw.verified_7d === "number" ? raw.verified_7d : 0,
-      strikes_7d: typeof raw.strikes_7d === "number" ? raw.strikes_7d : 0,
-      paused_until: typeof raw.paused_until === "string" ? raw.paused_until : null,
-    }
+  /**
+   * R3 P0-2 / R5 P1-1: `this.account` feeds `GET /aesir/status` and every
+   * `snapshot`, so it is derived strictly through the whitelist — raw
+   * coordinator `claims` (or any other field) never reach the browser.
+   */
+  private applyAccountStatus(raw: unknown): void {
+    this.account = sanitizeAccountStatus(raw)
   }
 
   getStatus(): AesirStatus {
@@ -1695,9 +1754,7 @@ export class AesirController {
           return
         }
         if (event.kind === "account") {
-          if (isRecord(event.status_data)) {
-            this.applyAccountStatus(event.status_data as Record<string, unknown>)
-          }
+          if (isRecord(event.status_data)) this.applyAccountStatus(event.status_data)
           this.hub.publish({ kind: "account", message: scrub(event.message ?? "account status"), status_data: event.status_data })
           return
         }

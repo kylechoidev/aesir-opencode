@@ -10,10 +10,11 @@ upstream — nothing else is modified unless a fix is needed to build:
 
 | Piece | Where | What it is |
 |---|---|---|
-| Forked OpenCode server | `packages/server/src/aesir/`, `packages/cli` (`opencode aesir`) | The `aesir` subcommand + `/aesir/*` routes (health, shutdown, pick-folder, SSE, pairing). Config, providers, kit setup, GoG detection. |
-| Rust WebView2 launcher | `aesir-launcher/` → `AesirContributor.exe` | Tiny native window (~2 MB). Spawns the bundled `opencode.exe aesir --port 0`, waits for its `AESIR_READY` line, polls `GET /aesir/health`, shows the UI in WebView2, injects the per-launch Basic credential header origin-locked to loopback, and on close runs `POST /aesir/shutdown` then exits. Single-instance mutex, kill-on-close Job Object. |
-| Aesir SETI@home UI | `packages/aesir-ui/` (`index.html`, `styles.css`, `app.js`, `graph.js`) | Static page served by the server: hero, one-button contribute flow, live progress graph. No build step. |
-| Bundled Python 3.12 | `python/` in the shipped zip (not in git) | Official embeddable build, pinned 3.12.10 + SHA-256, downloaded/verified at pack time. Runs the stdlib-only checker/toolchain scripts. Ships `_sqlite3.pyd` + `sqlite3.dll` + `python312.zip`, so `sqlite3`, `ssl`, `ctypes`, `zipfile`, `tarfile`, `hashlib`, `urllib.request`, `subprocess`, … all import. `import site` stays commented out (no pip / site-packages) — see `script/aesir-pack-windows.ts`. |
+| Forked OpenCode server | `packages/server/src/aesir/`, `packages/cli` (`opencode aesir`) | The `aesir` subcommand + `/aesir/*` routes (health, shutdown, pick-folder, SSE, pairing, setup, providers, worker start/stop). Config, GoG detection (`gog_detect.ts`), One-Click kit + VC++ 2005 SP1 toolchain setup (`kit_setup.ts`), GitHub device pairing (`pairing.ts`), coordinator REST/MCP client (`coord_client.ts`), and the hybrid worker pool (`hybrid_pool.ts`, Helpers 1–12) that drives one OpenCode session per helper — one `llm.stream` step at a time — with checker prompts/permission allowlists from `prompts.ts`. |
+| Provider registry | `packages/server/src/aesir/providers.ts`, `config.ts` | 8 curated, neutral providers (`openrouter`, `opencode_go`, `gemini`, `anthropic`, `openai`, `deepseek`, `meta_ember`, `custom`) — **none pre-selected**, no cutoffs, no auto-stop. 3-tier model discovery: live `GET {baseURL}/models` with the user's key → remote catalog from the coordinator (host-pinned, cached 1 h) → bundled list. Saved keys are synced into the live OpenCode credential store via `POST /api/credential` (per-provider `integrationID`, e.g. `gemini → google`); a pool-wide 401 is a fatal stop surfaced in the UI. |
+| Rust WebView2 launcher | `aesir-launcher/` → `AesirContributor.exe` | Tiny native window (~1.5 MB, GUI subsystem, embedded icon). Spawns the bundled `opencode.exe aesir --port 0` (argv vector, `CREATE_NO_WINDOW`, token via env only), waits for its `AESIR_READY` line, polls `GET /aesir/health`, shows the UI in WebView2, injects the per-launch credential header origin-locked to loopback and seeds an HttpOnly/Strict session cookie (the token is never exposed to page script), hands external links to the system browser, offers a native folder picker over IPC, prompts to install WebView2 if missing, and on close runs `POST /aesir/shutdown` then exits. Single-instance mutex, kill-on-close Job Object, log at `%LOCALAPPDATA%\AesirContributor\launcher.log`. |
+| Aesir SETI@home UI | `packages/aesir-ui/` (`index.html`, `styles.css`, `app.js`, `graph.js`) | Static page served by the server, no build step: GoG folder auto-detect/Browse, One-Click Setup, GitHub pairing, provider picker with ↻ Refresh (live models) + Test Connection, Helpers (1–12) next to ▶ Start Helping, live helper cards, breathing activity + bytes/functions graph, Token Meter with velocity commentary and AI `[QUIP]` bubble, loud fatal banner, activity feed + Technical Log. See [`packages/aesir-ui/README.md`](../../packages/aesir-ui/README.md). |
+| Bundled Python 3.12 | `python/` in the shipped zip (not in git) | Official embeddable build, pinned 3.12.10 + SHA-256, downloaded/verified at pack time. Runs the stdlib-only checker/toolchain scripts (`nwn2check.py`, `nwn2lint.py`, `setup_toolchain.py`), which are **not** in the zip — One-Click Setup downloads the kit from the coordinator on first run. Ships `_sqlite3.pyd` + `sqlite3.dll` + `python312.zip`, so `sqlite3`, `ssl`, `ctypes`, `zipfile`, `tarfile`, `hashlib`, `urllib.request`, `subprocess`, … all import. `import site` stays commented out (no pip / site-packages) — see `script/aesir-pack-windows.ts`. |
 
 Specs: [`04_launcher_ci_spec.md`](04_launcher_ci_spec.md) (launcher + CI),
 [`01_server_arch.md`](01_server_arch.md), [`02_providers_spec.md`](02_providers_spec.md),
@@ -37,7 +38,7 @@ byte-matching are the job. Two operational rules still apply everywhere:
 aesir-launcher/      Rust crate (own workspace; NOT a member of packages/cli-rs)
 aesir-assets/        AesirContributor.ico, known_binaries.json (GoG 1.23 SHA-256 manifest), aesir.css
 packages/aesir-ui/   SETI@home static UI (no build)
-packages/server/src/aesir/ + test/aesir/   server logic + tests (97 tests)
+packages/server/src/aesir/ + test/aesir/   server logic + tests (250+ tests across 12 files)
 packages/cli/        CLI incl. `opencode aesir`; build.ts produces the standalone exe
 script/aesir-pack-windows.ts   stages dist/AesirContributor/ + makes the release zip
 .github/workflows/aesir-windows-release.yml   Linux gate -> Windows build/pack -> Release on aesir-v* tags
@@ -52,7 +53,7 @@ upstream blocks `bun test` at the root on purpose; use the package wrappers.
 ```bash
 bun install --frozen-lockfile
 
-# Server Aesir tests (97) — via the package wrapper (isolated HOME/XDG):
+# Server Aesir tests (250+, 12 files) — via the package wrapper (isolated HOME/XDG):
 bun run --cwd packages/server test test/aesir/
 
 # Launcher tests (pure logic runs on any OS; GUI code is cfg(windows)):
@@ -112,13 +113,24 @@ smokes, artifact upload). Triggers:
   `AesirContributor-win64.zip` + `.zip.sha256` attached automatically:
 
   ```bash
-  git tag aesir-v0.1.0 && git push origin aesir-v0.1.0
+  git tag aesir-v0.2.0 && git push origin aesir-v0.2.0
   ```
 
 - **`workflow_dispatch`** (Actions tab; optional `version` input) — builds and uploads the
   workflow artifact; no Release unless dispatched on an `aesir-v*` tag.
 - **Push to `aesir`** — builds and smoke-tests; uploads the artifact only.
 
-Artifacts are **unsigned** in v1 (SmartScreen may warn on first run). Python stays pinned to
+Artifacts are **unsigned** (SmartScreen may warn on first run; the public guide tells users
+**More info → Run anyway**). The zip is ~142 MB (~300 MB extracted, dominated by
+`opencode.exe`). Public download links should use
+`https://github.com/kylechoidev/aesir-opencode/releases/latest/download/AesirContributor-win64.zip`
+(and `….zip.sha256`) so they never go stale across tags.
+
+Known limitation (release check R4): on Windows the AI's shell tool runs PowerShell, and a
+bundled-Python path containing spaces is displayed as `"C:\…\python.exe" -I …`. PowerShell
+needs the `&` call operator in front of a quoted command, and the checker allowlist is
+anchored to the display string. Until the server emits and allows `& "…"`, the user guide tells
+contributors to extract to a folder with no spaces (`C:\AesirContributor`). The packer's
+spaced-path smoke covers the launcher → server → Python argv path, not that PowerShell path. Python stays pinned to
 3.12.10 by SHA-256 in both the workflow `env:` and `script/aesir-pack-windows.ts` — bumping it
 means re-verifying the python.org listing/hash (spec §3.4) and updating both places.

@@ -195,8 +195,9 @@ export const AESIR_PROVIDERS: readonly AesirProviderPreset[] = [
     authKind: "bearer",
     authHeader: "Authorization: Bearer",
     protocol: "openai-compatible",
-    // Zero cutoff / zero warning / no local spend cap, by policy.
-    spendCap: "managed-by-user-in-meta-dashboard",
+    // Zero cutoff / zero warning / no local spend cap, by policy — the
+    // user's own spend cap lives in Meta Billing, not in Aesir.
+    spendCap: null,
     customBaseUrlEditable: false,
     freeTextModel: true,
   }),
@@ -225,13 +226,13 @@ export const AESIR_PROVIDERS: readonly AesirProviderPreset[] = [
 /**
  * Neutral default (owner directive): NO provider is pre-selected. Fresh
  * configs carry `providerId: ""` and the UI shows a placeholder until the
- * user chooses. These constants are kept for callers that need a stable
- * "no selection" sentinel — they deliberately do NOT alias any curated
- * provider (in particular NOT meta_ember).
+ * user chooses. This constant is kept for callers that need a stable
+ * "no selection" sentinel — it deliberately does NOT alias any curated
+ * provider (in particular NOT meta_ember). There is intentionally no
+ * `DEFAULT_PROVIDER` preset export: any such alias would silently
+ * pre-select a provider and defeat the neutral default.
  */
 export const DEFAULT_PROVIDER_ID = "";
-/** @deprecated No implicit default provider exists; kept as an empty sentinel shape. */
-export const DEFAULT_PROVIDER: AesirProviderPreset = AESIR_PROVIDERS[0]!;
 
 const PROVIDER_ALIASES: Record<string, string> = {
   meta_ember: "meta_ember",
@@ -324,8 +325,8 @@ function synthesizeCustomPreset(id: string, baseURL: string): AesirProviderPrese
     defaultModel: null,
     models: [],
     modelNames: {},
-    npm: "@ai-sdk/openai-compatible",
-    package: "@opencode/ai/providers/openai-compatible",
+    npm: OPENAI_COMPATIBLE_NPM,
+    package: OPENAI_COMPATIBLE_PACKAGE,
     envVars: [],
     authKind: "bearer",
     authHeader: "Authorization: Bearer",
@@ -423,6 +424,30 @@ export function resolveProviderSelection(selection: ProviderSelection = {}): Res
   };
 }
 
+/** OpenCode's built-in OpenAI-compatible runtime package (the only package a
+ * remote-catalog-only provider may use, see `validateCatalogProvider`). */
+export const OPENAI_COMPATIBLE_PACKAGE = "@opencode/ai/providers/openai-compatible";
+/** AI SDK npm name paired with `OPENAI_COMPATIBLE_PACKAGE` (display/legacy only). */
+export const OPENAI_COMPATIBLE_NPM = "@ai-sdk/openai-compatible";
+
+/**
+ * One entry of OpenCode's native (v2) `providers` config map
+ * (`@opencode/schema/config/provider` `Info`). Unlike the legacy V1
+ * `provider` shape — whose migrator derives the runtime package from `npm`
+ * only and silently drops `package`/`canonical` — the native shape carries
+ * the exact runtime package and canonical identity through normalization.
+ */
+export interface OpenCodeNativeProviderBlock {
+  name: string;
+  /** Exact native runtime package, e.g. `@opencode/ai/providers/meta/chat`. */
+  package: string;
+  /** Catalog provider this one inherits models/identity from (e.g. `meta`). */
+  canonical?: string;
+  env?: string[];
+  settings: { baseURL: string; provider?: string };
+  models: Record<string, { name: string }>;
+}
+
 export interface OpenCodeProviderConfig {
   providerId: string;
   opencodeProviderId: string;
@@ -432,42 +457,49 @@ export interface OpenCodeProviderConfig {
   defaultModel: string;
   /** Aesir coordinator colon form, e.g. "meta_ember:muse-ember-1.1". */
   coordinatorRef: string;
-  /** Classic OpenCode provider block keyed by opencodeProviderId. */
-  provider: Record<string, Record<string, unknown>>;
-  /** Alias of `provider` (plural), matching opencode.json's top-level key. */
-  providers: Record<string, Record<string, unknown>>;
-  /** Ready to merge into opencode.json: { provider, model }. */
-  opencodeConfig: { provider: Record<string, Record<string, unknown>>; model: string };
+  /** Native v2 provider block keyed by opencodeProviderId (`providers` in opencode.json). */
+  providers: Record<string, OpenCodeNativeProviderBlock>;
+  /** Ready to merge into opencode.json: native `{ providers, model: {providerID, model} }`. */
+  opencodeConfig: {
+    providers: Record<string, OpenCodeNativeProviderBlock>;
+    model: { providerID: string; model: string };
+  };
   /** auth.json payload; empty when no key was supplied. */
   auth: Record<string, { type: "api"; key: string }>;
 }
 
 /**
  * Build the exact OpenCode runtime provider config/auth payload for any
- * selected provider/model/customBaseURL. The API key (when supplied) goes
- * in `auth`, never inside the provider block's options by default — callers
- * that embed options.apiKey must strip it before persisting to opencode.json.
+ * selected provider/model/customBaseURL, in OpenCode's NATIVE v2 config
+ * shape so `package` and `canonical` survive `ConfigNormalize.normalize`
+ * and `AISDKNative.rewrite` (the V1 `provider`/`npm` shape resolves
+ * `openrouter` and `meta_ember` to the generic OpenAI-compatible package).
+ * The API key (when supplied) goes in `auth`, never inside the provider
+ * block — credentials reach the runtime via `POST /api/credential`, keyed by
+ * `integrationID === opencodeProviderId` (the providers map key).
  */
 export function buildOpenCodeProviderConfig(selection: ProviderSelection = {}): OpenCodeProviderConfig {
   const resolved = resolveProviderSelection(selection);
-  const { preset } = resolved;
+  const preset = resolved.preset;
   const modelRef = `${resolved.opencodeProviderId}/${resolved.model}`;
-  const block: Record<string, unknown> = {
-    npm: preset.npm,
+  const block: OpenCodeNativeProviderBlock = {
     name: preset.name,
-    options: { baseURL: resolved.baseURL },
+    package: preset.package,
+    ...(preset.canonicalProviderId ? { canonical: preset.canonicalProviderId } : {}),
+    ...(preset.envVars.length > 0 ? { env: [...preset.envVars] } : {}),
+    // The generic compatible package reports itself as `openai-compatible`
+    // unless told which provider it serves (core injects the same identity
+    // when it rewrites a legacy `aisdk:` specifier).
+    settings: {
+      baseURL: resolved.baseURL,
+      ...(preset.package === OPENAI_COMPATIBLE_PACKAGE ? { provider: resolved.opencodeProviderId } : {}),
+    },
     models: {
       [resolved.model]: { name: preset.modelNames[resolved.model] ?? resolved.model },
     },
   };
-  if (preset.canonicalProviderId) block.canonical = preset.canonicalProviderId;
-  if (preset.package && preset.package !== preset.npm) block.package = preset.package;
-  if (preset.envVars.length > 0) block.env = [...preset.envVars];
-  if (preset.customBaseUrlEditable) {
-    block.options = { ...(block.options as Record<string, unknown>), provider: resolved.opencodeProviderId };
-  }
 
-  const provider = { [resolved.opencodeProviderId]: block };
+  const providers = { [resolved.opencodeProviderId]: block };
   return {
     providerId: resolved.providerId,
     opencodeProviderId: resolved.opencodeProviderId,
@@ -475,9 +507,8 @@ export function buildOpenCodeProviderConfig(selection: ProviderSelection = {}): 
     modelRef,
     defaultModel: modelRef,
     coordinatorRef: `${resolved.providerId}:${resolved.model}`,
-    provider,
-    providers: provider,
-    opencodeConfig: { provider, model: modelRef },
+    providers,
+    opencodeConfig: { providers, model: { providerID: resolved.opencodeProviderId, model: resolved.model } },
     auth: resolved.apiKey
       ? { [resolved.opencodeProviderId]: { type: "api" as const, key: resolved.apiKey } }
       : {},
@@ -615,12 +646,27 @@ function catalogCleanModels(raw: unknown): string[] {
 }
 
 /**
- * Strictly validate one remote-catalog provider entry against the bundled
- * preset shape. Returns undefined for anything malformed (the entry is then
- * skipped — never thrown). `baseURL` hosts are pinned: a remote update may
- * only change `baseURL` for the `custom` provider or when the new host
- * equals the bundled host for that id (origin pinning prevents a poisoned
- * catalog from redirecting curated providers to attacker endpoints).
+ * Strictly validate one remote-catalog provider entry. Returns undefined for
+ * anything malformed or untrusted (the entry is then skipped — never thrown).
+ *
+ * TRUST BOUNDARY: the remote catalog is data, never code. The runtime
+ * package (`package`/`npm`) is loaded and executed by core, the
+ * `opencodeProviderId` is the credential `integrationID`, and `env` names
+ * environment variables core reads as the provider key — so none of those
+ * may be chosen by the remote file:
+ *
+ * - Bundled ids: `npm`, `package`, `canonicalProviderId`,
+ *   `opencodeProviderId`, `envVars`, `authKind`/`authHeader`/`protocol` and
+ *   the `baseURL` origin are ALWAYS the bundled values. The remote may only
+ *   update `models`, `defaultModel`, `modelNames`, `name`/`company` labels,
+ *   and the `baseURL` path under the pinned origin (`custom` keeps its empty
+ *   bundled base — the user supplies it).
+ * - New ids: only OpenCode's built-in OpenAI-compatible package is allowed;
+ *   any other `npm`/`package` value (arbitrary npm names, scoped packages,
+ *   `file://` URLs, …) rejects the entry. The id must not shadow a bundled
+ *   id, alias, or `opencodeProviderId` (credential hijack), its
+ *   `opencodeProviderId` is the id itself, it has no canonical/env vars, and
+ *   it needs an https base URL.
  */
 function validateCatalogProvider(
   entry: unknown,
@@ -631,95 +677,95 @@ function validateCatalogProvider(
   if (!idRaw || !CATALOG_ID_PATTERN.test(idRaw)) return undefined;
   const id = idRaw.toLowerCase();
   const bundled = bundledById.get(id);
-
+  const models = catalogCleanModels(entry.models);
+  const modelNames = catalogModelNames(entry, bundled);
   const name = catalogString(entry.name, 128) ?? bundled?.name ?? id;
   const company = catalogString(entry.company, 128) ?? bundled?.company ?? name;
-  const opencodeProviderId =
-    catalogString(entry.opencode_provider_id ?? entry.opencodeProviderId, 64) ??
-    bundled?.opencodeProviderId ??
-    id;
-  if (!CATALOG_ID_PATTERN.test(opencodeProviderId)) return undefined;
-  const canonicalProviderId =
-    catalogString(entry.canonical_provider_id ?? entry.canonicalProviderId, 64) ??
-    bundled?.canonicalProviderId ??
-    null;
-  const npm = catalogString(entry.npm, 128) ?? bundled?.npm ?? "@ai-sdk/openai-compatible";
-  const pkg = catalogString(entry.package, 256) ?? bundled?.package ?? npm;
-  const envVarsRaw = Array.isArray(entry.env_vars) ? entry.env_vars : Array.isArray(entry.envVars) ? entry.envVars : undefined;
-  const envVars = envVarsRaw
-    ? envVarsRaw.filter((v): v is string => typeof v === "string" && /^[A-Z0-9_]+$/i.test(v) && v.length <= 64).slice(0, 16)
-    : [...(bundled?.envVars ?? [])];
-  const authKindRaw = catalogString(entry.auth_kind ?? entry.authKind, 32);
-  const authKind: AuthKind =
-    authKindRaw === "x-api-key" || authKindRaw === "x-goog-api-key" || authKindRaw === "bearer"
-      ? authKindRaw
-      : (bundled?.authKind ?? "bearer");
-  const authHeader =
-    catalogString(entry.auth_header ?? entry.authHeader, 64) ??
-    bundled?.authHeader ??
-    (authKind === "x-api-key" ? "x-api-key" : authKind === "x-goog-api-key" ? "x-goog-api-key" : "Authorization: Bearer");
-  const protocol = catalogString(entry.protocol, 64) ?? bundled?.protocol ?? "openai-compatible";
-
-  // baseURL with origin pinning.
-  const bundledBase = bundled?.baseURL ?? "";
-  const remoteBaseRaw = catalogString(entry.base_url ?? entry.baseURL ?? entry.baseUrl, 512);
-  let baseURL = bundledBase;
-  if (remoteBaseRaw !== undefined) {
-    const parsed = catalogParseBaseURL(remoteBaseRaw);
-    if (parsed !== undefined) {
-      if (id === "custom") {
-        baseURL = parsed;
-      } else if (bundledBase === "") {
-        baseURL = parsed;
-      } else {
-        try {
-          if (new URL(parsed).host === new URL(bundledBase).host) baseURL = parsed;
-        } catch {
-          /* keep bundled */
-        }
-      }
-    }
-  }
-
-  const models = catalogCleanModels(entry.models);
   const defaultModelRaw = catalogString(entry.default_model ?? entry.defaultModel, 256);
   const defaultModel =
     defaultModelRaw !== undefined && (models.length === 0 || models.includes(defaultModelRaw))
       ? defaultModelRaw
-      : (bundled?.defaultModel ?? (models[0] ?? null));
-  const modelNamesRaw = isPlainRecord(entry.model_names) ? entry.model_names : isPlainRecord(entry.modelNames) ? entry.modelNames : undefined;
-  const modelNames: Record<string, string> = {};
-  if (modelNamesRaw) {
-    for (const [k, v] of Object.entries(modelNamesRaw)) {
-      if (typeof v === "string" && v.trim() !== "" && v.length <= 128 && k.length <= 256) modelNames[k] = v.trim();
-    }
-  }
-  for (const [k, v] of Object.entries(bundled?.modelNames ?? {})) {
-    if (!(k in modelNames)) modelNames[k] = v;
+      : (bundled?.defaultModel ?? models[0] ?? null);
+  const remoteBaseRaw = catalogString(entry.base_url ?? entry.baseURL ?? entry.baseUrl, 512);
+
+  if (bundled) {
+    return {
+      ...bundled,
+      name,
+      company,
+      baseURL: pinnedCatalogBaseURL(remoteBaseRaw, bundled.baseURL),
+      defaultModel,
+      models: models.length > 0 ? models : [...bundled.models],
+      modelNames,
+      envVars: [...bundled.envVars],
+      // Restriction fields stay exactly as bundled (contractually empty) —
+      // a remote catalog can never introduce promo/cutoff/auto-stop fields.
+      restrictions: [...bundled.restrictions],
+    };
   }
 
+  if (!isAllowedNewCatalogProvider(id, entry)) return undefined;
+  const baseURL = remoteBaseRaw === undefined ? undefined : catalogParseBaseURL(remoteBaseRaw);
+  if (baseURL === undefined || new URL(baseURL).protocol !== "https:") return undefined;
   return preset({
     id,
     name,
     company,
-    opencodeProviderId,
-    canonicalProviderId,
+    opencodeProviderId: id,
+    canonicalProviderId: null,
     baseURL,
     defaultModel,
-    models: models.length > 0 ? models : [...(bundled?.models ?? [])],
+    models,
     modelNames,
-    npm,
-    package: pkg,
-    envVars,
-    authKind,
-    authHeader,
-    protocol,
-    // Restriction fields are contractually empty for every provider —
-    // a remote catalog can never introduce promo/cutoff/auto-stop fields.
-    spendCap: bundled?.spendCap ?? null,
-    customBaseUrlEditable: id === "custom" ? true : (bundled?.customBaseUrlEditable ?? false),
+    npm: OPENAI_COMPATIBLE_NPM,
+    package: OPENAI_COMPATIBLE_PACKAGE,
+    envVars: [],
+    authKind: "bearer",
+    authHeader: "Authorization: Bearer",
+    protocol: "openai-compatible",
+    spendCap: null,
+    customBaseUrlEditable: false,
     freeTextModel: true,
   });
+}
+
+/** Remote `baseURL` is honored only when it keeps the bundled origin
+ * (scheme + host + port); otherwise — or for an empty bundled base such as
+ * `custom` — the bundled value stands. */
+function pinnedCatalogBaseURL(remoteBaseRaw: string | undefined, bundledBase: string): string {
+  if (remoteBaseRaw === undefined || bundledBase === "") return bundledBase;
+  const parsed = catalogParseBaseURL(remoteBaseRaw);
+  if (parsed === undefined) return bundledBase;
+  return new URL(parsed).origin === new URL(bundledBase).origin ? parsed : bundledBase;
+}
+
+/** Ids a remote-only provider may never take: every bundled id, alias, and
+ * `opencodeProviderId` (taking one would capture that provider's credential). */
+const RESERVED_CATALOG_IDS: ReadonlySet<string> = new Set([
+  ...Object.keys(PROVIDER_ALIASES),
+  ...AESIR_PROVIDERS.flatMap((p) => [p.id, p.opencodeProviderId.toLowerCase()]),
+]);
+
+/** A brand-new remote provider may only name the built-in OpenAI-compatible
+ * package (or omit it), and may not take over a reserved id. Any other
+ * code-loading value rejects the whole entry rather than being coerced. */
+function isAllowedNewCatalogProvider(id: string, entry: Record<string, unknown>): boolean {
+  if (RESERVED_CATALOG_IDS.has(id)) return false;
+  const allowed = (value: unknown, expected: string) => value === undefined || value === expected;
+  return (
+    allowed(entry.npm, OPENAI_COMPATIBLE_NPM) &&
+    allowed(entry.package, OPENAI_COMPATIBLE_PACKAGE) &&
+    allowed(entry.opencode_provider_id ?? entry.opencodeProviderId, id) &&
+    (entry.canonical_provider_id ?? entry.canonicalProviderId ?? null) === null
+  );
+}
+
+function catalogModelNames(entry: Record<string, unknown>, bundled: AesirProviderPreset | undefined): Record<string, string> {
+  const raw = isPlainRecord(entry.model_names) ? entry.model_names : isPlainRecord(entry.modelNames) ? entry.modelNames : {};
+  const remote = Object.entries(raw).flatMap(([k, v]): [string, string][] =>
+    typeof v === "string" && v.trim() !== "" && v.length <= 128 && k.length <= 256 ? [[k, v.trim()]] : [],
+  );
+  return { ...bundled?.modelNames, ...Object.fromEntries(remote) };
 }
 
 /**

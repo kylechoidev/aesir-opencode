@@ -129,19 +129,13 @@ export function formatAesirReadyLine(url: string) {
  * authorized initial navigation can mint the HttpOnly session cookie.
  * Launcher mode never uses this (the launcher navigates with headers and
  * the cookie is minted from those instead — no credential in any URL).
+ * This is the ONLY query credential the Aesir router honours, and only on
+ * the document load; `/aesir/*` API paths refuse both `?token=` and the
+ * stock `?auth_token=` spelling (AUTH-02, R3 P1).
  */
 export function aesirBootstrapUrl(url: string, token: string): string {
   const separator = url.includes("?") ? "&" : "?"
   return `${url}${separator}token=${encodeURIComponent(token)}`
-}
-
-/**
- * Local-auth cookie bootstrap for standalone mode: returns the base64
- * `opencode:<token>` credential the stock `?auth_token=` path accepts, for
- * hosts that prefer the stock spelling over `?token=`.
- */
-export function aesirLocalAuthToken(token: string): string {
-  return Buffer.from(`opencode:${token}`, "utf8").toString("base64")
 }
 
 export function browserCommand(url: string, platform: NodeJS.Platform = process.platform): { command: string; args: string[] } {
