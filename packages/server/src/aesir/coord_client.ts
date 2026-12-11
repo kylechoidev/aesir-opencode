@@ -103,6 +103,71 @@ function idempotencyKeyFor(prefix: string, parts: string[]): string {
   return sha256Hex([prefix, ...parts].join("|"))
 }
 
+function strField(rec: Record<string, unknown>, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const v = rec[key]
+    if (typeof v === "string" && v.trim() !== "") return v
+  }
+  return undefined
+}
+
+/**
+ * Normalise a real-coordinator `_packet` claim payload (api.py `_packet`):
+ * top-level `{binary, binary_id, unit, va, toolchain_id, claim:{claim_id,...},
+ * unit_facts:{size,...}, pack:{version, dir, files:{"asm.txt":"...",...}},
+ * source_path}`. Wire `pack.files` is an object map — preserved verbatim
+ * here (staging handles both shapes); `binary`/`unit` are backfilled from
+ * `binary_id`/`addr`-style spellings and the request when absent.
+ */
+export function normalizeClaimResponse(
+  payload: Record<string, unknown>,
+  request?: Record<string, unknown>,
+): CoordClaimResponse {
+  const rec = payload ?? {}
+  const claimRec = (rec.claim && typeof rec.claim === "object" ? rec.claim : {}) as Record<string, unknown>
+  const facts = (rec.unit_facts && typeof rec.unit_facts === "object" ? rec.unit_facts : null) as
+    | (Record<string, unknown> & { size?: number })
+    | null
+  const binary =
+    strField(rec, "binary", "binary_id") ??
+    strField(claimRec, "binary", "binary_id") ??
+    strField(facts ?? {}, "binary", "binary_id") ??
+    (typeof request?.binary === "string" ? request.binary : undefined) ??
+    ""
+  const unit =
+    strField(rec, "unit", "addr", "va") ??
+    strField(claimRec, "unit", "addr", "va") ??
+    strField(facts ?? {}, "addr", "unit", "va") ??
+    (typeof request?.unit === "string" ? request.unit : undefined) ??
+    ""
+  const out: CoordClaimResponse = {
+    ...(rec as CoordClaimResponse),
+    binary,
+    binary_id: strField(rec, "binary_id") ?? binary,
+    unit,
+    addr: strField(rec, "addr") ?? unit,
+    claim: {
+      ...claimRec,
+      binary: strField(claimRec, "binary", "binary_id") ?? binary,
+      binary_id: strField(claimRec, "binary_id") ?? binary,
+      unit: strField(claimRec, "unit", "addr", "va") ?? unit,
+    },
+  }
+  if (facts && typeof facts.size === "number" && typeof out.size !== "number") {
+    out.size = facts.size as number
+  }
+  if (!out.source_path && typeof rec.source_path === "string") out.source_path = rec.source_path
+  const pack = rec.pack as Record<string, unknown> | undefined
+  if (pack && typeof pack === "object" && !Array.isArray(pack)) {
+    const outPack: Record<string, unknown> = { ...pack }
+    if (typeof rec.source_path === "string" && typeof outPack.source_path !== "string") {
+      outPack.source_path = rec.source_path
+    }
+    out.pack = outPack as CoordClaimResponse["pack"]
+  }
+  return out
+}
+
 export interface CoordClientOptions {
   baseUrl?: string
   /** Coordinator `ak_…` bearer key. Omit for unauthenticated endpoints. */
@@ -348,7 +413,40 @@ export class CoordClient {
       auth: true,
       signal: options.signal,
     })
-    return Array.isArray(payload.bands) ? payload.bands : []
+    const bands = Array.isArray(payload.bands) ? payload.bands : []
+    // Real coordinator (`api.py tool_list_bands`) sends `binary_id`, NOT
+    // `binary`. Normalise so every consumer (pickOpenBand, UI) sees `binary`
+    // while preserving the wire spelling + band metrics.
+    return bands.map((b) => {
+      const rec = (b ?? {}) as Record<string, unknown>
+      const binary =
+        (typeof rec.binary === "string" && rec.binary) ||
+        (typeof rec.binary_id === "string" && rec.binary_id) ||
+        ""
+      return {
+        ...b,
+        binary,
+        binary_id:
+          typeof rec.binary_id === "string" && rec.binary_id
+            ? rec.binary_id
+            : binary || undefined,
+        size_band:
+          typeof rec.size_band === "string"
+            ? rec.size_band
+            : typeof rec.band === "string"
+              ? rec.band
+              : b?.size_band,
+        toolchain_id:
+          typeof rec.toolchain_id === "string"
+            ? rec.toolchain_id
+            : typeof rec.toolchain === "string"
+              ? rec.toolchain
+              : b?.toolchain_id,
+        open_funcs: typeof rec.open_funcs === "number" ? rec.open_funcs : b?.open_funcs,
+        open_bytes: typeof rec.open_bytes === "number" ? rec.open_bytes : b?.open_bytes,
+        unlocked: typeof rec.unlocked === "boolean" ? rec.unlocked : b?.unlocked,
+      } as CoordBand
+    })
   }
 
   /** `POST /api/v1/list_units` -- candidate units; never rate-limited. */
@@ -363,7 +461,44 @@ export class CoordClient {
       auth: true,
       signal,
     })
-    return Array.isArray(payload.units) ? payload.units : []
+    const units = Array.isArray(payload.units) ? payload.units : []
+    // Real coordinator (`api.py list_units`): each entry is
+    // `{binary, addr, rva, size, state, toolchain_id}` — the address lives in
+    // `addr`, not `unit`/`id`. Normalise `unit`/`binary` (+ preserve wire fields).
+    return units.map((u) => {
+      const rec = (u ?? {}) as Record<string, unknown>
+      const binary =
+        (typeof rec.binary === "string" && rec.binary) ||
+        (typeof rec.binary_id === "string" && rec.binary_id) ||
+        body.binary ||
+        undefined
+      const unit =
+        (typeof rec.unit === "string" && rec.unit) ||
+        (typeof rec.addr === "string" && rec.addr) ||
+        (typeof rec.va === "string" && rec.va) ||
+        (typeof rec.id === "string" && rec.id) ||
+        undefined
+      return {
+        ...u,
+        binary,
+        binary_id:
+          typeof rec.binary_id === "string" && rec.binary_id
+            ? rec.binary_id
+            : typeof rec.binary === "string" && rec.binary
+              ? rec.binary
+              : binary,
+        unit,
+        addr: typeof rec.addr === "string" ? rec.addr : unit,
+        size: typeof rec.size === "number" ? rec.size : u?.size,
+        state: typeof rec.state === "string" ? rec.state : u?.state,
+        toolchain_id:
+          typeof rec.toolchain_id === "string"
+            ? rec.toolchain_id
+            : typeof rec.toolchain === "string"
+              ? rec.toolchain
+              : u?.toolchain_id,
+      } as CoordUnit
+    })
   }
 
   /**
@@ -378,12 +513,22 @@ export class CoordClient {
     if (request.excludeUnits !== undefined && body.exclude_units === undefined) body.exclude_units = request.excludeUnits
     delete body.sizeBand
     delete body.excludeUnits
-    return this.request("POST", "/api/v1/claim", body, {
+    return this.claimNormalized(body, signal, timeoutMs, idempotencyKey)
+  }
+
+  private async claimNormalized(
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+    timeoutMs?: number,
+    idempotencyKey?: string,
+  ): Promise<CoordClaimResponse> {
+    const payload = await this.request<Record<string, unknown>>("POST", "/api/v1/claim", body, {
       auth: true,
       signal,
       timeoutMs,
       idempotencyKey: idempotencyKey ?? randomUUID(),
     })
+    return normalizeClaimResponse(payload, body)
   }
 
   /** `POST /api/v1/attempt` -- report checker progress for a claimed unit. */

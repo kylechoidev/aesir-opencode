@@ -222,6 +222,26 @@ const els = {
   startStop: $("start-stop"),
   poolBadge: $("pool-badge"),
   startHint: $("start-hint"),
+  liveStatus: $("live-status"),
+  liveStatusText: $("live-status-text"),
+  liveElapsed: $("live-elapsed"),
+  graphLiveStatus: $("graph-live-status"),
+  graphLiveText: $("graph-live-text"),
+  graphLiveElapsed: $("graph-live-elapsed"),
+  helperCards: $("helper-cards"),
+  helperEmpty: $("helper-empty"),
+
+  tokenMeter: $("token-meter"),
+  tokenTotal: $("token-total"),
+  tokenBreakdown: $("token-breakdown"),
+  tokenSpeed: $("token-speed"),
+  tokenPhaseNote: $("token-phase-note"),
+  tokenGaugeTrack: $("token-gauge-track"),
+  tokenGaugeFill: $("token-gauge-fill"),
+  tokenCommentary: $("token-commentary"),
+  quipBubble: $("quip-bubble"),
+  quipModel: $("quip-model"),
+  quipText: $("quip-text"),
 
   tileFunctions: $("tile-functions"),
   tileBytes: $("tile-bytes"),
@@ -239,7 +259,7 @@ let graph = null;
 
 /* ------------------------------------------------------------------ state */
 
-const state = {
+const state = globalThis.__aesirTokenMeterState || {
   providers: [],               // normalised rows from /aesir/providers
   running: false,
   phase: "idle",               // running | pausing | paused | idle
@@ -255,7 +275,35 @@ const state = {
   lastFeedMsg: "",
   lastFeedAt: 0,
   pendingStart: false,
+  // Live UI state (status pill, helper cards, graph activity series).
+  sessionAccumMs: 0,           // elapsed banked from earlier run segments
+  sessionStartAt: 0,           // wall-clock start of the current run segment
+  workerSlots: [],             // normalised per-helper cards (position = helper #)
+  workersKnown: false,         // true once a real pool.workers snapshot landed
+  helperSig: "",               // signature to skip needless card re-renders
+  checksTotal: 0,              // pool attempts (compiler checks) this session
+  apiCallsTotal: 0,            // pool api_calls this session
+  stepsTotal: 0,               // extra activity steps reported by progress events
+  // Token meter: session totals, live velocity, decay + quip bubble state.
+  tokensTotal: 0,
+  tokensInput: 0,
+  tokensOutput: 0,
+  tokensReasoning: 0,
+  tokensRate: 0,               // last server-reported tok/s (decays locally)
+  tokensLastAt: 0,             // wall-clock of the last token update
+  tokensLastSeenTotal: 0,      // last total_tokens seen (activity detection)
+  tokenPhase: "",              // latest server phase hint (claiming/thinking/…)
+  tokenMeterSig: "",           // last rendered meter signature (skip no-ops)
+  matchFlashUntil: 0,          // "100% BYTE MATCH!" commentary grace window
+  assistFlashUntil: 0,         // "So close! … assist …" commentary grace window
+  lastMatchCount: 0,
+  lastAssistCount: 0,
+  quip: null,                  // { text, model, at } latest AI quip
+  quipUntil: 0,                // bubble stays prominent until this timestamp
+  quipSig: "",                 // last rendered quip signature
+  quipTimer: 0,
 };
+try { globalThis.__aesirTokenMeterState = state; } catch { /* non-fatal */ }
 
 /* ------------------------------------------------------------- tiny views */
 
@@ -308,12 +356,27 @@ function addActivity(message, kind = "") {
 
   const li = document.createElement("li");
   if (kind) li.className = `kind-${kind}`;
+  const icon = document.createElement("span");
+  icon.className = "act-icon";
+  icon.setAttribute("aria-hidden", "true");
+  icon.textContent =
+    kind === "match" ? "✓" :
+    kind === "assist" ? "◆" :
+    kind === "error" ? "✕" :
+    kind === "quip" ? "💬" :
+    kind === "check" ? "●" :
+    kind === "progress" ? "●" : "ℹ";
+  const body = document.createElement("span");
+  body.className = "act-text";
+  body.textContent = text;
   const when = document.createElement("span");
   when.className = "when";
   when.textContent = clock(now);
-  li.append(document.createTextNode(text), when);
+  li.append(icon, body, when);
   els.activityFeed.prepend(li);
-  while (els.activityFeed.children.length > 30) els.activityFeed.lastElementChild.remove();
+  // Always-visible compact feed: keep only the latest 8 lines on screen
+  // (the raw Technical Log below keeps the full history for debugging).
+  while (els.activityFeed.children.length > 8) els.activityFeed.lastElementChild.remove();
 }
 
 function updateTiles() {
@@ -321,15 +384,649 @@ function updateTiles() {
   if (els.tileBytes) els.tileBytes.textContent = formatBytes(state.counters.bytes);
   if (els.tileAssists) els.tileAssists.textContent = fmtInt(state.counters.assists);
   if (els.tileHelpers) els.tileHelpers.textContent = state.helpers === null ? "—" : fmtInt(state.helpers);
+  updateLiveStatus();
 }
 
 function pushGraph() {
   if (!graph) return;
   try {
-    graph.push({ bytes: state.counters.bytes, functions: state.counters.matches });
+    graph.push({
+      bytes: state.counters.bytes,
+      functions: state.counters.matches,
+      activity: currentActivity(),
+      checks: state.checksTotal,
+      api_calls: state.apiCallsTotal,
+      steps: state.stepsTotal,
+      running: state.running,
+    });
   } catch {
     /* graph is decorative — never break the app */
   }
+}
+
+/* ---------------------------------------------------------- live helpers UI */
+
+/** Elapsed as 02:14 (or 1:02:14 past an hour). */
+function fmtElapsed(ms) {
+  const s = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const mm = String(m).padStart(2, "0");
+  const ss = String(sec).padStart(2, "0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function sessionElapsedMs() {
+  return state.sessionAccumMs + (state.sessionStartAt ? Date.now() - state.sessionStartAt : 0);
+}
+
+function currentActivity() {
+  return (state.checksTotal || 0) + (state.apiCallsTotal || 0) + (state.stepsTotal || 0);
+}
+
+/** best_pct may arrive as 0–1 or 0–100 depending on the hop; show a percent. */
+function fmtPct(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const pct = n <= 1 ? n * 100 : n;
+  return `${Math.round(Math.min(100, pct))}%`;
+}
+
+function emptySlot(num) {
+  return {
+    num,
+    state: "idle",
+    binary: "",
+    unit: "",
+    size: 0,
+    fnName: "",
+    checks: 0,
+    bestPct: 0,
+    since: Date.now(),
+    action: "",
+    actionKind: "",
+    lastEventAt: 0,
+  };
+}
+
+/** Merge a real pool.workers snapshot, preserving per-function timers. */
+function mergeWorkerSlots(workers) {
+  const prev = state.workerSlots;
+  return workers.map((w, idx) => {
+    const before = prev[idx] || emptySlot(idx + 1);
+    const cur = w && w.current && typeof w.current === "object" ? w.current : null;
+    const slotState = String((w && w.state) || before.state || "idle");
+    const binary = cur ? String(cur.binary ?? "") : "";
+    const unit = cur ? String(cur.unit ?? "") : "";
+    const sameTarget = Boolean(unit) && unit === before.unit && binary === before.binary;
+    if (!cur || !unit) {
+      // No active claim: keep the slot shell, drop the finished target.
+      const fresh = before.unit || binary ? Date.now() : before.since || Date.now();
+      return {
+        ...before,
+        num: idx + 1,
+        state: slotState,
+        binary: "",
+        unit: "",
+        size: 0,
+        fnName: "",
+        checks: 0,
+        bestPct: 0,
+        since: fresh,
+        action: slotState === "idle" && before.state === "submitting" ? "" : before.action,
+        actionKind: slotState === "idle" && before.state === "submitting" ? "" : before.actionKind,
+      };
+    }
+    return {
+      ...before,
+      num: idx + 1,
+      state: slotState,
+      binary,
+      unit,
+      size: Number(cur.size) || 0,
+      fnName: String(cur.fn_name ?? ""),
+      checks: Number(cur.attempt) || (sameTarget ? before.checks : 0),
+      bestPct: Number(cur.best_pct) || (sameTarget ? before.bestPct : 0),
+      since: sameTarget && before.since ? before.since : Date.now(),
+      // A live SSE action ("Compiling with VC++ 2005…") beats the generic
+      // state text until the target changes.
+      action: sameTarget ? before.action : "",
+      actionKind: sameTarget ? before.actionKind : "",
+    };
+  });
+}
+
+function ensureWorkerSlots(count) {
+  const wanted = Math.max(1, Math.round(Number(count) || 0) || state.workerSlots.length || 1);
+  while (state.workerSlots.length < wanted) {
+    state.workerSlots.push(emptySlot(state.workerSlots.length + 1));
+  }
+  state.helperSig = "";
+  renderHelperCards();
+}
+
+/** Position-based slot for an SSE worker number (server indexes are 0-based). */
+function slotForWorker(worker, { create = true } = {}) {
+  if (typeof worker !== "number" || !Number.isFinite(worker)) return null;
+  const pos = Math.trunc(worker);
+  if (pos < 0) return null;
+  if (pos >= state.workerSlots.length) {
+    if (!create) return null;
+    while (state.workerSlots.length <= pos) {
+      state.workerSlots.push(emptySlot(state.workerSlots.length + 1));
+    }
+  }
+  return state.workerSlots[pos];
+}
+
+function setSlotAction(slot, action, kind) {
+  if (!slot) return;
+  slot.action = scrub(action);
+  slot.actionKind = kind || "";
+  slot.lastEventAt = Date.now();
+  state.helperSig = "";
+}
+
+function slotTargetText(slot) {
+  if (slot.binary && slot.unit) {
+    const size = slot.size > 0 ? ` · ${fmtInt(slot.size)} B` : "";
+    const fn = slot.fnName && slot.fnName !== slot.unit ? ` (${slot.fnName})` : "";
+    return `${slot.binary} ${slot.unit}${size}${fn}`;
+  }
+  if (slot.unit) return slot.unit;
+  return "";
+}
+
+/** Phase badge + plain-English action for one helper card. */
+function describeSlot(slot) {
+  if (!state.running) {
+    return { phase: "Paused", phaseClass: "phase-paused", action: "Paused — press Start Helping anytime" };
+  }
+  const target = slotTargetText(slot);
+  const recent = slot.lastEventAt && Date.now() - slot.lastEventAt < 30000;
+  if (slot.actionKind === "error" && recent && slot.action) {
+    return { phase: "AI Thinking", phaseClass: "phase-thinking", action: slot.action };
+  }
+  switch (slot.state) {
+    case "picking":
+      return { phase: "Claiming", phaseClass: "phase-claiming", action: "Searching for next open function…" };
+    case "claimed":
+      return {
+        phase: "Claiming",
+        phaseClass: "phase-claiming",
+        action: slot.action || `Claimed ${target || "a function"} — AI is reading the assembly…`,
+      };
+    case "solving": {
+      if (slot.actionKind === "compiling" && recent) {
+        return { phase: "Compiling", phaseClass: "phase-compiling", action: slot.action || "Compiling with VC++ 2005 (nwn2check.py)…" };
+      }
+      if (slot.actionKind === "assist" && recent && slot.action) {
+        return { phase: "Compiling", phaseClass: "phase-compiling", action: slot.action };
+      }
+      if (slot.checks > 0) {
+        return { phase: "Compiling", phaseClass: "phase-compiling", action: "Compiling with VC++ 2005 (nwn2check.py)…" };
+      }
+      return {
+        phase: "AI Thinking",
+        phaseClass: "phase-thinking",
+        action: slot.action || "AI is reading assembly & writing C++…",
+      };
+    }
+    case "submitting":
+      return {
+        phase: "Submitting",
+        phaseClass: "phase-submitting",
+        action: slot.action || "100% match verified — submitting byte-perfect source ✓",
+      };
+    case "releasing":
+      return {
+        phase: "Submitting",
+        phaseClass: "phase-submitting",
+        action: slot.action || "Handing this function back cleanly — picking the next one…",
+      };
+    case "idle":
+    default:
+      return {
+        phase: "Starting",
+        phaseClass: "phase-starting",
+        action: slot.action || "Starting helper — claiming your first function…",
+      };
+  }
+}
+
+function renderHelperCards() {
+  const wrap = els.helperCards;
+  if (!wrap) return;
+  const slots = state.workerSlots;
+  const sig = slots
+    .map((s) => {
+      const d = describeSlot(s);
+      return [s.num, s.state, s.binary, s.unit, s.size, s.checks, s.bestPct, d.phase, d.action, state.running ? 1 : 0].join("|");
+    })
+    .join(";;");
+  if (sig === state.helperSig && wrap.children.length > 0) return;
+  state.helperSig = sig;
+  wrap.replaceChildren();
+
+  if (slots.length === 0) {
+    const empty = document.createElement("div");
+    empty.id = "helper-empty";
+    empty.className = "helper-empty";
+    empty.textContent = state.running
+      ? "Helpers are starting up — your first live helper card appears in a moment…"
+      : "No helpers active right now — press Start Helping above and your live helper cards appear here the instant work begins.";
+    wrap.appendChild(empty);
+    return;
+  }
+
+  for (const slot of slots) {
+    const d = describeSlot(slot);
+    const card = document.createElement("div");
+    card.className = `helper-card ${state.running ? "is-active" : "is-paused"}`;
+    card.dataset.helperIdx = String(slot.num - 1);
+
+    const top = document.createElement("div");
+    top.className = "helper-top";
+    const dot = document.createElement("span");
+    dot.className = "helper-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const name = document.createElement("span");
+    name.className = "helper-name";
+    name.textContent = `Helper ${slot.num}`;
+    const badge = document.createElement("span");
+    badge.className = `phase-badge ${d.phaseClass}`;
+    badge.textContent = d.phase;
+    const timer = document.createElement("span");
+    timer.className = "helper-timer mono";
+    timer.dataset.since = String(slot.since || Date.now());
+    timer.textContent = fmtElapsed(Date.now() - (slot.since || Date.now()));
+    top.append(dot, name, badge, timer);
+
+    const target = document.createElement("div");
+    target.className = "helper-target mono";
+    target.textContent = slotTargetText(slot) || (state.running ? "Searching for next open function…" : "No active function");
+
+    const action = document.createElement("div");
+    action.className = "helper-action";
+    action.textContent = scrub(d.action);
+
+    card.append(top, target, action);
+    const metaParts = [];
+    if (slot.checks > 0) metaParts.push(`Checks: ${fmtInt(slot.checks)}`);
+    const best = fmtPct(slot.bestPct);
+    if (best) metaParts.push(`Best: ${best}`);
+    if (metaParts.length) {
+      const meta = document.createElement("div");
+      meta.className = "helper-meta mono";
+      meta.textContent = metaParts.join(" · ");
+      card.appendChild(meta);
+    }
+    wrap.appendChild(card);
+  }
+}
+
+/** The unmistakable live status pill(s) next to Start/Stop and the graph. */
+function updateLiveStatus() {
+  const pausing = state.phase === "pausing";
+  const runningNow = state.running && !pausing;
+  const n = state.workerSlots.length || (state.running ? parseCount(els.workerCount, 1, 1, 12) : 0);
+  const text = pausing
+    ? "Pausing — handing work back cleanly…"
+    : runningNow
+      ? `Active · ${n} helper${n === 1 ? "" : "s"} working`
+      : "Paused — press Start Helping anytime";
+  const mod = pausing ? "is-pausing" : runningNow ? "is-running" : "is-paused";
+  for (const [box, label, clockEl] of [
+    [els.liveStatus, els.liveStatusText, els.liveElapsed],
+    [els.graphLiveStatus, els.graphLiveText, els.graphLiveElapsed],
+  ]) {
+    if (box) box.className = box === els.graphLiveStatus ? `live-status live-status-sm ${mod}` : `live-status ${mod}`;
+    if (label) label.textContent = text;
+    if (clockEl) {
+      clockEl.hidden = !state.running;
+      clockEl.textContent = fmtElapsed(sessionElapsedMs());
+    }
+  }
+  // The canvas-drawn overlay note (graph.js) covers running && bytes === 0.
+}
+
+/** 1-second ticker: session clock + per-helper timers, no full re-render. */
+function tickLiveClocks() {
+  const elapsed = fmtElapsed(sessionElapsedMs());
+  if (els.liveElapsed) els.liveElapsed.textContent = elapsed;
+  if (els.graphLiveElapsed) els.graphLiveElapsed.textContent = elapsed;
+  if (els.helperCards) {
+    for (const t of els.helperCards.querySelectorAll(".helper-timer")) {
+      const since = Number(t.dataset.since) || Date.now();
+      t.textContent = fmtElapsed(Date.now() - since);
+    }
+  }
+  // Token meter: decay the gauge when tokens stop arriving, and return
+  // from a stale match/assist flash back to velocity commentary.
+  renderTokenMeter();
+}
+
+/** Optimistic instant-alive UI the moment Start Helping is pressed. */
+function beginSessionUI(workers) {
+  state.sessionAccumMs = 0;
+  state.sessionStartAt = Date.now();
+  state.running = true;
+  state.phase = "running";
+  state.checksTotal = 0;
+  state.apiCallsTotal = 0;
+  state.stepsTotal = 0;
+  const count = Math.max(1, Math.round(Number(workers) || 1));
+  state.workerSlots = Array.from({ length: count }, (_, i) => ({
+    ...emptySlot(i + 1),
+    action: "Starting helper — claiming your first function…",
+    actionKind: "starting",
+  }));
+  state.helperSig = "";
+  state.counters = { matches: 0, bytes: 0, assists: 0 };
+  // Fresh session → fresh token meter (optimistic; server totals confirm).
+  state.tokensTotal = 0;
+  state.tokensInput = 0;
+  state.tokensOutput = 0;
+  state.tokensReasoning = 0;
+  state.tokensRate = 0;
+  state.tokensLastAt = 0;
+  state.tokensLastSeenTotal = 0;
+  state.tokenPhase = "";
+  state.tokenMeterSig = "";
+  state.matchFlashUntil = 0;
+  state.assistFlashUntil = 0;
+  state.lastMatchCount = 0;
+  state.lastAssistCount = 0;
+  updateTiles();
+  renderTokenMeter();
+  if (graph) {
+    try { graph.reset(); graph.setRunning(true); } catch { /* decorative */ }
+  }
+  pushGraph();
+  updateLiveStatus();
+  renderHelperCards();
+}
+
+/* ------------------------------------------------------------ token meter */
+
+/** 0 → "0", 1400 → "1.4K", 48200 → "48.2K", 1.2e6 → "1.2M". */
+function fmtTokens(n) {
+  const v = Math.max(0, Number(n) || 0);
+  if (v < 1000) return String(Math.round(v));
+  if (v < 1e6) {
+    const k = v / 1e3;
+    return `${k >= 100 ? Math.round(k) : k.toFixed(1).replace(/\.0$/, "")}K`;
+  }
+  if (v < 1e9) {
+    const m = v / 1e6;
+    return `${m >= 100 ? Math.round(m) : m.toFixed(1).replace(/\.0$/, "")}M`;
+  }
+  const b = v / 1e9;
+  return `${b >= 100 ? Math.round(b) : b.toFixed(1).replace(/\.0$/, "")}B`;
+}
+
+function meterNum(...vals) {
+  for (const v of vals) {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
+  return undefined;
+}
+
+/** Coerce a quip value (string | {text, model, …}) into {text, model} or null. */
+function normaliseQuip(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "string") {
+    const text = scrub(raw).trim();
+    return text ? { text: text.slice(0, 400), model: "" } : null;
+  }
+  if (typeof raw === "object") {
+    const text = scrub(String(pick(raw, ["text", "quip", "content", "message"]) ?? "")).trim();
+    if (!text) return null;
+    const model = scrub(String(pick(raw, ["model", "model_id", "modelId", "author", "source"]) ?? "")).trim();
+    return { text: text.slice(0, 400), model: model.slice(0, 80) };
+  }
+  return null;
+}
+
+function workerPhaseNow() {
+  // Prefer the most active helper phase; fall back to any helper's phase.
+  let fallback = "";
+  for (const slot of state.workerSlots || []) {
+    const d = describeSlot(slot);
+    const key =
+      d.phaseClass === "phase-claiming" ? "claiming" :
+      d.phaseClass === "phase-thinking" ? "thinking" :
+      d.phaseClass === "phase-compiling" ? "compiling" :
+      d.phaseClass === "phase-submitting" ? "match" :
+      d.phaseClass === "phase-starting" ? "claiming" : "";
+    if (!key) continue;
+    if (key === "compiling" || key === "thinking" || key === "match") return key;
+    fallback = key;
+  }
+  return fallback;
+}
+
+/** Smoothly decay the displayed tok/s when no new tokens arrive (>12s). */
+function decayedRate(now) {
+  const rate = Math.max(0, Number(state.tokensRate) || 0);
+  const last = state.tokensLastAt || 0;
+  if (!last || !state.running) return 0;
+  const idleMs = now - last;
+  if (idleMs <= 12000) return rate;
+  const over = (idleMs - 12000) / 1000;
+  return Math.max(0, rate * Math.exp(-over / 6));
+}
+
+function velocityBand(rate) {
+  if (rate >= 120) return "warp";
+  if (rate >= 40) return "fast";
+  if (rate >= 1) return "steady";
+  return "calm";
+}
+
+function phaseLabelNow() {
+  const now = Date.now();
+  if (now < state.assistFlashUntil && state.assistFlashUntil >= state.matchFlashUntil) return "Assist saved";
+  if (now < state.matchFlashUntil) return "Match!";
+  if (now < state.assistFlashUntil) return "Assist saved";
+  const p = state.tokenPhase || workerPhaseNow();
+  if (!state.running) return "Engines idling";
+  if (p === "compiling") return "Compiling…";
+  if (p === "match") return "Match!";
+  if (p === "assist") return "Assist saved";
+  const r = decayedRate(now);
+  if (r >= 1) return "Streaming";
+  if (p === "claiming" || p === "starting") return "Claiming…";
+  if (p === "thinking") return "Thinking…";
+  return "Working";
+}
+
+/** Programmed velocity commentary (baseline caption inside the meter). */
+function pickCommentary(now) {
+  // The most recent flash wins (a fresh assist supersedes an older match).
+  const matchActive = now < state.matchFlashUntil;
+  const assistActive = now < state.assistFlashUntil;
+  if (assistActive && state.assistFlashUntil >= state.matchFlashUntil) {
+    return "So close! Saved a near-miss assist for the community!";
+  }
+  if (matchActive) return "100% BYTE MATCH! Another piece of Neverwinter Nights 2 rebuilt!";
+  if (assistActive) return "So close! Saved a near-miss assist for the community!";
+  if (!state.running) return "Engines idling — press Start Helping whenever you're ready.";
+  const phase = state.tokenPhase || workerPhaseNow();
+  const rate = decayedRate(now);
+  // Compiling is a distinct phase caption — but a strong token stream means
+  // the helper is back to drafting code, so velocity wins when it's flowing.
+  if (phase === "compiling" && rate < 25) return "Testing C++ bytes against the 2005 compiler…";
+  if (rate >= 180) return "Warp speed — tokens are flying off the charts!";
+  if (rate >= 75) return "Tokens are flying! Your AI helper is cooking!";
+  if (rate >= 25) return "Tokens are flowing nicely — drafting VC++ 2005 code!";
+  if (rate >= 1) return "Steady stream — carefully reading x86 disassembly…";
+  if (phase === "thinking") return "Steady stream — carefully reading x86 disassembly…";
+  return "Warming up the arcane engines and claiming a fresh NWN2 function…";
+}
+
+function renderTokenMeter() {
+  if (!els.tokenMeter || !els.tokenTotal) return;
+  const now = Date.now();
+  const rate = decayedRate(now);
+  const band = velocityBand(rate);
+  const commentary = pickCommentary(now);
+  const phaseNote = phaseLabelNow();
+  const breakdownParts = [];
+  if (state.tokensInput > 0) breakdownParts.push(`in ${fmtTokens(state.tokensInput)}`);
+  if (state.tokensOutput > 0) breakdownParts.push(`out ${fmtTokens(state.tokensOutput)}`);
+  if (state.tokensReasoning > 0) breakdownParts.push(`reasoning ${fmtTokens(state.tokensReasoning)}`);
+  const breakdown = breakdownParts.length
+    ? breakdownParts.join(" · ")
+    : "input · output · reasoning appear here live";
+  const totalText = fmtTokens(state.tokensTotal);
+  const speedText = String(Math.round(rate));
+  const gaugePct = Math.min(100, (rate / 250) * 100);
+  const sig = [totalText, speedText, band, commentary, phaseNote, breakdown, state.running ? 1 : 0].join("|");
+  if (sig === state.tokenMeterSig) return;
+  state.tokenMeterSig = sig;
+
+  els.tokenTotal.textContent = totalText;
+  els.tokenTotal.title = `${fmtInt(state.tokensTotal)} tokens this session`;
+  if (els.tokenBreakdown) els.tokenBreakdown.textContent = breakdown;
+  if (els.tokenSpeed) els.tokenSpeed.textContent = speedText;
+  if (els.tokenPhaseNote) els.tokenPhaseNote.textContent = phaseNote;
+  if (els.tokenGaugeFill) els.tokenGaugeFill.style.width = `${gaugePct}%`;
+  if (els.tokenGaugeTrack) els.tokenGaugeTrack.setAttribute("aria-valuenow", String(Math.round(rate)));
+  if (els.tokenCommentary) els.tokenCommentary.textContent = commentary;
+  els.tokenMeter.className = `token-meter vel-${band}`;
+}
+
+function scheduleQuipRender() {
+  renderTokenMeter();
+  const q = state.quip;
+  if (!els.quipBubble || !els.quipText) return;
+  if (!q || !q.text) {
+    els.quipBubble.hidden = true;
+    els.quipModel.textContent = "your AI helper";
+    els.quipText.textContent = "";
+    state.quipSig = "";
+    return;
+  }
+  const sig = `${q.model}|${q.text}`;
+  if (sig !== state.quipSig) {
+    state.quipSig = sig;
+    els.quipModel.textContent = q.model || "your AI helper";
+    els.quipText.textContent = `"${q.text}"`;
+    els.quipBubble.hidden = false;
+    els.quipBubble.classList.remove("quip-pop");
+    void els.quipBubble.offsetWidth;
+    els.quipBubble.classList.add("quip-pop");
+  } else {
+    els.quipBubble.hidden = false;
+  }
+}
+
+/** Show a live AI quip prominently for ~25s (superseded by any newer quip). */
+function showQuip(raw, { appendFeed = false, modelHint = "" } = {}) {
+  const q = normaliseQuip(raw);
+  if (!q) return;
+  const model = (q.model || modelHint || "").slice(0, 80);
+  state.quip = { text: q.text, model, at: Date.now() };
+  state.quipUntil = Date.now() + 25000;
+  if (state.quipTimer) clearTimeout(state.quipTimer);
+  state.quipTimer = setTimeout(() => {
+    state.quipTimer = 0;
+    if (Date.now() >= state.quipUntil) {
+      state.quip = null;
+      state.quipSig = "";
+      if (els.quipBubble) els.quipBubble.hidden = true;
+      renderTokenMeter();
+    }
+  }, 26000);
+  scheduleQuipRender();
+  if (appendFeed) {
+    addActivity(`${model ? `${model}: ` : ""}“${q.text}”`, "quip");
+  }
+}
+
+/**
+ * Ingest token/phase/quip fields from any pool-shaped source (status.pool,
+ * SSE snapshot pool, progress / quip events). Both snake_case wire names and
+ * camelCase spellings are accepted; totals never shrink within a session.
+ */
+function ingestTokens(src, { phaseHint = "" } = {}) {
+  if (!src || typeof src !== "object") return;
+  const now = Date.now();
+
+  const total = meterNum(src.total_tokens, src.totalTokens, src.tokens_total, src.total);
+  const input = meterNum(src.tokens_input, src.tokensInput, src.input_tokens, src.inputTokens, src.tokens_in);
+  const output = meterNum(src.tokens_output, src.tokensOutput, src.output_tokens, src.outputTokens, src.tokens_out);
+  const reasoning = meterNum(
+    src.tokens_reasoning, src.tokensReasoning, src.reasoning_tokens, src.reasoningTokens, src.reasoning,
+  );
+  const rate = meterNum(src.tokens_per_sec, src.tokensPerSec, src.tok_per_sec, src.tokens_per_second);
+
+  let touched = false;
+  if (total !== undefined) {
+    const next = Math.max(state.tokensTotal, total);
+    if (next !== state.tokensTotal || state.tokensLastSeenTotal === 0) touched = true;
+    if (total > state.tokensLastSeenTotal) state.tokensLastAt = now;
+    state.tokensLastSeenTotal = total;
+    state.tokensTotal = next;
+  } else if (input !== undefined || output !== undefined || reasoning !== undefined) {
+    const derived = (input ?? state.tokensInput) + (output ?? state.tokensOutput) + (reasoning ?? state.tokensReasoning);
+    state.tokensTotal = Math.max(state.tokensTotal, derived);
+    touched = true;
+  }
+  if (input !== undefined) { state.tokensInput = Math.max(state.tokensInput, input); touched = true; }
+  if (output !== undefined) { state.tokensOutput = Math.max(state.tokensOutput, output); touched = true; }
+  if (reasoning !== undefined) { state.tokensReasoning = Math.max(state.tokensReasoning, reasoning); touched = true; }
+  if (rate !== undefined) {
+    state.tokensRate = Math.max(0, rate);
+    state.tokensLastAt = now;
+    touched = true;
+  }
+  if (phaseHint) {
+    const ph = String(phaseHint).toLowerCase();
+    state.tokenPhase =
+      ph === "picking" || ph === "claimed" ? "claiming" :
+      ph === "solving" ? "thinking" :
+      ph === "idle" ? "" : ph;
+    // Fresh work supersedes a lingering match/assist flash.
+    if (state.tokenPhase === "thinking" || state.tokenPhase === "compiling") {
+      state.matchFlashUntil = 0;
+      state.assistFlashUntil = 0;
+    }
+  }
+  if (touched || rate !== undefined || phaseHint) renderTokenMeter();
+}
+
+/** Turn raw server progress strings into friendly feed lines + slot facts. */
+function friendlyWorkerProgress(ev, message) {
+  const num = typeof ev.worker === "number" ? ev.worker + 1 : null;
+  const who = num ? `Helper ${num}` : "Helper";
+  const attempt = message.match(/attempt\s+(\d+)\s+on\s+(\S+)/i);
+  if (attempt) {
+    return {
+      text: `${who}: compiling ${attempt[2]} with VC++ 2005 — check ${attempt[1]}`,
+      kind: "check",
+      actionKind: "compiling",
+      action: "Compiling with VC++ 2005 (nwn2check.py)…",
+      unit: attempt[2],
+      checks: Number(attempt[1]) || 0,
+    };
+  }
+  const solving = message.match(/solving\s+(\S+)(?:\s*\(([^)]+)\))?/i);
+  if (solving) {
+    return {
+      text: `${who}: AI is analyzing ${solving[1]}${solving[2] ? ` (${solving[2]})` : ""} — reading assembly, writing C++…`,
+      kind: "progress",
+      actionKind: "thinking",
+      action: "AI is reading assembly & writing C++…",
+      unit: solving[1],
+      binary: solving[2] || "",
+      checks: 0,
+    };
+  }
+  return { text: message, kind: "progress", actionKind: "", action: "", unit: "", checks: 0 };
 }
 
 /* -------------------------------------------------------- community progress */
@@ -1147,16 +1844,71 @@ async function saveKeyFlow() {
 
 function renderPool(pool, identity) {
   const p = pool && typeof pool === "object" ? pool : {};
+  if (p.phase === "pausing" || p.phase === "paused") {
+    state.matchFlashUntil = 0;
+    state.assistFlashUntil = 0;
+  }
   const running = p.running === true || p.phase === "running";
   const phase = String(p.phase ?? (running ? "running" : "paused"));
+  const wasRunning = state.running;
   state.running = running;
   state.phase = running ? "running" : phase === "pausing" ? "pausing" : phase;
+  // Session clock: start on the false→true edge, bank elapsed on true→false.
+  if (running && !wasRunning) {
+    state.sessionStartAt = Date.now();
+  } else if (!running && wasRunning) {
+    if (state.sessionStartAt) state.sessionAccumMs += Date.now() - state.sessionStartAt;
+    state.sessionStartAt = 0;
+  }
 
   if (typeof p.matches === "number") state.counters.matches = p.matches;
   if (typeof p.bytes === "number") state.counters.bytes = p.bytes;
   if (typeof p.assists === "number") state.counters.assists = p.assists;
+  if (typeof p.attempts === "number" && Number.isFinite(p.attempts)) {
+    state.checksTotal = Math.max(state.checksTotal, p.attempts);
+  }
+  if (typeof p.api_calls === "number" && Number.isFinite(p.api_calls)) {
+    state.apiCallsTotal = Math.max(state.apiCallsTotal, p.api_calls);
+  }
+  // Token meter + latest quip (status.pool / SSE snapshot contract).
+  ingestTokens(p);
+  const poolQuip = normaliseQuip(p.latest_quip ?? p.latestQuip ?? null);
+  if (poolQuip && (poolQuip.text !== (state.quip && state.quip.text) || Date.now() > state.quipUntil)) {
+    showQuip(poolQuip, { appendFeed: false, modelHint: poolQuip.model });
+  }
+  // "Just matched / just assisted" flashes for the velocity commentary.
+  if (typeof p.matches === "number") {
+    if (p.matches > state.lastMatchCount) state.matchFlashUntil = Date.now() + 8000;
+    state.lastMatchCount = Math.max(state.lastMatchCount, p.matches);
+  }
+  if (typeof p.assists === "number") {
+    if (p.assists > state.lastAssistCount) state.assistFlashUntil = Date.now() + 8000;
+    state.lastAssistCount = Math.max(state.lastAssistCount, p.assists);
+  }
+  // Live helper cards from the real worker slots when the snapshot has them;
+  // otherwise keep the optimistic/existing cards (never blank out while running).
+  if (Array.isArray(p.workers)) {
+    if (p.workers.length > 0) {
+      state.workerSlots = mergeWorkerSlots(p.workers);
+      state.workersKnown = true;
+    } else if (!running) {
+      state.workerSlots = [];
+      state.workersKnown = false;
+    }
+  }
+  if (running && state.workerSlots.length === 0) {
+    state.workerSlots = Array.from(
+      { length: parseCount(els.workerCount, 1, 1, 12) },
+      (_, i) => emptySlot(i + 1),
+    );
+  }
   updateTiles();
+  renderTokenMeter();
+  renderHelperCards();
   pushGraph();
+  if (graph) {
+    try { graph.setRunning(running && state.phase !== "pausing"); } catch { /* decorative */ }
+  }
 
   // F-04: only adopt server caps when they differ from the inputs' current
   // values AND the user hasn't just typed a new value (activeElement guard
@@ -1274,6 +2026,10 @@ async function startHelping() {
   const pid = provider ? provider.id : els.providerSelect.value;
   const mid = currentModelId();
   const workers = parseCount(els.workerCount, 1, 1, 12);
+  // Instantly alive: cards, pill, graph heartbeat and feed respond to the
+  // click itself — before the server snapshot / first SSE event arrives.
+  beginSessionUI(workers);
+  addActivity("Starting your helpers — claiming your first function…", "progress");
   const maxApiCalls = parseCount(els.capApiCalls, 200, 1, 100000);
   const maxMatches = parseCount(els.capMatches, 50, 1, 100000);
 
@@ -1329,6 +2085,9 @@ async function startHelping() {
     if (!state.running) {
       els.startStop.textContent = "▶ Start Helping";
       els.startStop.className = "btn btn-primary btn-xl";
+      if (graph) { try { graph.setRunning(false); } catch { /* decorative */ } }
+      updateLiveStatus();
+      renderHelperCards();
     }
   }
 }
@@ -1337,6 +2096,8 @@ async function stopHelping() {
   els.startStop.disabled = true;
   els.startStop.textContent = "Stopping…";
   setPill(els.poolBadge, "Pausing…", "warn");
+  state.phase = "pausing";
+  updateLiveStatus();
   try {
     await apiAny(["/aesir/worker/stop"], { method: "POST", body: {}, timeoutMs: 30000 });
     addActivity("Pausing — handing unfinished work back cleanly…", "progress");
@@ -1361,7 +2122,7 @@ function onStartStop() {
 
 const SSE_KINDS = [
   "setup_progress", "setup_done", "pair_code", "pair_done", "status",
-  "info", "tech", "error", "progress", "match", "assist", "account", "snapshot",
+  "info", "tech", "error", "progress", "match", "assist", "account", "snapshot", "quip",
 ];
 
 let eventSource = null;
@@ -1433,14 +2194,19 @@ function routeEvent(ev, eventType = "") {
       break;
     }
     case "status": {
+      ingestTokens(ev);
       const st = String(ev.state ?? "");
       if (st === "running") {
         renderPool({ running: true, phase: "running" }, null);
         if (message) addActivity(message, "progress");
       } else if (st === "pausing") {
         setPill(els.poolBadge, "Pausing…", "warn");
+        state.phase = "pausing";
+        updateLiveStatus();
         if (message) addActivity(message, "progress");
       } else if (st === "paused") {
+        state.matchFlashUntil = 0;
+        state.assistFlashUntil = 0;
         renderPool({ running: false, phase: "paused" }, null);
         if (message) addActivity(message, "progress");
         else addActivity("Paused — press Start Helping whenever you're ready.", "progress");
@@ -1449,11 +2215,22 @@ function routeEvent(ev, eventType = "") {
       break;
     }
     case "match": {
+      ingestTokens(ev, { phaseHint: "match" });
+      state.matchFlashUntil = Date.now() + 10000;
       if (typeof ev.matches === "number") state.counters.matches = ev.matches;
       else state.counters.matches += 1;
       if (typeof ev.bytes_matched === "number") state.counters.bytes = ev.bytes_matched;
       else if (typeof ev.bytes === "number") state.counters.bytes = ev.bytes;
       else if (typeof ev.unit_size === "number") state.counters.bytes += ev.unit_size;
+      const matchSlot = slotForWorker(ev.worker);
+      if (matchSlot) {
+        matchSlot.state = "submitting";
+        matchSlot.bestPct = 100;
+        if (ev.fn_name && !matchSlot.fnName) matchSlot.fnName = String(ev.fn_name);
+        setSlotAction(matchSlot, "100% match verified ✓ — submitting byte-perfect source…", "submitting");
+        renderHelperCards();
+      }
+      if (graph) { try { graph.pulse(1); } catch { /* decorative */ } }
       updateTiles();
       pushGraph();
       addActivity(
@@ -1464,25 +2241,101 @@ function routeEvent(ev, eventType = "") {
       break;
     }
     case "assist": {
+      ingestTokens(ev, { phaseHint: "assist" });
+      state.assistFlashUntil = Date.now() + 10000;
       if (typeof ev.assists === "number") state.counters.assists = ev.assists;
       else state.counters.assists += 1;
+      const assistSlot = slotForWorker(ev.worker);
+      if (assistSlot) {
+        const pct = fmtPct(ev.match_pct ?? ev.matchPct);
+        if (typeof (ev.match_pct ?? ev.matchPct) === "number") {
+          assistSlot.bestPct = Number(ev.match_pct ?? ev.matchPct);
+        }
+        setSlotAction(
+          assistSlot,
+          `Near-miss assist shared${pct ? ` (${pct})` : ""} — another helper can build on it ✓`,
+          "assist",
+        );
+        renderHelperCards();
+      }
       updateTiles();
       addActivity(message || `Near-miss assist shared${ev.fn_name ? ` for ${ev.fn_name}` : ""} — helps other helpers ✓`, "assist");
       logTech("info", message || `Assist: ${ev.fn_name || ""}`);
       break;
     }
     case "progress": {
-      if (message) addActivity(message, "progress");
+      // Live helper activity: update the matching card, pulse the graph's
+      // teal series, and show a friendly feed line (raw text stays in the log).
+      ingestTokens(ev, { phaseHint: String(ev.phase ?? "") });
+      if (typeof ev.attempts === "number" && Number.isFinite(ev.attempts)) {
+        state.checksTotal = Math.max(state.checksTotal, ev.attempts);
+      }
+      if (typeof ev.api_calls === "number" && Number.isFinite(ev.api_calls)) {
+        state.apiCallsTotal = Math.max(state.apiCallsTotal, ev.api_calls);
+      }
+      if (typeof ev.steps === "number" && Number.isFinite(ev.steps)) {
+        state.stepsTotal = Math.max(state.stepsTotal, ev.steps);
+      }
+      const friendly = friendlyWorkerProgress(ev, message);
+      const slot = slotForWorker(ev.worker);
+      if (slot) {
+        if (friendly.unit && friendly.unit !== slot.unit) {
+          slot.unit = friendly.unit;
+          slot.binary = friendly.binary || slot.binary;
+          slot.since = Date.now();
+          slot.checks = 0;
+          slot.bestPct = 0;
+        } else if (friendly.binary && !slot.binary) {
+          slot.binary = friendly.binary;
+        }
+        if (friendly.checks > 0) slot.checks = Math.max(slot.checks, friendly.checks);
+        if (friendly.actionKind === "compiling") slot.state = "solving";
+        if (friendly.action) setSlotAction(slot, friendly.action, friendly.actionKind);
+        if (friendly.actionKind === "compiling") {
+          state.tokenPhase = "compiling";
+          state.matchFlashUntil = 0;
+          state.assistFlashUntil = 0;
+        } else if (friendly.actionKind === "thinking") {
+          state.tokenPhase = "thinking";
+          state.matchFlashUntil = 0;
+          state.assistFlashUntil = 0;
+        }
+        renderHelperCards();
+      }
+      if (graph) { try { graph.pulse(friendly.kind === "check" ? 0.85 : 0.5); } catch { /* decorative */ } }
+      pushGraph();
+      if (message) addActivity(friendly.text, friendly.kind);
       logTech("info", message);
       void ts;
       break;
     }
+    case "quip": {
+      // Live AI speech bubble: meter card + distinct activity-feed styling.
+      ingestTokens(ev);
+      const modelHint = scrub(String(ev.model ?? ev.model_id ?? ev.modelId ?? "")).trim();
+      showQuip(ev.quip ?? ev.text ?? ev.content ?? ev.message ?? ev, { appendFeed: true, modelHint });
+      if (message) logTech("info", `AI quip: ${scrub(message)}`);
+      break;
+    }
     case "info": {
+      const ready = message.match(/worker\s+(\d+)\s+ready/i);
+      const infoSlot = ready ? slotForWorker(Number(ready[1])) : slotForWorker(ev.worker);
+      if (infoSlot && ready) {
+        if (infoSlot.state === "idle") {
+          setSlotAction(infoSlot, "Helper ready — searching for next open function…", "starting");
+          renderHelperCards();
+        }
+      }
       if (message) addActivity(message, "");
       logTech("info", message);
       break;
     }
     case "error": {
+      const errSlot = slotForWorker(ev.worker, { create: false });
+      if (errSlot && message) {
+        setSlotAction(errSlot, `Hit a snag: ${message.slice(0, 120)}`, "error");
+        renderHelperCards();
+      }
       if (message) addActivity(message, "error");
       logTech("error", message);
       break;
@@ -1500,6 +2353,7 @@ function routeEvent(ev, eventType = "") {
     }
     case "snapshot": {
       const st = ev.status && typeof ev.status === "object" ? ev.status : ev;
+      ingestTokens(st && st.pool && typeof st.pool === "object" ? st.pool : st);
       renderSnapshot(st);
       logTech("info", "Live snapshot received");
       break;
@@ -1679,6 +2533,7 @@ async function init() {
 
   wireEvents();
   updateTiles();
+  renderTokenMeter();
   setPill(els.gameBadge, "Checking…", "");
   setPill(els.kitBadge, "Not checked yet", "");
 
@@ -1698,8 +2553,14 @@ async function init() {
 
   connectSSE();
   setInterval(() => { loadProgress().catch(() => {}); }, 30000);
-  // Keep the graph's time axis moving while helping (flat lines extend).
-  setInterval(() => { if (state.running) pushGraph(); }, 5000);
+  updateLiveStatus();
+  renderHelperCards();
+  // Every second while helping: session clock, per-helper timers, and a
+  // fresh graph point so time visibly advances (never a dead flat line).
+  setInterval(() => {
+    tickLiveClocks();
+    if (state.running) pushGraph();
+  }, 1000);
 }
 
 init().catch((e) => {

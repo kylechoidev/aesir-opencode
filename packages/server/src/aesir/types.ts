@@ -270,12 +270,47 @@ export interface WorkerCurrentClaim {
   best_pct: number
 }
 
+/** Live activity phase surfaced to the UI (never a flat line). */
+export type WorkerPhase =
+  | "starting"
+  | "claiming"
+  | "thinking"
+  | "compiling"
+  | "submitting"
+  | "idle"
+  | "paused"
+
+/** One funny model quip surfaced on the dashboard (chat text only, never code). */
+export interface AesirQuip {
+  worker: number
+  model: string
+  text: string
+  ts: number
+}
+
 export interface WorkerSlot {
   index: number
   agent_id: string
   state: WorkerSlotState
   current: WorkerCurrentClaim | null
   session_id: string | null
+  // -- Rich real-time activity telemetry (additive; UI reads these live) --
+  phase?: WorkerPhase
+  binary?: string | null
+  unit?: string | null
+  unit_size?: number | null
+  current_action?: string | null
+  started_at?: number | null
+  steps?: number
+  checks?: number
+  best_pct?: number
+  /** Most recent `[QUIP]` from this worker's model (null until the first). */
+  last_quip?: AesirQuip | null
+  tokens_input?: number
+  tokens_output?: number
+  tokens_reasoning?: number
+  total_tokens?: number
+  tokens_per_sec?: number
 }
 
 export type PoolPhase = "pausing" | "running" | "paused"
@@ -295,6 +330,14 @@ export interface WorkerPoolState {
   api_calls: number
   attempts: number
   caps: PoolCaps
+  // -- Real-time token meter (additive; aggregated across all workers) --
+  tokens_input?: number
+  tokens_output?: number
+  tokens_reasoning?: number
+  total_tokens?: number
+  tokens_per_sec?: number
+  /** Most recent quip from any worker (null until the first). */
+  latest_quip?: AesirQuip | null
 }
 
 // ---------------------------------------------------------------------------
@@ -316,17 +359,24 @@ export interface CoordProgress {
 
 export interface CoordBand {
   binary: string
+  /** Real coordinator wire spelling (`tool_list_bands`); normalised to `binary`. */
+  binary_id?: string
+  toolchain_id?: string
   size_band?: string
   band?: string
   open_funcs?: number
+  open_bytes?: number
   unlocked?: boolean
   [key: string]: unknown
 }
 
 export interface CoordUnit {
   unit?: string
+  addr?: string
+  va?: string
   id?: string
   binary?: string
+  binary_id?: string
   size?: number
   fn_name?: string
   failed_attempts?: number
@@ -336,9 +386,13 @@ export interface CoordUnit {
 }
 
 export interface CoordClaim {
+  claim_id?: string | number
   agent_id?: string
   binary?: string
+  binary_id?: string
   unit?: string
+  addr?: string
+  va?: string
   model?: string
   resumed?: boolean
   [key: string]: unknown
@@ -379,6 +433,12 @@ export interface ClaimPackFile {
 
 export interface ClaimPack {
   dir?: string
+  version?: string
+  /**
+   * Real coordinator `_packet` sends an object map
+   * (`{"asm.txt": "...", "pack.h": "...", "types.h": "..."}`); older/other
+   * shapes use an array of `{path, content}`. Both must stage.
+   */
   files?: ClaimPackFile[] | Record<string, string>
   source_path?: string
   [key: string]: unknown
@@ -389,7 +449,14 @@ export interface CoordClaimResponse {
   pack?: ClaimPack
   resumed?: boolean
   binary?: string
+  binary_id?: string
   unit?: string
+  addr?: string
+  va?: string
+  rva?: string | null
+  toolchain_id?: string
+  unit_facts?: Record<string, unknown> & { size?: number; addr?: string; binary?: string }
+  source_path?: string
   [key: string]: unknown
 }
 
@@ -603,6 +670,38 @@ export type AesirEvent =
       attempt?: number
       api_calls?: number
       attempts?: number
+      phase?: WorkerPhase | string
+      binary?: string
+      unit?: string
+      unit_size?: number
+      current_action?: string
+      steps?: number
+      checks?: number
+      best_pct?: number
+      matches?: number
+      bytes_matched?: number
+      assists?: number
+      tokens_input?: number
+      tokens_output?: number
+      tokens_reasoning?: number
+      total_tokens?: number
+      tokens_per_sec?: number
+      latest_quip?: AesirQuip | null
+    }
+  | {
+      id: string
+      ts: number
+      kind: "quip"
+      worker?: number
+      model?: string
+      text: string
+      message?: string
+      tokens_input?: number
+      tokens_output?: number
+      tokens_reasoning?: number
+      total_tokens?: number
+      tokens_per_sec?: number
+      latest_quip?: AesirQuip | null
     }
   | {
       id: string

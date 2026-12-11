@@ -36,7 +36,7 @@
 import { spawn } from "node:child_process"
 import { createHash, timingSafeEqual as nodeTimingSafeEqual } from "node:crypto"
 import { EventEmitter } from "node:events"
-import { readFile, realpath, stat } from "node:fs/promises"
+import { mkdir, readFile, realpath, stat } from "node:fs/promises"
 import { hostname } from "node:os"
 import { dirname, extname, join, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -44,9 +44,15 @@ import { Hono } from "hono"
 import { streamSSE } from "hono/streaming"
 import type { Context, MiddlewareHandler } from "hono"
 import { deriveWorkerAgentId } from "./agent_id"
-import { AesirConfigStore, type AesirConfig } from "./config"
+import { AesirConfigStore, resolveAesirDataDir, type AesirConfig } from "./config"
 import { CoordClient, CoordError, type CoordClientOptions } from "./coord_client"
-import { autoDetectGameFolder, detectGogFolders, verifyGameFolder, type VerifyResult as GogVerifyResult } from "./gog_detect"
+import {
+  autoDetectGameFolder,
+  detectGogFolders,
+  stageGameBinaries,
+  verifyGameFolder,
+  type VerifyResult as GogVerifyResult,
+} from "./gog_detect"
 import { ensureKit, ensureToolchain, resolvePythonCommand, type ProgressInfo } from "./kit_setup"
 import { PairingManager, type PairingState } from "./pairing"
 import {
@@ -58,6 +64,7 @@ import {
 } from "./providers"
 import type {
   AesirEvent,
+  AesirQuip,
   AesirStatus,
   GogVerificationResult,
   PairingStateInfo,
@@ -229,6 +236,12 @@ function emptyPoolState(caps?: { max_api_calls_session: number; max_matches_sess
     attempts: 0,
     // F-04: single defaults shared with config.ts / hybrid_pool.ts / app.js.
     caps: caps ?? { max_api_calls_session: 200, max_matches_session: 50 },
+    tokens_input: 0,
+    tokens_output: 0,
+    tokens_reasoning: 0,
+    total_tokens: 0,
+    tokens_per_sec: 0,
+    latest_quip: null,
   }
 }
 
@@ -245,7 +258,22 @@ export function createStubPool(): WorkerPoolLike {
           workerIndex: i,
           hostName: hostname(),
         })
-        workers.push({ index: i, agent_id: derived.agentId, state: "idle", current: null, session_id: null })
+        workers.push({
+          index: i,
+          agent_id: derived.agentId,
+          state: "idle",
+          current: null,
+          session_id: null,
+          phase: "idle",
+          binary: null,
+          unit: null,
+          unit_size: null,
+          current_action: null,
+          started_at: null,
+          steps: 0,
+          checks: 0,
+          best_pct: 0,
+        })
       }
       state = {
         running: true,
@@ -257,6 +285,12 @@ export function createStubPool(): WorkerPoolLike {
         api_calls: 0,
         attempts: 0,
         caps: { max_api_calls_session: opts.maxApiCallsSession, max_matches_session: opts.maxMatchesSession },
+        tokens_input: 0,
+        tokens_output: 0,
+        tokens_reasoning: 0,
+        total_tokens: 0,
+        tokens_per_sec: 0,
+        latest_quip: null,
       }
       return state
     },
@@ -350,7 +384,45 @@ export type AesirEventInput =
   | { kind: "pair_done"; gen: number; ok: boolean; message?: string; status_data?: unknown }
   | { kind: "status"; state: "running" | "pausing" | "paused"; message: string }
   | { kind: "info" | "tech" | "error"; message: string; worker?: number }
-  | { kind: "progress"; message: string; worker?: number; attempt?: number; api_calls?: number; attempts?: number }
+  | {
+      kind: "progress"
+      message: string
+      worker?: number
+      attempt?: number
+      api_calls?: number
+      apiCalls?: number
+      attempts?: number
+      phase?: string
+      binary?: string
+      unit?: string
+      unit_size?: number
+      current_action?: string
+      steps?: number
+      checks?: number
+      best_pct?: number
+      matches?: number
+      bytes_matched?: number
+      assists?: number
+      tokens_input?: number
+      tokens_output?: number
+      tokens_reasoning?: number
+      total_tokens?: number
+      tokens_per_sec?: number
+      latest_quip?: AesirQuip | null
+    }
+  | {
+      kind: "quip"
+      message?: string
+      text: string
+      worker?: number
+      model?: string
+      tokens_input?: number
+      tokens_output?: number
+      tokens_reasoning?: number
+      total_tokens?: number
+      tokens_per_sec?: number
+      latest_quip?: AesirQuip | null
+    }
   | {
       kind: "match"
       message: string
@@ -379,14 +451,45 @@ export class AesirEventHub {
     return `evt_${this.seq.toString(36)}${Date.now().toString(36)}`
   }
 
+  /** Scrub a quip record (text + model) before it reaches the DOM/SSE. */
+  private safeQuip(quip: AesirQuip | null | undefined): AesirQuip | null {
+    if (!quip) return null
+    return {
+      worker: typeof quip.worker === "number" && Number.isFinite(quip.worker) ? quip.worker : 0,
+      model: scrub(String(quip.model ?? "")),
+      text: scrub(String(quip.text ?? "")).slice(0, 140),
+      ts: typeof quip.ts === "number" && Number.isFinite(quip.ts) ? quip.ts : Date.now(),
+    }
+  }
+
   publish(input: AesirEventInput): AesirEvent {
-    // SECRET-04: scrub centrally, whatever the producer handed us.
+    // SECRET-04: scrub centrally, whatever the producer handed us. Live
+    // progress text fields are scrubbed too (binary/unit/action strings).
+    const safeProgress = (p: Extract<AesirEventInput, { kind: "progress" }>): AesirEventInput => ({
+      ...p,
+      message: scrub(p.message),
+      ...(p.current_action ? { current_action: scrub(p.current_action) } : {}),
+      ...(p.binary ? { binary: scrub(p.binary) } : {}),
+      ...(p.unit ? { unit: scrub(p.unit) } : {}),
+      ...(p.latest_quip !== undefined ? { latest_quip: this.safeQuip(p.latest_quip) } : {}),
+    })
+    const safeQuipEvent = (p: Extract<AesirEventInput, { kind: "quip" }>): AesirEventInput => ({
+      ...p,
+      text: scrub(p.text).slice(0, 140),
+      ...(p.message ? { message: scrub(p.message).slice(0, 140) } : {}),
+      ...(p.model ? { model: scrub(p.model) } : {}),
+      ...(p.latest_quip !== undefined ? { latest_quip: this.safeQuip(p.latest_quip) } : {}),
+    })
     const safeInput: AesirEventInput =
       input.kind === "account"
         ? { ...input, message: scrub(input.message), status_data: sanitizeAccountStatus(input.status_data) }
         : input.kind === "info" || input.kind === "tech" || input.kind === "error"
           ? { ...input, message: scrub(input.message) }
-          : input
+          : input.kind === "progress"
+            ? safeProgress(input as Extract<AesirEventInput, { kind: "progress" }>)
+            : input.kind === "quip"
+              ? safeQuipEvent(input as Extract<AesirEventInput, { kind: "quip" }>)
+              : input
     const event = { ...safeInput, id: this.nextId(), ts: Date.now() } as AesirEvent
     this.ring.push(event)
     if (this.ring.length > RING_BUFFER_SIZE) this.ring.shift()
@@ -510,8 +613,80 @@ function defaultUiDir(): string {
   }
 }
 
-function defaultWorkspace(): string {
-  return process.env.AESIR_WORKSPACE ?? process.cwd()
+/**
+ * Default workspace: `$AESIR_WORKSPACE`, else `<dataDir>/workspace`.
+ * NEVER `process.cwd()` (polluted `C:\AesirContributor` on the live rig).
+ * `dataDir` defaults to the resolved Aesir data dir
+ * (%LOCALAPPDATA%\AesirContributor on Windows / ~/.local/share/... on Linux),
+ * or the controller's configured data dir.
+ */
+export function defaultWorkspace(dataDir?: string): string {
+  const envWs = process.env.AESIR_WORKSPACE?.trim()
+  if (envWs) return resolve(envWs)
+  const base = dataDir?.trim() ? resolve(dataDir) : resolveAesirDataDir()
+  return join(base, "workspace")
+}
+
+function exeDir(): string {
+  return dirname(process.execPath)
+}
+
+function appDir(): string {
+  const env = process.env.AESIR_APP_DIR?.trim()
+  return env ? resolve(env) : exeDir()
+}
+
+export interface DiskSetupProbe {
+  kitReady: boolean
+  toolchainReady: boolean
+  checkerReady: boolean
+  kitVersion: string | null
+  pythonDisplay: string | null
+}
+
+/**
+ * Probe an already-installed workspace so returning users see green badges
+ * without redoing setup: `kit_manifest.json` + `scripts/nwn2check.py` and
+ * `.tools/msvc8/vc80sp1/cl.exe` (or the checker) on disk.
+ */
+export async function probeDiskSetup(workspace: string): Promise<DiskSetupProbe> {
+  const ws = resolve(workspace)
+  const isFile = async (p: string): Promise<boolean> => {
+    try {
+      return (await stat(p)).isFile()
+    } catch {
+      return false
+    }
+  }
+  const [manifestExists, checkerExists, clExists] = await Promise.all([
+    isFile(join(ws, "kit_manifest.json")),
+    isFile(join(ws, "scripts", "nwn2check.py")),
+    isFile(join(ws, ".tools", "msvc8", "vc80sp1", "cl.exe")),
+  ])
+  let kitVersion: string | null = null
+  if (manifestExists) {
+    try {
+      const parsed = JSON.parse(await readFile(join(ws, "kit_manifest.json"), "utf8")) as Record<string, unknown>
+      const v = parsed.kit_version ?? parsed.kitVersion
+      kitVersion = typeof v === "string" && v ? v : null
+    } catch {
+      /* unreadable manifest: version unknown, readiness still counted */
+    }
+  }
+  let pythonDisplay: string | null = null
+  try {
+    const cmd = resolvePythonCommand({ appDir: appDir(), exeDir: exeDir(), cwd: ws })
+    pythonDisplay = cmd?.display ?? null
+  } catch {
+    pythonDisplay = null
+  }
+  return {
+    kitReady: manifestExists && checkerExists,
+    toolchainReady: clExists || checkerExists,
+    checkerReady: checkerExists,
+    kitVersion,
+    pythonDisplay,
+  }
 }
 
 function toGogResult(result: GogVerifyResult): GogVerificationResult {
@@ -588,7 +763,7 @@ export class AesirController {
   constructor(options: AesirControllerOptions = {}) {
     this.opts = options
     this.version = options.version ?? AESIR_VERSION
-    this.workspace = options.workspace ?? defaultWorkspace()
+    this.workspace = options.workspace ?? defaultWorkspace(options.dataDir ?? options.configStore?.dir)
     this.uiDir = options.uiDir ?? defaultUiDir()
     this.onShutdown = options.onShutdown
     this.configStore = options.configStore ?? new AesirConfigStore({ dir: options.dataDir })
@@ -603,6 +778,55 @@ export class AesirController {
         fetchImpl: options.coordFetch,
       } as CoordClientOptions)
     }
+    // Returning-user fast path: if a previous install already staged the
+    // kit/toolchain in this workspace, surface green badges immediately
+    // (async probe; getStatus also re-probes while idle — see below).
+    void this.refreshDiskSetup().catch(() => undefined)
+  }
+
+  /**
+   * Probe `<workspace>/kit_manifest.json` + cl.exe/nwn2check.py (and the
+   * configured `gameDir`) on disk. When ready, flips the setup runtime to
+   * `done` so the UI shows green and Start Helping is clickable without
+   * redoing setup. No-op while a setup run is in flight.
+   */
+  async refreshDiskSetup(): Promise<DiskSetupProbe> {
+    const probe = await probeDiskSetup(this.workspace)
+    if (this.setup.running) return probe
+    if (probe.kitReady || probe.toolchainReady) {
+      let gameOk = this.setup.game?.ok === true
+      if (!gameOk) {
+        try {
+          const cfg = await this.configStore.load()
+          if (cfg.gameDir) {
+            const verified = await verifyGameFolder(cfg.gameDir).catch(() => null)
+            if (verified?.ok) {
+              this.setup.game = verified
+              gameOk = true
+            }
+          }
+        } catch {
+          /* best effort */
+        }
+      }
+      if (gameOk || probe.kitReady) {
+        const already = this.setup.stage === "done" && this.setup.toolchainOk
+        this.setup = {
+          ...this.setup,
+          stage: "done",
+          pct: 100,
+          message: this.setup.message || "Compiler & checker kit ready.",
+          python: probe.pythonDisplay ?? this.setup.python,
+          kitVersion: probe.kitVersion ?? this.setup.kitVersion,
+          toolchainOk: probe.toolchainReady || this.setup.toolchainOk,
+          running: false,
+        }
+        if (!already) {
+          this.hub.publish({ kind: "snapshot", status: this.getStatus() })
+        }
+      }
+    }
+    return probe
   }
 
   get running(): boolean {
@@ -1045,7 +1269,10 @@ export class AesirController {
 
   // -- setup -----------------------------------------------------------------
 
-  getSetupStatus(): { stage: string; pct: number; message: string; ok: boolean; running: boolean; setup: SetupRuntime } {
+  getSetupStatus(): { stage: string; pct: number; message: string; ok: boolean; running: boolean; setup: SetupRuntime; toolchain_ok: boolean; python: string | null; kit_version: string | null; doctor: Record<string, unknown> | null; game: unknown } {
+    // Kick a disk probe for returning users (fire-and-forget; the constructor
+    // already probed once, this covers hosts that mutate the workspace).
+    void this.refreshDiskSetup().catch(() => undefined)
     const s = this.setup
     return {
       stage: s.stage,
@@ -1059,7 +1286,7 @@ export class AesirController {
       toolchain_ok: s.toolchainOk,
       doctor: s.doctor,
       game: s.game ? toGogResult(s.game) : null,
-    } as unknown as { stage: string; pct: number; message: string; ok: boolean; running: boolean; setup: SetupRuntime }
+    } as unknown as { stage: string; pct: number; message: string; ok: boolean; running: boolean; setup: SetupRuntime; toolchain_ok: boolean; python: string | null; kit_version: string | null; doctor: Record<string, unknown> | null; game: unknown }
   }
 
   async runSetup(gameDirInput?: string): Promise<{ started: boolean; already_running?: boolean }> {
@@ -1101,11 +1328,25 @@ export class AesirController {
     try {
       if (this.opts.runSetupFn) {
         await this.opts.runSetupFn(gameDir, onProgress)
+        // Even with an injected setup runner, stage verified binaries when
+        // the user supplied a valid game folder.
+        if (gameDir) {
+          await this.stageVerifiedIntoWorkspace(gameDir, onProgress).catch(() => undefined)
+        }
       } else {
-        const python = resolvePythonCommand({ cwd: this.workspace, appDir: this.workspace })
+        const python = resolvePythonCommand({
+          cwd: this.workspace,
+          appDir: appDir(),
+          exeDir: exeDir(),
+        })
         if (!python) throw new Error("Python 3.10+ was not found on this computer. Install Python and try again.")
         this.setup.python = python.display
         onProgress({ percent: 5, stage: "resolving-python", message: `Using Python: ${python.display}` })
+        // If a valid game folder was chosen, stage its verified binaries
+        // into <workspace>/game_data/bin BEFORE the doctor runs against it.
+        if (gameDir) {
+          await this.stageVerifiedIntoWorkspace(gameDir, onProgress)
+        }
         const manifest = await ensureKit(this.workspace, {
           onProgress,
           client: this.coordClient ?? undefined,
@@ -1118,6 +1359,11 @@ export class AesirController {
         })
         this.setup.doctor = doctor
         this.setup.toolchainOk = doctor?.ok === true
+        // Re-stage after toolchain install as well (idempotent; covers the
+        // case where ensureToolchain expected game_data/bin to exist).
+        if (gameDir) {
+          await this.stageVerifiedIntoWorkspace(gameDir, onProgress).catch(() => undefined)
+        }
       }
       this.setup = { ...this.setup, stage: "done", pct: 100, running: false, toolchainOk: this.setup.toolchainOk || this.setup.doctor?.ok === true, message: "Compiler & checker kit ready." }
       this.hub.publish({ kind: "setup_done", ok: true, stage: "done", message: "Compiler & checker kit ready." })
@@ -1128,6 +1374,28 @@ export class AesirController {
       this.hub.publish({ kind: "error", message: `Setup failed: ${message}` })
     }
     this.hub.publish({ kind: "snapshot", status: this.getStatus() })
+  }
+
+  /**
+   * Verify `gameDir` and stage its verified binaries into
+   * `<workspace>/game_data/bin` (hardlink-first via `stageGameBinaries`).
+   * Best-effort when the folder cannot be verified: records the result and
+   * returns the staged count (0 when nothing was staged).
+   */
+  async stageVerifiedIntoWorkspace(gameDir: string, onProgress?: (info: ProgressInfo) => void): Promise<number> {
+    const verifyFn = this.opts.verifyFn ?? ((f: string) => verifyGameFolder(f))
+    const verified = await verifyFn(gameDir)
+    this.setup.game = verified
+    if (!verified.ok) return 0
+    const destBin = join(this.workspace, "game_data", "bin")
+    await mkdir(destBin, { recursive: true })
+    const staged = await stageGameBinaries(verified, destBin)
+    onProgress?.({
+      percent: 30,
+      stage: "staging-binaries",
+      message: `Staged ${staged} verified game binar${staged === 1 ? "y" : "ies"} into game_data/bin`,
+    })
+    return staged
   }
 
   // -- pairing ---------------------------------------------------------------
@@ -1252,15 +1520,58 @@ export class AesirController {
           case "error":
             this.hub.publish({ kind: event.kind, message, ...(worker !== undefined ? { worker } : {}) })
             break
-          case "progress":
+          case "progress": {
+            const ev = event as unknown as Record<string, unknown>
+            const num = (k: string) => (typeof ev[k] === "number" ? (ev[k] as number) : undefined)
+            const strEv = (k: string) => { const v = ev[k]; return typeof v === "string" && v ? scrub(v) : undefined }
             this.hub.publish({
               kind: "progress",
               message,
               ...(worker !== undefined ? { worker } : {}),
-              ...((event as { attempt?: number }).attempt !== undefined ? { attempt: (event as { attempt?: number }).attempt } : {}),
-              ...((event as { api_calls?: number }).api_calls !== undefined ? { api_calls: (event as { api_calls?: number }).api_calls, apiCalls: (event as { api_calls?: number }).api_calls } : {}),
+              ...(num("attempt") !== undefined ? { attempt: num("attempt") } : {}),
+              ...((num("api_calls") ?? num("apiCalls")) !== undefined ? { api_calls: num("api_calls") ?? num("apiCalls"), apiCalls: num("api_calls") ?? num("apiCalls") } : {}),
+              ...(num("attempts") !== undefined ? { attempts: num("attempts") } : {}),
+              ...(strEv("phase") ? { phase: strEv("phase") } : {}),
+              ...(strEv("binary") ? { binary: strEv("binary") } : {}),
+              ...(strEv("unit") ? { unit: strEv("unit") } : {}),
+              ...(num("unit_size") !== undefined ? { unit_size: num("unit_size") } : {}),
+              ...(strEv("current_action") ? { current_action: strEv("current_action") } : {}),
+              ...(num("steps") !== undefined ? { steps: num("steps") } : {}),
+              ...(num("checks") !== undefined ? { checks: num("checks") } : {}),
+              ...(num("best_pct") !== undefined ? { best_pct: num("best_pct") } : {}),
+              ...(num("matches") !== undefined ? { matches: num("matches") } : {}),
+              ...(num("bytes_matched") !== undefined ? { bytes_matched: num("bytes_matched") } : {}),
+              ...(num("assists") !== undefined ? { assists: num("assists") } : {}),
+              ...(num("tokens_input") !== undefined ? { tokens_input: num("tokens_input") } : {}),
+              ...(num("tokens_output") !== undefined ? { tokens_output: num("tokens_output") } : {}),
+              ...(num("tokens_reasoning") !== undefined ? { tokens_reasoning: num("tokens_reasoning") } : {}),
+              ...(num("total_tokens") !== undefined ? { total_tokens: num("total_tokens") } : {}),
+              ...(num("tokens_per_sec") !== undefined ? { tokens_per_sec: num("tokens_per_sec") } : {}),
+              ...(isRecord(ev.latest_quip) ? { latest_quip: ev.latest_quip as unknown as AesirQuip } : ev.latest_quip === null ? { latest_quip: null } : {}),
             } as AesirEventInput)
             break
+          }
+          case "quip": {
+            const ev = event as unknown as Record<string, unknown>
+            const num = (k: string) => (typeof ev[k] === "number" ? (ev[k] as number) : undefined)
+            const quipText = scrub(typeof ev.text === "string" ? ev.text : typeof ev.message === "string" ? (ev.message as string) : "")
+            this.hub.publish({
+              kind: "quip",
+              text: quipText,
+              message: quipText,
+              ...(worker !== undefined ? { worker } : {}),
+              ...(typeof ev.model === "string" && ev.model ? { model: scrub(ev.model) } : {}),
+              ...(num("tokens_input") !== undefined ? { tokens_input: num("tokens_input") } : {}),
+              ...(num("tokens_output") !== undefined ? { tokens_output: num("tokens_output") } : {}),
+              ...(num("tokens_reasoning") !== undefined ? { tokens_reasoning: num("tokens_reasoning") } : {}),
+              ...(num("total_tokens") !== undefined ? { total_tokens: num("total_tokens") } : {}),
+              ...(num("tokens_per_sec") !== undefined ? { tokens_per_sec: num("tokens_per_sec") } : {}),
+              ...(isRecord(ev.latest_quip)
+                ? { latest_quip: ev.latest_quip as unknown as AesirQuip }
+                : { latest_quip: { worker: worker ?? 0, model: typeof ev.model === "string" ? scrub(ev.model) : "", text: quipText, ts: Date.now() } }),
+            } as AesirEventInput)
+            break
+          }
           case "match":
             this.hub.publish({
               kind: "match",

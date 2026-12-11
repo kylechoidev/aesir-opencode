@@ -178,6 +178,11 @@
         <p id="start-hint" class="muted">One button does the rest. You can stop anytime — unfinished work is always handed back cleanly, no penalty.</p>
       </div>
       <div class="start-actions">
+        <span id="live-status" class="live-status is-paused" role="status" aria-live="polite">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span id="live-status-text">Paused — press Start Helping anytime</span>
+          <span id="live-elapsed" class="live-elapsed mono" hidden>00:00</span>
+        </span>
         <span id="pool-badge" class="pill">Idle</span>
         <button type="button" id="start-stop" class="btn btn-primary btn-xl">▶ Start Helping</button>
       </div>
@@ -211,19 +216,55 @@
   <section class="card" aria-labelledby="graph-title">
     <div class="sec-head">
       <h2 id="graph-title" class="sec-title">Your live progress</h2>
+      <span id="graph-live-status" class="live-status live-status-sm is-paused" role="status" aria-live="polite">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span id="graph-live-text">Paused — press Start Helping anytime</span>
+        <span id="graph-live-elapsed" class="live-elapsed mono" hidden>00:00</span>
+      </span>
       <div class="legend mono" aria-label="Graph legend">
-        <span><span class="swatch swatch-gold"></span>Bytes matched</span>
+        <span><span class="swatch swatch-gold"></span>Bytes Matched</span>
+        <span><span class="swatch swatch-teal"></span>Live Activity (AI &amp; Compiler Checks)</span>
         <span><span class="swatch swatch-emerald"></span>Functions matched</span>
       </div>
     </div>
+    <div id="helper-cards" class="helper-cards" aria-label="Live helpers">
+      <div id="helper-empty" class="helper-empty">No helpers active right now — press <strong>Start Helping</strong> above and your live helper cards appear here the instant work begins.</div>
+    </div>
+    <!-- Token meter + programmed velocity commentary + live AI quip -->
+    <div id="token-meter" class="token-meter vel-idle" aria-label="AI token meter">
+      <div class="token-meter-top">
+        <div class="token-stat">
+          <span class="token-label">⚡ Session tokens</span>
+          <span id="token-total" class="token-total mono" title="0 tokens this session">0</span>
+          <span id="token-breakdown" class="token-breakdown mono">input · output · reasoning appear here live</span>
+        </div>
+        <div class="token-stat token-stat-speed">
+          <span class="token-label">Live speed</span>
+          <span class="token-speed-line"><span id="token-speed" class="token-speed mono">0</span><span class="token-unit">tok/s</span></span>
+          <span id="token-phase-note" class="token-phase-note mono">Engines idling</span>
+        </div>
+      </div>
+      <div id="token-gauge-track" class="token-gauge-track" role="progressbar" aria-label="Token throughput" aria-valuemin="0" aria-valuemax="250" aria-valuenow="0">
+        <div id="token-gauge-fill" class="token-gauge-fill"></div>
+      </div>
+      <div class="token-gauge-scale mono" aria-hidden="true"><span>0</span><span>40</span><span>120</span><span>240+</span></div>
+      <p id="token-commentary" class="token-commentary" aria-live="polite">Engines idling — press Start Helping whenever you&rsquo;re ready.</p>
+      <div id="quip-bubble" class="quip-bubble" hidden role="status" aria-label="Latest AI quip">
+        <span class="quip-icon" aria-hidden="true">💬</span>
+        <span class="quip-body"><span id="quip-model" class="quip-model mono">your AI helper</span>: <span id="quip-text" class="quip-text"></span></span>
+      </div>
+    </div>
     <div class="graph-wrap">
-      <canvas id="progress-graph" role="img" aria-label="Live graph of bytes and functions matched over this session"></canvas>
+      <canvas id="progress-graph" role="img" aria-label="Live graph of bytes matched, live helper activity, and functions matched over this session"></canvas>
     </div>
   </section>
 
   <!-- Activity feed + technical log -->
   <section class="card" aria-labelledby="activity-title">
-    <h2 id="activity-title" class="sec-title">Activity</h2>
+    <div class="sec-head sec-head-tight">
+      <h2 id="activity-title" class="sec-title">Live activity</h2>
+      <span class="small muted">Latest updates — always visible while you help</span>
+    </div>
     <ul id="activity-feed" class="activity-feed" aria-live="polite">
       <li class="activity-empty muted">Waiting to help… press <strong>Start Helping</strong> above and live updates will appear here.</li>
     </ul>

@@ -42,12 +42,14 @@ import {
 import { resolveProviderSelection } from "./providers"
 import type {
   AesirEvent,
+  AesirQuip,
   ClaimPack,
   CoordBand,
   CoordClaimResponse,
   CoordStatus,
   CoordUnit,
   SessionCaps,
+  WorkerPhase,
   WorkerPoolState,
   WorkerSlot,
   WorkerSlotState,
@@ -221,6 +223,443 @@ function isTransientCoordError(err: unknown): boolean {
   if (status === 429 || status === 503 || (status !== undefined && status >= 500)) return true
   const code = errorCodeOf(err)
   return code === "network_error" || code === "timeout" || status === undefined
+}
+
+/**
+ * Normalise `pack.files` from a real coordinator `_packet` (object map
+ * `{[name]: content}`) or the array spelling (`[{path, content}, ...]`) into
+ * a uniform `PackFile[]` for staging. Exported for tests / prompt builders.
+ */
+export function normalizePackFiles(
+  files: ClaimPack["files"] | PackFile[] | Record<string, string> | unknown,
+): PackFile[] {
+  if (Array.isArray(files)) {
+    return (files as Array<Record<string, unknown>>)
+      .filter((f) => f && typeof f === "object")
+      .map((f) => {
+        const path = String((f.path as string) ?? (f.name as string) ?? (f.filename as string) ?? "")
+        return { path, content: String((f.content as string) ?? (f.text as string) ?? "") }
+      })
+      .filter((f) => f.path.length > 0)
+  }
+  if (files && typeof files === "object") {
+    return Object.entries(files as Record<string, unknown>).map(([path, content]) => ({
+      path,
+      content: typeof content === "string" ? content : String(content ?? ""),
+    }))
+  }
+  return []
+}
+
+/** Alias: stage-ready view of a claim packet's files. */
+export const packFilesOf = normalizePackFiles
+
+export function stagePackFiles(pack: ClaimPack | undefined | null): PackFile[] {
+  return normalizePackFiles(pack?.files)
+}
+
+// ---------------------------------------------------------------------------
+// Optional `[QUIP]` lines + live token meter (pure helpers)
+// ---------------------------------------------------------------------------
+
+/** Max length of a single surfaced quip (dashboard safety). */
+export const MAX_QUIP_LENGTH = 140
+
+/** Default sliding window for `tokens_per_sec` (10 seconds). */
+export const TOKEN_WINDOW_MS = 10_000
+
+/**
+ * Estimate tokens for a streamed text/reasoning delta: ~4 chars per token,
+ * minimum 1 for any non-empty delta (spec: `Math.max(1, Math.round(len / 4))`).
+ */
+export function estimateTokensForText(text: string): number {
+  if (typeof text !== "string" || text.length === 0) return 0
+  return Math.max(1, Math.round(text.length / 4))
+}
+
+/**
+ * Extract `[QUIP]` lines from assistant chat text: only lines outside fenced
+ * code blocks (``` fences), 1-line each, scrubbed of secrets, stripped of
+ * newlines/control chars, capped at {@link MAX_QUIP_LENGTH} chars. Returns
+ * the quip *texts* (prefix removed). Pure + defensive: non-string input
+ * yields `[]`.
+ */
+export function extractQuips(text: string): string[] {
+  if (typeof text !== "string" || !text) return []
+  const out: string[] = []
+  let inFence = false
+  for (const rawLine of text.split(/\r\n|\r|\n/)) {
+    const line = rawLine.trim()
+    if (line.startsWith("```")) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence) continue
+    const match = /^\[QUIP\]\s*(.*)$/.exec(line)
+    if (!match) continue
+    const cleaned = scrubSecrets(match[1] ?? "")
+      .replace(/[\u0000-\u001f\u007f]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, MAX_QUIP_LENGTH)
+      .trim()
+    if (cleaned) out.push(cleaned)
+  }
+  return out
+}
+
+/** Quip callback threaded from the driver to the pool (`onQuip({text, model})`). */
+export type SessionQuipCallback = (quip: { text: string; model: string }) => void
+
+/** Cumulative official token counts extracted from an OpenCode event/message. */
+export interface ExtractedTokenUsage {
+  input?: number
+  output?: number
+  reasoning?: number
+  total?: number
+  messageId?: string
+}
+
+function tokenCountsFromRecord(rec: AnyRecord): { input?: number; output?: number; reasoning?: number; total?: number } {
+  if (!isRecordLike(rec)) return {}
+  const tokens = asRecord(rec.tokens)
+  const usage = asRecord(rec.usage)
+  const input =
+    pickNumber(tokens, "input") ??
+    pickNumber(usage, "prompt_tokens", "input_tokens", "promptTokens", "inputTokens")
+  const output =
+    pickNumber(tokens, "output") ??
+    pickNumber(usage, "completion_tokens", "output_tokens", "completionTokens", "outputTokens")
+  const reasoning =
+    pickNumber(tokens, "reasoning") ??
+    pickNumber(usage, "reasoning_tokens", "thinking_tokens", "reasoningTokens", "thinkingTokens")
+  const total =
+    pickNumber(tokens, "total") ?? pickNumber(usage, "total_tokens", "totalTokens")
+  return {
+    ...(input !== undefined ? { input: Math.max(0, Math.trunc(input)) } : {}),
+    ...(output !== undefined ? { output: Math.max(0, Math.trunc(output)) } : {}),
+    ...(reasoning !== undefined ? { reasoning: Math.max(0, Math.trunc(reasoning)) } : {}),
+    ...(total !== undefined ? { total: Math.max(0, Math.trunc(total)) } : {}),
+  }
+}
+
+/**
+ * Pull official token counts out of any OpenCode SSE event / message shape:
+ * `tokens.{input,output,reasoning,total}`, `usage.{prompt_tokens,
+ * completion_tokens,total_tokens,...}`, nested under `data`, `info`, or
+ * `part` wrappers. Returns `{}` when no usage is present.
+ */
+export function extractTokenUsage(value: unknown): ExtractedTokenUsage {
+  const root = asRecord(value)
+  if (!isRecordLike(value)) return {}
+  const info = asRecord(root.info)
+  const part = asRecord(root.part)
+  const data = asRecord(root.data)
+  const candidates: AnyRecord[] = [
+    root,
+    info,
+    part,
+    data,
+    asRecord(data.info),
+    asRecord(data.part),
+  ]
+  let found: ExtractedTokenUsage | undefined
+  for (const candidate of candidates) {
+    const counts = tokenCountsFromRecord(candidate)
+    if (counts.input !== undefined || counts.output !== undefined || counts.reasoning !== undefined || counts.total !== undefined) {
+      found = counts
+      break
+    }
+  }
+  if (!found) return {}
+  const messageId =
+    pickString(root, "messageID", "messageId") ??
+    pickString(info, "id", "messageID", "messageId") ??
+    pickString(part, "messageID", "messageId") ??
+    pickString(data, "messageID", "messageId") ??
+    pickString(asRecord(data.info), "id", "messageID", "messageId") ??
+    pickString(root, "id")
+  return { ...found, ...(messageId ? { messageId } : {}) }
+}
+
+/** Point-in-time token meter snapshot (pool + SSE spellings). */
+export interface TokenUsageSnapshot {
+  tokens_input: number
+  tokens_output: number
+  tokens_reasoning: number
+  total_tokens: number
+  tokens_per_sec: number
+}
+
+interface MessageTokenLedger {
+  /** Latest cumulative official counts seen for this message. */
+  official?: { input: number; output: number; reasoning: number }
+  /** Sum of streamed estimates for this message. */
+  estOutput: number
+  estReasoning: number
+  /** Amount currently included in the meter totals for this message. */
+  accountedInput: number
+  accountedOutput: number
+  accountedReasoning: number
+}
+
+interface TokenWindowSample {
+  ts: number
+  tokens: number
+}
+
+/**
+ * Live token meter for ONE session driver run (the pool aggregates meters
+ * across workers — see {@link SessionTokenAggregator}).
+ *
+ * Streaming deltas are estimated (`estimateTokensForText`) so the meter ticks
+ * smoothly while tokens stream; official message usage then reconciles per
+ * message: counted(message) = max(estimate-so-far, official-so-far), so
+ * totals are monotonic — never double-counted, never going backward when an
+ * estimate overshoots the official count.
+ *
+ * `tokens_per_sec` = tokens incrementally counted inside a sliding
+ * {@link TOKEN_WINDOW_MS} window / window seconds; it decays to 0 as samples
+ * age out while idle.
+ */
+export class TokenMeter {
+  private readonly windowMs: number
+  private input = 0
+  private output = 0
+  private reasoning = 0
+  private readonly messages = new Map<string, MessageTokenLedger>()
+  private window: TokenWindowSample[] = []
+
+  constructor(windowMs: number = TOKEN_WINDOW_MS) {
+    this.windowMs = windowMs > 0 ? windowMs : TOKEN_WINDOW_MS
+  }
+
+  private ledgerFor(messageId: string | undefined): MessageTokenLedger {
+    const key = messageId && messageId.trim() ? messageId : "anon"
+    let ledger = this.messages.get(key)
+    if (!ledger) {
+      ledger = {
+        estOutput: 0,
+        estReasoning: 0,
+        accountedInput: 0,
+        accountedOutput: 0,
+        accountedReasoning: 0,
+      }
+      this.messages.set(key, ledger)
+    }
+    return ledger
+  }
+
+  private pruneWindow(now: number): void {
+    const cutoff = now - this.windowMs
+    this.window = this.window.filter((s) => s.ts > cutoff)
+  }
+
+  private countTokens(n: number, ts: number): void {
+    if (n <= 0) return
+    this.window.push({ ts, tokens: n })
+    this.pruneWindow(ts)
+  }
+
+  /** Rolling tokens/sec over the sliding window at `now` (decays when idle). */
+  tokensPerSec(now: number = Date.now()): number {
+    this.pruneWindow(now)
+    const sum = this.window.reduce((acc, s) => acc + s.tokens, 0)
+    return sum / (this.windowMs / 1000)
+  }
+
+  /** Current meter snapshot (window pruned to `now`). */
+  snapshot(now: number = Date.now()): TokenUsageSnapshot {
+    return {
+      tokens_input: this.input,
+      tokens_output: this.output,
+      tokens_reasoning: this.reasoning,
+      total_tokens: this.input + this.output + this.reasoning,
+      tokens_per_sec: this.tokensPerSec(now),
+    }
+  }
+
+  /**
+   * Add a streamed-estimate delta for `kind` ("output" | "reasoning") on
+   * `messageId`. Only the increase beyond what official usage already
+   * accounted for this message is counted (never double-counts).
+   */
+  addEstimate(
+    kind: "output" | "reasoning",
+    tokens: number,
+    opts: { messageId?: string; ts?: number } = {},
+  ): TokenUsageSnapshot {
+    const ts = opts.ts ?? Date.now()
+    if (!Number.isFinite(tokens) || tokens <= 0) return this.snapshot(ts)
+    const n = Math.trunc(tokens)
+    const ledger = this.ledgerFor(opts.messageId)
+    if (kind === "output") {
+      ledger.estOutput += n
+      const target = Math.max(ledger.accountedOutput, ledger.estOutput, ledger.official?.output ?? 0)
+      const delta = target - ledger.accountedOutput
+      if (delta > 0) {
+        this.output += delta
+        ledger.accountedOutput = target
+        this.countTokens(delta, ts)
+      }
+    } else {
+      ledger.estReasoning += n
+      const target = Math.max(ledger.accountedReasoning, ledger.estReasoning, ledger.official?.reasoning ?? 0)
+      const delta = target - ledger.accountedReasoning
+      if (delta > 0) {
+        this.reasoning += delta
+        ledger.accountedReasoning = target
+        this.countTokens(delta, ts)
+      }
+    }
+    return this.snapshot(ts)
+  }
+
+  /**
+   * Reconcile official cumulative usage for `usage.messageId`: each channel's
+   * counted amount moves up to `max(accounted, official)` — adding only the
+   * difference, so repeated/replayed events and estimate overshoot never
+   * double-count or go backward.
+   */
+  applyUsage(usage: ExtractedTokenUsage, ts: number = Date.now()): TokenUsageSnapshot {
+    if (!usage || (usage.input === undefined && usage.output === undefined && usage.reasoning === undefined && usage.total === undefined)) {
+      return this.snapshot(ts)
+    }
+    const ledger = this.ledgerFor(usage.messageId)
+    const prev = ledger.official ?? { input: 0, output: 0, reasoning: 0 }
+    const next = {
+      input: usage.input ?? prev.input,
+      output: usage.output ?? prev.output,
+      reasoning: usage.reasoning ?? prev.reasoning,
+    }
+    // Official cumulative counts never shrink for a message; ignore replays
+    // of older snapshots so a stale event cannot rewind the ledger.
+    next.input = Math.max(next.input, prev.input)
+    next.output = Math.max(next.output, prev.output)
+    next.reasoning = Math.max(next.reasoning, prev.reasoning)
+    ledger.official = next
+
+    const dInput = Math.max(0, next.input - ledger.accountedInput)
+    const dOutput = Math.max(0, next.output - ledger.accountedOutput)
+    const dReasoning = Math.max(0, next.reasoning - ledger.accountedReasoning)
+    if (dInput > 0) {
+      this.input += dInput
+      ledger.accountedInput = next.input
+      this.countTokens(dInput, ts)
+    }
+    if (dOutput > 0) {
+      this.output += dOutput
+      ledger.accountedOutput = next.output
+      this.countTokens(dOutput, ts)
+    }
+    if (dReasoning > 0) {
+      this.reasoning += dReasoning
+      ledger.accountedReasoning = next.reasoning
+      this.countTokens(dReasoning, ts)
+    }
+    return this.snapshot(ts)
+  }
+}
+
+/** Token-event payload shape forwarded through activity callbacks. */
+export interface TokenEvent {
+  kind: "tokens"
+  tokens_input: number
+  tokens_output: number
+  tokens_reasoning: number
+  total_tokens: number
+  tokens_per_sec: number
+  estimated?: boolean
+  [key: string]: unknown
+}
+
+// ---------------------------------------------------------------------------
+// Pool-level token aggregation (consumed by AesirHybridPool)
+// ---------------------------------------------------------------------------
+
+/** Per-worker rolling token-window sample (delta tokens at a timestamp). */
+export interface SessionTokenSample {
+  ts: number
+  tokens: number
+}
+
+/** Aggregated live-velocity sample summed across all active workers. */
+export interface TokenVelocitySample {
+  ts: number
+  tokens: number
+}
+
+/**
+ * Pool-level aggregator: owns each worker's reported totals and the shared
+ * sliding-window velocity. `report(worker, snapshot)` replaces that worker's
+ * totals with the latest snapshot (monotonic per worker — never going
+ * backward) and records just the *increase* in the rolling window, so
+ * out-of-order or duplicate reports cannot double-count. `tokensPerSec`
+ * decays to 0 as samples age out while idle.
+ */
+export class SessionTokenAggregator {
+  private readonly perWorker = new Map<
+    number,
+    { input: number; output: number; reasoning: number }
+  >()
+  private window: TokenVelocitySample[] = []
+  private readonly windowMs: number
+
+  constructor(windowMs: number = TOKEN_WINDOW_MS) {
+    this.windowMs = windowMs > 0 ? windowMs : TOKEN_WINDOW_MS
+  }
+
+  /** Record a worker's latest snapshot; returns the aggregated meter. */
+  report(
+    worker: number,
+    snap: { input: number; output: number; reasoning: number },
+    ts: number = Date.now(),
+  ): TokenUsageSnapshot {
+    const prev = this.perWorker.get(worker) ?? { input: 0, output: 0, reasoning: 0 }
+    const next = {
+      input: Math.max(0, Math.trunc(snap.input), prev.input),
+      output: Math.max(0, Math.trunc(snap.output), prev.output),
+      reasoning: Math.max(0, Math.trunc(snap.reasoning), prev.reasoning),
+    }
+    const gained =
+      next.input - prev.input + (next.output - prev.output) + (next.reasoning - prev.reasoning)
+    this.perWorker.set(worker, next)
+    if (gained > 0) {
+      this.window.push({ ts, tokens: gained })
+      this.pruneWindow(ts)
+    }
+    return this.snapshot(ts)
+  }
+
+  /** Rolling tokens/sec over the sliding window at `now` (decays when idle). */
+  tokensPerSec(now: number = Date.now()): number {
+    this.pruneWindow(now)
+    const sum = this.window.reduce((acc, s) => acc + s.tokens, 0)
+    return sum / (this.windowMs / 1000)
+  }
+
+  snapshot(now: number = Date.now()): TokenUsageSnapshot {
+    let input = 0
+    let output = 0
+    let reasoning = 0
+    for (const w of this.perWorker.values()) {
+      input += w.input
+      output += w.output
+      reasoning += w.reasoning
+    }
+    return {
+      tokens_input: input,
+      tokens_output: output,
+      tokens_reasoning: reasoning,
+      total_tokens: input + output + reasoning,
+      tokens_per_sec: this.tokensPerSec(now),
+    }
+  }
+
+  private pruneWindow(now: number): void {
+    const cutoff = now - this.windowMs
+    this.window = this.window.filter((s) => s.ts > cutoff)
+  }
 }
 
 /** Sanitise one path segment (binary/unit) for use under packs/ and work/. */
@@ -525,11 +964,34 @@ export interface SessionProgressEvent {
   matchPct?: number
   bestPct?: number
   assists?: number
+  steps?: number
+  checks?: number
+  phase?: string
+  binary?: string
+  unit?: string
+  current_action?: string
+  action?: string
   sessionId?: string
   session_id?: string
   data?: unknown
+  // -- Live tokens / quips (additive; pool aggregates across workers) --
+  tokens_input?: number
+  tokens_output?: number
+  tokens_reasoning?: number
+  total_tokens?: number
+  tokens_per_sec?: number
+  estimated?: boolean
+  quip?: string
+  model?: string
   [key: string]: unknown
 }
+
+/**
+ * Live activity callback threaded into OpenCode SSE observation: the driver
+ * invokes it on tool calls / assistant turns / `nwn2check` runs so the pool
+ * can update the `WorkerSlot` and emit rich `progress` + `snapshot` events.
+ */
+export type SessionActivityCallback = (event: SessionProgressEvent) => void
 
 export interface SessionRunRequest {
   /** 0-based pool slot index. */
@@ -580,6 +1042,10 @@ export interface SessionRunRequest {
   timeoutMs?: number
   onEvent?: (event: SessionProgressEvent) => void
   onProgress?: (event: SessionProgressEvent) => void
+  /** Live SSE activity hook (tool calls, checker runs, match % outputs). */
+  onActivity?: SessionActivityCallback
+  /** Funny `[QUIP]` hook: one deduped, lightly-throttled quip from chat text. */
+  onQuip?: SessionQuipCallback
   onSessionCreated?: (sessionId: string) => void
   [key: string]: unknown
 }
@@ -635,6 +1101,11 @@ export interface SessionRunResult {
   message?: string
   text?: string
   error?: string | Error
+  tokens_input?: number
+  tokens_output?: number
+  tokens_reasoning?: number
+  total_tokens?: number
+  tokens_per_sec?: number
   [key: string]: unknown
 }
 
@@ -669,6 +1140,10 @@ export interface NormalizedSessionResult {
   source?: string
   reason?: string
   message?: string
+  tokensInput: number
+  tokensOutput: number
+  tokensReasoning: number
+  totalTokens: number
 }
 
 /** Normalise any driver return shape (object / string / boolean / void). */
@@ -687,6 +1162,10 @@ export function normalizeSessionResult(
       attempts: 0,
       apiCalls: 1,
       message: raw,
+      tokensInput: 0,
+      tokensOutput: 0,
+      tokensReasoning: 0,
+      totalTokens: 0,
     }
   }
   const rec = asRecord(raw ?? {})
@@ -698,6 +1177,12 @@ export function normalizeSessionResult(
   const submitted = rec.submitted === true || outcomeRaw === "submitted" || (matched && rec.submitted !== false && (matchedFlag || matchOutcome))
   const bytes =
     pickNumber(rec, "bytes", "bytesMatched", "bytes_matched") ?? (matched ? fallbackBytes : 0)
+  const tokensInput = Math.max(0, Math.trunc(pickNumber(rec, "tokens_input", "tokensInput") ?? 0))
+  const tokensOutput = Math.max(0, Math.trunc(pickNumber(rec, "tokens_output", "tokensOutput") ?? 0))
+  const tokensReasoning = Math.max(0, Math.trunc(pickNumber(rec, "tokens_reasoning", "tokensReasoning") ?? 0))
+  const totalTokens =
+    Math.max(0, Math.trunc(pickNumber(rec, "total_tokens", "totalTokens") ?? 0)) ||
+    tokensInput + tokensOutput + tokensReasoning
   return {
     sessionId: pickString(rec, "sessionId", "session_id"),
     outcome: outcomeRaw || (matched ? "submitted" : "completed"),
@@ -711,6 +1196,12 @@ export function normalizeSessionResult(
     source: pickString(rec, "source", "sourceCode", "source_code"),
     reason: pickString(rec, "reason"),
     message: pickString(rec, "message", "text"),
+    // An all-zero result (tests / older drivers) carries no token signal —
+    // the pool falls back to its live meter, never to a fake count.
+    tokensInput,
+    tokensOutput,
+    tokensReasoning,
+    totalTokens,
   }
 }
 
@@ -782,7 +1273,25 @@ export interface OpenCodeSessionDriverOptions {
   mcpToken?: string
   mcpConnectedTimeoutMs?: number
   pollIntervalMs?: number
+  /** Driver-level activity hook (merged with the per-request one). */
+  onActivity?: SessionActivityCallback
+  /** Driver-level `[QUIP]` hook (merged with the per-request one). */
+  onQuip?: SessionQuipCallback
   [key: string]: unknown
+}
+
+/** Plain-English activity text for an OpenCode tool call. */
+export function describeToolActivity(toolName: string, binary?: string, unit?: string, unitSize?: number): string {
+  const name = String(toolName ?? "")
+  const target = unit ? `${binary ? `${binary} ` : ""}${unit}${unitSize ? ` (${unitSize} B)` : ""}` : "the claimed unit"
+  if (/nwn2check|nwn2lint/i.test(name)) return "Compiling with VC++ 2005 (nwn2check.py)…"
+  if (/submit/i.test(name)) return `Submitting ${target}…`
+  if (/attempt|check/i.test(name)) return `Checking ${target}…`
+  if (/edit|write/i.test(name)) return "AI writing C++…"
+  if (/read|grep|glob/i.test(name)) return "AI reading assembly & writing C++…"
+  if (/bash|shell/i.test(name)) return "AI running the checker…"
+  if (/save_draft|assist/i.test(name)) return "Saving near-miss draft…"
+  return name ? `AI used ${name}…` : "AI reading assembly & writing C++…"
 }
 
 interface RunningOpenCodeSession {
@@ -810,6 +1319,8 @@ export class OpenCodeSessionDriver implements SessionDriver {
   private readonly defaultAesirApiKey: string | undefined
   private readonly mcpConnectedTimeoutMs: number
   private readonly pollIntervalMs: number
+  private readonly driverOnActivity: SessionActivityCallback | undefined
+  private readonly driverOnQuip: SessionQuipCallback | undefined
   private readonly running = new Map<string, RunningOpenCodeSession>()
 
   constructor(options: OpenCodeSessionDriverOptions = {}) {
@@ -833,6 +1344,53 @@ export class OpenCodeSessionDriver implements SessionDriver {
     this.defaultAesirApiKey = options.aesirApiKey ?? options.apiKey ?? options.mcpToken
     this.mcpConnectedTimeoutMs = options.mcpConnectedTimeoutMs ?? 30_000
     this.pollIntervalMs = options.pollIntervalMs ?? 250
+    this.driverOnActivity =
+      typeof options.onActivity === "function" ? options.onActivity : undefined
+    this.driverOnQuip = typeof options.onQuip === "function" ? options.onQuip : undefined
+  }
+
+  private notifyActivity(req: SessionRunRequest, event: SessionProgressEvent): void {
+    try {
+      this.driverOnActivity?.(event)
+    } catch {
+      /* activity listeners must never break the session */
+    }
+    try {
+      req.onActivity?.(event)
+    } catch {
+      /* ignore */
+    }
+    try {
+      req.onEvent?.(event)
+    } catch {
+      /* ignore */
+    }
+    try {
+      req.onProgress?.(event)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private notifyQuip(req: SessionRunRequest, quip: { text: string; model: string }): void {
+    try {
+      this.driverOnQuip?.(quip)
+    } catch {
+      /* quip listeners must never break the session */
+    }
+    try {
+      req.onQuip?.(quip)
+    } catch {
+      /* ignore */
+    }
+    this.notifyActivity(req, {
+      kind: "quip",
+      type: "quip",
+      sessionId: undefined,
+      message: quip.text,
+      quip: quip.text,
+      model: quip.model,
+    })
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {
@@ -1015,6 +1573,44 @@ export class OpenCodeSessionDriver implements SessionDriver {
 
     let submitted = false
     let toolCalls = 0
+    // -- Live token meter + quip dedupe (per session; see TokenMeter) --
+    const tokenMeter = new TokenMeter()
+    const seenQuips = new Set<string>()
+    let lastQuipAt = 0
+    const modelLabel = req.claimModel || (req.providerID && req.modelId ? `${req.providerID}:${req.modelId}` : req.modelId || "")
+    const emitTokens = (estimated: boolean, ts: number) => {
+      const snap = tokenMeter.snapshot(ts)
+      this.notifyActivity(req, {
+        kind: "tokens",
+        type: "tokens",
+        sessionId,
+        binary: req.binary,
+        unit: req.unit,
+        tokens_input: snap.tokens_input,
+        tokens_output: snap.tokens_output,
+        tokens_reasoning: snap.tokens_reasoning,
+        total_tokens: snap.total_tokens,
+        tokens_per_sec: snap.tokens_per_sec,
+        estimated,
+      })
+    }
+    const handleTextDelta = (text: string, kind: "output" | "reasoning", messageId: string | undefined, ts: number) => {
+      if (!text) return
+      const est = estimateTokensForText(text)
+      if (est <= 0) return
+      tokenMeter.addEstimate(kind, est, { messageId, ts })
+      emitTokens(true, ts)
+    }
+    const considerQuips = (text: string, ts: number) => {
+      if (!text) return
+      for (const quip of extractQuips(text)) {
+        if (seenQuips.has(quip)) continue
+        seenQuips.add(quip)
+        if (ts - lastQuipAt < 2_000) continue // light throttle: fun, never spam
+        lastQuipAt = ts
+        this.notifyQuip(req, { text: quip, model: modelLabel })
+      }
+    }
     let terminalOutcome: string | null = null
     let resolveTerminal: () => void = () => undefined
     const terminalPromise = new Promise<void>((r) => {
@@ -1061,12 +1657,128 @@ export class OpenCodeSessionDriver implements SessionDriver {
             const eventSession = String(data.sessionID ?? data.sessionId ?? evt.sessionID ?? "")
             if (eventSession && eventSession !== sessionId) continue
             const type = String(evt.type ?? "")
-            if (type.startsWith("session.tool") || type.includes("tool.called") || type.includes("tool.input")) {
+            const nowTs = Date.now()
+            // -- Live tokens + quips from every relevant event shape --
+            // Official usage (`tokens.*`, `usage.prompt_tokens`, ...) lives on
+            // message.updated info (and sometimes part/data wrappers); reconcile
+            // it monotonically against the streamed estimates above.
+            const officialUsage = extractTokenUsage(evt)
+            if (
+              officialUsage.input !== undefined ||
+              officialUsage.output !== undefined ||
+              officialUsage.reasoning !== undefined ||
+              officialUsage.total !== undefined
+            ) {
+              tokenMeter.applyUsage(officialUsage, nowTs)
+              emitTokens(false, nowTs)
+            }
+            const part = asRecord(data.part)
+            const partType = String(part.type ?? "")
+            const partText = typeof part.text === "string" ? part.text : ""
+            const partMessageId =
+              pickString(data, "messageID", "messageId") ??
+              pickString(part, "messageID", "messageId") ??
+              pickString(asRecord(data.info), "id") ??
+              officialUsage.messageId
+            if (type === "message.part.delta") {
+              const deltaText = typeof data.delta === "string" ? data.delta : ""
+              const field = String(data.field ?? "")
+              const kind: "output" | "reasoning" =
+                field === "reasoning" || partType === "reasoning" ? "reasoning" : "output"
+              handleTextDelta(deltaText, kind, partMessageId, nowTs)
+              if (kind === "output") considerQuips(deltaText, nowTs)
+            } else if (type === "message.part.updated" && (partType === "text" || partType === "reasoning")) {
+              const kind: "output" | "reasoning" = partType === "reasoning" ? "reasoning" : "output"
+              handleTextDelta(partText, kind, partMessageId, nowTs)
+              if (kind === "output") considerQuips(partText, nowTs)
+            }
+            // Extract any match-% a tool result may carry (nwn2check JSON/text).
+            const pctCandidates = [
+              typeof data.matchPct === "number" ? data.matchPct : undefined,
+              typeof data.bestPct === "number" ? data.bestPct : undefined,
+              typeof data.pct === "number" ? data.pct : undefined,
+            ]
+            const textBlob = [
+              typeof data.text === "string" ? data.text : "",
+              typeof data.output === "string" ? data.output : "",
+              typeof data.result === "string" ? data.result : "",
+              typeof data.message === "string" ? data.message : "",
+            ].join("\n")
+            const pctMatch = textBlob.match(/(\d+(?:\.\d+)?)\s*%/)
+            const observedPct =
+              pctCandidates.find((v) => typeof v === "number") ??
+              (pctMatch ? Number(pctMatch[1]) : undefined)
+            const isTool =
+              type.startsWith("session.tool") ||
+              type.includes("tool.called") ||
+              type.includes("tool.input") ||
+              type.includes("tool.result") ||
+              type.includes("tool.completed")
+            const isAssistant =
+              type.includes("message.updated") ||
+              type.includes("assistant") ||
+              type.includes("session.updated")
+            if (isTool) {
               toolCalls++
-              const toolName = String(data.name ?? data.tool ?? "")
+              const toolName = String(
+                data.name ?? data.tool ?? data.toolName ?? (data.tool ? String(data.tool) : ""),
+              )
               if (/submit/i.test(toolName)) submitted = true
-              req.onEvent?.({ kind: "tool", type, name: toolName, sessionId })
+              const isCheck = /nwn2check|nwn2lint/i.test(toolName) || /nwn2check|nwn2lint|MATCH-BYTES/i.test(textBlob)
+              const baseAction = describeToolActivity(toolName, req.binary, req.unit, req.size)
+              this.notifyActivity(req, {
+                kind: isCheck ? "compiling" : "tool",
+                type,
+                name: toolName,
+                tool: toolName,
+                sessionId,
+                binary: req.binary,
+                unit: req.unit,
+                phase: isCheck ? "compiling" : /submit/i.test(toolName) ? "submitting" : "thinking",
+                current_action: baseAction,
+                action: baseAction,
+                steps: toolCalls,
+                checks: isCheck ? 1 : 0,
+                ...(typeof observedPct === "number" && Number.isFinite(observedPct)
+                  ? { bestPct: observedPct, matchPct: observedPct }
+                  : {}),
+                message: baseAction,
+                data,
+              })
             } else if (/submit/i.test(type)) {
+              submitted = true
+              this.notifyActivity(req, {
+                kind: "submitting",
+                type,
+                sessionId,
+                binary: req.binary,
+                unit: req.unit,
+                phase: "submitting",
+                current_action: `Submitting ${req.binary} ${req.unit}…`,
+                action: `Submitting ${req.binary} ${req.unit}…`,
+                steps: toolCalls,
+                message: `Submitting ${req.unit}…`,
+                data,
+              })
+            } else if (isAssistant) {
+              this.notifyActivity(req, {
+                kind: "thinking",
+                type,
+                sessionId,
+                binary: req.binary,
+                unit: req.unit,
+                phase: "thinking",
+                current_action: "AI reading assembly & writing C++…",
+                action: "AI reading assembly & writing C++…",
+                steps: toolCalls,
+                ...(typeof observedPct === "number" && Number.isFinite(observedPct)
+                  ? { bestPct: observedPct, matchPct: observedPct }
+                  : {}),
+                message: "AI reading assembly & writing C++…",
+                data,
+              })
+            }
+            if (typeof observedPct === "number" && Number.isFinite(observedPct) && /MATCH-BYTES/i.test(textBlob)) {
               submitted = true
             }
             if (type === "permission.asked") {
@@ -1169,6 +1881,32 @@ export class OpenCodeSessionDriver implements SessionDriver {
     }
     if (/MATCH-BYTES/i.test(text)) submitted = true
     const timedOut = req.timeoutMs !== undefined && terminalOutcome === "aborted" && !signal.aborted
+    // Final message fetch may also carry official usage — reconcile once more
+    // (monotonic; a no-op when the SSE stream already delivered it).
+    try {
+      const finalTokenMsg = await this.requestJson(
+        "GET",
+        `/api/session/${encodeURIComponent(sessionId)}/message?type=assistant&limit=1`,
+        undefined,
+        undefined,
+      ).catch(() => null)
+      if (finalTokenMsg) {
+        const finalData = asRecord(finalTokenMsg.json).data
+        const firstFinal = Array.isArray(finalData) ? asRecord(finalData[0]) : asRecord(finalData)
+        const finalUsage = extractTokenUsage({ data: { info: firstFinal } })
+        if (
+          finalUsage.input !== undefined ||
+          finalUsage.output !== undefined ||
+          finalUsage.reasoning !== undefined ||
+          finalUsage.total !== undefined
+        ) {
+          tokenMeter.applyUsage(finalUsage, Date.now())
+        }
+      }
+    } catch {
+      /* best effort */
+    }
+    const finalTokens = tokenMeter.snapshot()
     return {
       sessionId,
       session_id: sessionId,
@@ -1178,6 +1916,11 @@ export class OpenCodeSessionDriver implements SessionDriver {
       submitted,
       attempts: toolCalls,
       text: text || undefined,
+      tokens_input: finalTokens.tokens_input,
+      tokens_output: finalTokens.tokens_output,
+      tokens_reasoning: finalTokens.tokens_reasoning,
+      total_tokens: finalTokens.total_tokens,
+      tokens_per_sec: finalTokens.tokens_per_sec,
       ...(timedOut ? { reason: "session_timeout" } : {}),
     }
   }
@@ -1274,8 +2017,12 @@ export interface AesirHybridPoolOptions {
   stopTimeoutMs?: number
   giveupTimeoutMs?: number
   pollDelayMs?: number
+  /** Delay before re-checking bands when none matched (default 10s, anti-spin). */
+  noOpenBandBackoffMs?: number
   idlePollMs?: number
   startStaggerMs?: number
+  /** Periodic heartbeat `progress` tick while inside a session (default 5s). */
+  heartbeatMs?: number
   mcpUrl?: string
   mcpServerName?: string
   serverName?: string
@@ -1289,6 +2036,9 @@ export interface AesirHybridPoolOptions {
   kitVersion?: string
   [key: string]: unknown
 }
+
+/** Default check-back delay when no open band matches (anti-spin). */
+export const NO_OPEN_BAND_BACKOFF_MS = 10_000
 
 interface ActiveClaim {
   workerIndex: number
@@ -1326,6 +2076,8 @@ export class AesirHybridPool {
   private readonly shutdownTimeoutMs: number
   private readonly giveupTimeoutMs: number
   private readonly pollDelayMs: number
+  private readonly noOpenBandBackoffMs: number
+  private readonly heartbeatMs: number
   private readonly startStaggerMs: number
   private readonly mcpUrl: string
   private readonly mcpServerName: string
@@ -1358,6 +2110,9 @@ export class AesirHybridPool {
   private fatalError: string | null = null
   private promptsCache: PromptsCache = { mod: null, loaded: false }
   private eventSeq = 0
+  // -- Live token meter + latest quip (aggregated across workers) --
+  private tokenAggregator = new SessionTokenAggregator()
+  private latestQuip: AesirQuip | null = null
 
   constructor(options: AesirHybridPoolOptions = {}) {
     this.opts = options
@@ -1440,6 +2195,8 @@ export class AesirHybridPool {
       pickNumber(flat, "shutdownTimeoutMs", "stopTimeoutMs") ?? DEFAULT_SHUTDOWN_TIMEOUT_MS
     this.giveupTimeoutMs = pickNumber(flat, "giveupTimeoutMs") ?? DEFAULT_GIVEUP_TIMEOUT_MS
     this.pollDelayMs = pickNumber(flat, "pollDelayMs", "idlePollMs") ?? 1000
+    this.noOpenBandBackoffMs = pickNumber(flat, "noOpenBandBackoffMs") ?? NO_OPEN_BAND_BACKOFF_MS
+    this.heartbeatMs = pickNumber(flat, "heartbeatMs") ?? 5000
     this.startStaggerMs = pickNumber(flat, "startStaggerMs") ?? 250
     this.mcpUrl = pickString(flat, "mcpUrl") ?? AESIR_MCP_URL
     this.mcpServerName =
@@ -1573,10 +2330,120 @@ export class AesirHybridPool {
     if (this.series.length > 1000) this.series.splice(0, this.series.length - 1000)
   }
 
+  /** Initialise the live telemetry fields on a slot (called at pool start). */
+  private initSlotTelemetry(slot: WorkerSlot): void {
+    slot.phase = "idle"
+    slot.binary = null
+    slot.unit = null
+    slot.unit_size = null
+    slot.current_action = null
+    slot.started_at = null
+    slot.steps = 0
+    slot.checks = 0
+    slot.best_pct = 0
+    slot.last_quip = null
+    slot.tokens_input = 0
+    slot.tokens_output = 0
+    slot.tokens_reasoning = 0
+    slot.total_tokens = 0
+    slot.tokens_per_sec = 0
+  }
+
+  /** Aggregated live token meter across all workers (never goes backward). */
+  tokenMeterSnapshot(now: number = Date.now()): TokenUsageSnapshot {
+    return this.tokenAggregator.snapshot(now)
+  }
+
+  /** Most recent `[QUIP]` from any worker (null until the first). */
+  getLatestQuip(): AesirQuip | null {
+    return this.latestQuip ? { ...this.latestQuip } : null
+  }
+
+  /**
+   * Update a worker slot's live fields and emit a rich `progress` + `snapshot`
+   * pair (plus a series point) so the UI always sees unmistakable progress.
+   */
+  private updateSlotActivity(
+    workerIndex: number,
+    patch: {
+      phase?: WorkerPhase
+      binary?: string | null
+      unit?: string | null
+      unit_size?: number | null
+      current_action?: string | null
+      steps?: number
+      checks?: number
+      best_pct?: number
+      session_id?: string | null
+    },
+  ): WorkerSlot | undefined {
+    const slot = this.slots[workerIndex]
+    if (!slot) return undefined
+    if (slot.steps === undefined) slot.steps = 0
+    if (slot.checks === undefined) slot.checks = 0
+    if (slot.best_pct === undefined) slot.best_pct = 0
+    if (patch.phase !== undefined) slot.phase = patch.phase
+    if (patch.binary !== undefined) slot.binary = patch.binary
+    if (patch.unit !== undefined) slot.unit = patch.unit
+    if (patch.unit_size !== undefined) slot.unit_size = patch.unit_size
+    if (patch.current_action !== undefined) slot.current_action = patch.current_action
+    if (patch.steps !== undefined) slot.steps = patch.steps
+    if (patch.checks !== undefined) slot.checks = patch.checks
+    if (patch.best_pct !== undefined && patch.best_pct > (slot.best_pct ?? 0)) {
+      slot.best_pct = patch.best_pct
+    }
+    if (patch.session_id !== undefined) slot.session_id = patch.session_id
+    if ((patch.phase === "claiming" || patch.phase === "thinking" || patch.phase === "compiling" || patch.phase === "submitting" && patch.unit) && slot.started_at == null && slot.unit) {
+      slot.started_at = Date.now()
+    }
+    if (patch.unit && slot.started_at == null) slot.started_at = Date.now()
+    if (slot.current) {
+      if (slot.binary) slot.current.binary = slot.binary
+      if (slot.unit) slot.current.unit = slot.unit
+      if (slot.unit_size != null) slot.current.size = slot.unit_size
+      slot.current.best_pct = slot.best_pct ?? slot.current.best_pct ?? 0
+      slot.current.attempt = Math.max(slot.current.attempt ?? 0, slot.checks ?? 0)
+    }
+    this.pushSeriesPoint()
+    const message =
+      patch.current_action ??
+      slot.current_action ??
+      `worker ${workerIndex} ${slot.phase ?? slot.state}`
+    const meter = this.tokenAggregator.snapshot()
+    this.emit({
+      kind: "progress",
+      message,
+      worker: workerIndex,
+      attempt: slot.checks ?? 0,
+      api_calls: this.apiCalls,
+      attempts: this.attempts,
+      phase: slot.phase,
+      ...(slot.binary ? { binary: slot.binary } : {}),
+      ...(slot.unit ? { unit: slot.unit } : {}),
+      ...(slot.unit_size != null ? { unit_size: slot.unit_size } : {}),
+      ...(slot.current_action ? { current_action: slot.current_action } : {}),
+      steps: slot.steps ?? 0,
+      checks: slot.checks ?? 0,
+      best_pct: slot.best_pct ?? 0,
+      matches: this.matches,
+      bytes_matched: this.bytes,
+      assists: this.assists,
+      tokens_input: meter.tokens_input,
+      tokens_output: meter.tokens_output,
+      tokens_reasoning: meter.tokens_reasoning,
+      total_tokens: meter.total_tokens,
+      tokens_per_sec: meter.tokens_per_sec,
+      latest_quip: this.latestQuip ? { ...this.latestQuip } : null,
+    } as unknown as Record<string, unknown>)
+    this.emit({ kind: "snapshot", status: this.snapshotStatus() })
+    return slot
+  }
+
   // -- state ------------------------------------------------------------------
 
   getState(): ExtendedPoolState {
     const agentIds = this.agentIds
+    const meter = this.tokenAggregator.snapshot()
     const base: WorkerPoolState = {
       running: this.phase === "running",
       phase: this.phase,
@@ -1587,6 +2454,12 @@ export class AesirHybridPool {
       api_calls: this.apiCalls,
       attempts: this.attempts,
       caps: { max_api_calls_session: this.maxApiCallsCap, max_matches_session: this.maxMatches },
+      tokens_input: meter.tokens_input,
+      tokens_output: meter.tokens_output,
+      tokens_reasoning: meter.tokens_reasoning,
+      total_tokens: meter.total_tokens,
+      tokens_per_sec: meter.tokens_per_sec,
+      latest_quip: this.latestQuip ? { ...this.latestQuip } : null,
     }
     return {
       ...base,
@@ -1657,13 +2530,17 @@ export class AesirHybridPool {
     }
     count = Math.max(1, count)
 
-    this.slots = Array.from({ length: count }, (_, i) => ({
-      index: i,
-      agent_id: this.identityForWorker(i).agentId,
-      state: "idle" as WorkerSlotState,
-      current: null,
-      session_id: null,
-    }))
+    this.slots = Array.from({ length: count }, (_, i) => {
+      const slot: WorkerSlot = {
+        index: i,
+        agent_id: this.identityForWorker(i).agentId,
+        state: "idle" as WorkerSlotState,
+        current: null,
+        session_id: null,
+      }
+      this.initSlotTelemetry(slot)
+      return slot
+    })
     this.phase = "running"
     this.emit({ kind: "status", state: "running", message: `pool running with ${count} worker(s)` })
     this.emit({ kind: "snapshot", status: this.snapshotStatus() })
@@ -1992,9 +2869,14 @@ export class AesirHybridPool {
     // Real path: run report-caps only when a usable kit/python is present;
     // otherwise synthesise minimal caps so an externally-attested host (and
     // tests) can still start_here. Production kit hosts take the real path.
+    const exeDir = dirname(process.execPath)
     const py =
       (pythonCmd as PythonCommand | undefined) ??
-      resolvePythonCommand({ appDir: this.workspace, cwd: this.workspace })
+      resolvePythonCommand({
+        appDir: process.env.AESIR_APP_DIR ?? exeDir,
+        exeDir,
+        cwd: this.workspace,
+      })
     let hasScript = false
     if (py) {
       try {
@@ -2085,12 +2967,20 @@ export class AesirHybridPool {
     return String(band.size_band ?? band.band ?? "")
   }
 
+  private bandBinary(b: CoordBand): string {
+    const rec = b as unknown as Record<string, unknown>
+    const v = rec.binary ?? rec.binary_id
+    return typeof v === "string" ? v : ""
+  }
+
   private pickOpenBand(bands: CoordBand[]): CoordBand | null {
     const open = bands.filter((b) => {
-      if (!b.binary) return false
+      // Real coordinator sends `binary_id`, not `binary` — accept both.
+      const binary = this.bandBinary(b)
+      if (!binary) return false
       if (b.unlocked === false) return false
       if (typeof b.open_funcs === "number" && b.open_funcs <= 0) return false
-      if (this.exhaustedSlots.has(`${b.binary}|${this.bandKey(b)}`)) return false
+      if (this.exhaustedSlots.has(`${binary}|${this.bandKey(b)}`)) return false
       return true
     })
     if (open.length === 0) return null
@@ -2099,7 +2989,7 @@ export class AesirHybridPool {
       return idx >= 0 ? idx : PREFERRED_BANDS.length
     }
     const binRank = (b: CoordBand): number => {
-      const lower = b.binary.toLowerCase()
+      const lower = this.bandBinary(b).toLowerCase()
       const idx = (PREFERRED_BINARIES as readonly string[]).findIndex(
         (p) => p.toLowerCase() === lower,
       )
@@ -2111,7 +3001,11 @@ export class AesirHybridPool {
         binRank(a) - binRank(b) ||
         (b.open_funcs ?? 0) - (a.open_funcs ?? 0),
     )
-    return open[0] ?? null
+    const picked = open[0] ?? null
+    if (picked && !picked.binary) {
+      picked.binary = this.bandBinary(picked)
+    }
+    return picked
   }
 
   private markTried(binary: string, unit: string): void {
@@ -2133,6 +3027,16 @@ export class AesirHybridPool {
     }
     return out
   }
+
+  /** Unit address from a list_units entry or claim candidate (unit/addr/va). */
+  private unitAddrOf(u: CoordUnit | undefined): string {
+    if (!u) return ""
+    const rec = u as unknown as Record<string, unknown>
+    const v = rec.unit ?? rec.addr ?? rec.va ?? rec.id
+    return typeof v === "string" ? v : ""
+  }
+
+  // (unitBinaryOf folded into bandBinary/unitAddrOf call sites.)
 
   private capsHit(): boolean {
     if (this.maxMatches > 0 && this.matches >= this.maxMatches) return true
@@ -2205,11 +3109,25 @@ export class AesirHybridPool {
         const bands = (Array.isArray(bandsRaw) ? bandsRaw : (bandsRaw.bands ?? [])) as CoordBand[]
         const band = this.pickOpenBand(bands)
         if (!band) {
-          await sleepAbortable(this.pollDelayMs, signal)
+          this.emitInfo(
+            "No open functions matched your current tier/bands — waiting 10s before checking again…",
+            workerIndex,
+          )
+          slot.phase = "idle"
+          slot.current_action = "Waiting for open functions…"
+          slot.binary = null
+          slot.unit = null
+          slot.unit_size = null
+          await sleepAbortable(this.noOpenBandBackoffMs, signal)
           continue
         }
-        const binary = band.binary
+        const binary = this.bandBinary(band)
         const sizeBand = this.bandKey(band)
+        this.updateSlotActivity(workerIndex, {
+          phase: "claiming",
+          binary,
+          current_action: `Looking for a ${sizeBand || ""} ${binary} function…`.trim(),
+        })
 
         // Candidates.
         let unitsRaw: CoordUnit[] | { units?: CoordUnit[] }
@@ -2234,7 +3152,7 @@ export class AesirHybridPool {
         }
         const units = (Array.isArray(unitsRaw) ? unitsRaw : (unitsRaw.units ?? [])) as CoordUnit[]
         const candidates = units.filter((u) => {
-          const uid = String(u.unit ?? u.id ?? "")
+          const uid = this.unitAddrOf(u)
           if (!uid) return false
           if (u.state === "paused") return false
           if (u.toolchain_id && u.toolchain_id !== "vc8_sp1") return false
@@ -2246,7 +3164,7 @@ export class AesirHybridPool {
         // Claim: candidate-by-candidate, then band claim.
         const claimAttempts: Array<() => Promise<CoordClaimResponse>> = []
         for (const cand of candidates.slice(0, 3)) {
-          const uid = String(cand.unit ?? cand.id)
+          const uid = this.unitAddrOf(cand)
           claimAttempts.push(() =>
             this.coordClient.claim({
               binary,
@@ -2281,8 +3199,14 @@ export class AesirHybridPool {
             if (signal.aborted) break
             try {
               const resp = await claimAttempts[attemptIdx]!()
-              const respBinary = String(resp.binary ?? resp.claim?.binary ?? binary)
-              const respUnit = String(resp.unit ?? resp.claim?.unit ?? "")
+              const respRec = resp as unknown as Record<string, unknown>
+              const claimRec = (resp.claim ?? {}) as unknown as Record<string, unknown>
+              const respBinary = String(
+                resp.binary ?? respRec.binary_id ?? resp.claim?.binary ?? claimRec.binary_id ?? binary,
+              )
+              const respUnit = String(
+                resp.unit ?? respRec.addr ?? respRec.va ?? resp.claim?.unit ?? claimRec.addr ?? claimRec.va ?? "",
+              )
               if (!respUnit) {
                 this.exhaustedSlots.add(`${binary}|${sizeBand}`)
                 restartLoop = true
@@ -2343,7 +3267,7 @@ export class AesirHybridPool {
                 break
               }
               // 409 claim race (any other 409): mark candidate tried, next.
-              const candUid = candidates[attemptIdx] ? String(candidates[attemptIdx]!.unit ?? candidates[attemptIdx]!.id ?? "") : ""
+              const candUid = candidates[attemptIdx] ? this.unitAddrOf(candidates[attemptIdx]!) : ""
               if (candUid) this.markTried(binary, candUid)
               this.emitTech(`claim race lost for ${binary} ${candUid || sizeBand} (worker ${workerIndex})`, workerIndex)
               break
@@ -2384,14 +3308,34 @@ export class AesirHybridPool {
         }
         this.activeClaims.set(workerIndex, activeClaim)
         slot.state = "claimed"
+        const factsSizeEarly = Number(
+          (claimed.response as unknown as { unit_facts?: { size?: unknown } }).unit_facts?.size,
+        )
+        const claimedSize =
+          Number(claimed.candidate?.size ?? claimed.response.size ?? 0) ||
+          (Number.isFinite(factsSizeEarly) && factsSizeEarly > 0 ? factsSizeEarly : 0)
         slot.current = {
           binary: claimBinary,
           unit: claimUnit,
           fn_name: String(claimed.candidate?.fn_name ?? claimed.response.fn_name ?? ""),
-          size: Number(claimed.candidate?.size ?? claimed.response.size ?? 0) || 0,
+          size: claimedSize,
           attempt: 0,
           best_pct: 0,
         }
+        slot.started_at = Date.now()
+        slot.steps = 0
+        slot.checks = 0
+        slot.best_pct = 0
+        this.updateSlotActivity(workerIndex, {
+          phase: "claiming",
+          binary: claimBinary,
+          unit: claimUnit,
+          unit_size: claimedSize || null,
+          current_action: `Claimed ${claimBinary} ${claimUnit}${claimedSize ? ` (${claimedSize} B)` : ""}`,
+          steps: 0,
+          checks: 0,
+          best_pct: 0,
+        })
 
         try {
           await this.runClaimedUnit({
@@ -2410,6 +3354,12 @@ export class AesirHybridPool {
           if (this.activeClaims.get(workerIndex) === activeClaim) this.activeClaims.delete(workerIndex)
           slot.current = null
           slot.session_id = null
+          slot.phase = "idle"
+          slot.binary = null
+          slot.unit = null
+          slot.unit_size = null
+          slot.current_action = null
+          slot.started_at = null
           if ((slot.state as WorkerSlotState) !== "releasing") slot.state = "idle"
         }
       }
@@ -2418,6 +3368,7 @@ export class AesirHybridPool {
     } finally {
       if (slot.state !== "releasing") slot.state = "idle"
       slot.current = null
+      slot.phase = this.phase === "paused" ? "paused" : "idle"
     }
   }
 
@@ -2444,17 +3395,8 @@ export class AesirHybridPool {
     try {
       await mkdir(packDir, { recursive: true })
       await mkdir(workDir, { recursive: true })
-      const rawFiles = pack?.files
-      if (Array.isArray(rawFiles)) {
-        packFiles = rawFiles
-          .filter((f) => f && typeof f.path === "string")
-          .map((f) => ({ path: f.path, content: String(f.content ?? "") }))
-      } else if (rawFiles && typeof rawFiles === "object") {
-        packFiles = Object.entries(rawFiles as Record<string, string>).map(([path, content]) => ({
-          path,
-          content: String(content ?? ""),
-        }))
-      }
+      packFiles = normalizePackFiles(pack?.files)
+      // (normalizePackFiles is the shared staging parser below.)
       for (const file of packFiles) {
         const target = safeJoinUnder(packDir, file.path)
         if (!target) {
@@ -2481,7 +3423,11 @@ export class AesirHybridPool {
       // `scripts/nwn2check.py` would hand the session a legitimate edit
       // target that IS the checker. Absolute/escaping paths clamp to the
       // workDir basename (never honoured as-is).
-      const raw = pack?.source_path
+      // Real `_packet` puts `source_path` at the top level; `pack.source_path`
+      // is the fallback spelling.
+      const rawTop = (claimed.response as unknown as Record<string, unknown>).source_path
+      const raw: string | undefined =
+        (typeof rawTop === "string" ? rawTop : undefined) ?? pack?.source_path
       if (raw) {
         const joined = safeJoinUnder(workDir, isAbsolute(raw) ? relative(workDir, raw) : raw)
         if (joined) return joined
@@ -2502,7 +3448,12 @@ export class AesirHybridPool {
     const fnName = String(
       claimed.candidate?.fn_name ?? claimed.response.fn_name ?? (claimed.response as AnyRecord).fnName ?? "",
     )
-    const unitSize = Number(claimed.candidate?.size ?? claimed.response.size ?? 0) || 0
+    const factsSize = Number(
+      (claimed.response as unknown as { unit_facts?: { size?: unknown } }).unit_facts?.size,
+    )
+    const unitSize =
+      Number(claimed.candidate?.size ?? claimed.response.size ?? 0) ||
+      (Number.isFinite(factsSize) && factsSize > 0 ? factsSize : 0)
 
     const promptInput: UnitSolvePromptInput = {
       binary,
@@ -2580,33 +3531,180 @@ export class AesirHybridPool {
     let observedAttempts = 0
     let observedAssists = 0
     let observedSubmitted = false
-    const onProgress = (ev: SessionProgressEvent) => {
+    // -- Rich live telemetry: every SSE/tool/check event updates the slot,
+    //    appends a series point, and emits progress + snapshot. --
+    // -- Live token meter + quips for this unit's session --
+    let sessionTokens = { input: 0, output: 0, reasoning: 0 }
+    const recordTokens = (ev: SessionProgressEvent) => {
+      if (
+        typeof ev.tokens_input !== "number" ||
+        typeof ev.tokens_output !== "number" ||
+        typeof ev.tokens_reasoning !== "number"
+      ) {
+        return
+      }
+      const next = {
+        input: Math.max(sessionTokens.input, Math.max(0, Math.trunc(ev.tokens_input))),
+        output: Math.max(sessionTokens.output, Math.max(0, Math.trunc(ev.tokens_output))),
+        reasoning: Math.max(
+          sessionTokens.reasoning,
+          Math.max(0, Math.trunc(ev.tokens_reasoning)),
+        ),
+      }
+      sessionTokens = next
+      this.tokenAggregator.report(workerIndex, next)
+      // Per-slot meter fields (so one slow worker never hides another's work).
+      slot.tokens_input = next.input
+      slot.tokens_output = next.output
+      slot.tokens_reasoning = next.reasoning
+      slot.total_tokens = next.input + next.output + next.reasoning
+      const agg = this.tokenAggregator.snapshot()
+      slot.tokens_per_sec = agg.tokens_per_sec
+    }
+    const onQuip = (quip: { text: string; model: string }) => {
+      const clean = scrubSecrets(String(quip.text ?? ""))
+        .replace(/[\u0000-\u001f\u007f]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, MAX_QUIP_LENGTH)
+        .trim()
+      if (!clean) return
+      const record: AesirQuip = {
+        worker: workerIndex,
+        model: scrubSecrets(String(quip.model ?? this.model ?? "")),
+        text: clean,
+        ts: Date.now(),
+      }
+      slot.last_quip = record
+      this.latestQuip = record
+      const meter = this.tokenAggregator.snapshot()
+      this.emit({
+        kind: "quip",
+        message: clean,
+        text: clean,
+        worker: workerIndex,
+        model: record.model,
+        tokens_input: meter.tokens_input,
+        tokens_output: meter.tokens_output,
+        tokens_reasoning: meter.tokens_reasoning,
+        total_tokens: meter.total_tokens,
+        tokens_per_sec: meter.tokens_per_sec,
+        latest_quip: { ...record },
+      } as unknown as Record<string, unknown>)
+      this.emit({ kind: "snapshot", status: this.snapshotStatus() })
+    }
+
+    const recordActivity = (ev: SessionProgressEvent) => {
       const kind = String(ev.kind ?? ev.type ?? "").toLowerCase()
       const name = String(ev.name ?? ev.tool ?? "")
-      if (/tool|bash|shell|checker|nwn2check|attempt/.test(kind) || /nwn2check|nwn2lint/i.test(name)) {
-        observedAttempts++
-        this.attempts++
-        if (slot.current) slot.current.attempt = observedAttempts
-        this.emit({
-          kind: "progress",
-          message: `worker ${workerIndex} attempt ${observedAttempts} on ${unit}`,
-          worker: workerIndex,
-          attempt: observedAttempts,
-          api_calls: this.apiCalls,
-          attempts: this.attempts,
+      const text = String(ev.message ?? "")
+      // Token + quip events update the meter/quips but never double-count as
+      // steps/checks (and quips still surface as SSE even mid-turn).
+      if (kind === "tokens") {
+        recordTokens(ev)
+        this.updateSlotActivity(workerIndex, {
+          phase: (slot.phase as WorkerPhase | undefined) ?? "thinking",
+          binary,
+          unit,
+          unit_size: unitSize || null,
+          current_action: slot.current_action ?? "AI reading assembly & writing C++…",
+          steps: slot.steps ?? 0,
+          checks: slot.checks ?? 0,
+          best_pct: slot.best_pct ?? 0,
         })
-      } else if (/match|submit/.test(kind) || /submit/i.test(name)) {
-        observedSubmitted = true
-      } else if (/assist|draft|save_draft/.test(kind) || /save_draft|assist/i.test(name)) {
-        observedAssists++
+        return
       }
-      if (typeof ev.matchPct === "number" && slot.current) slot.current.best_pct = ev.matchPct
-      if (typeof ev.bestPct === "number" && slot.current) slot.current.best_pct = ev.bestPct
+      if (kind === "quip") {
+        const quipText = String(ev.quip ?? ev.message ?? "")
+        if (quipText) onQuip({ text: quipText, model: String(ev.model ?? this.model) })
+        return
+      }
+      recordTokens(ev)
+      const isToolLike =
+        /tool|thinking|assistant|bash|shell/.test(kind) || ev.steps !== undefined || ev.current_action !== undefined
+      const isCheck =
+        /compiling|nwn2check|nwn2lint|attempt|checker/.test(kind) ||
+        /nwn2check|nwn2lint/i.test(name) ||
+        /Compiling with VC/i.test(text)
+      const isSubmit = /submit/.test(kind) || /submit/i.test(name) || ev.phase === "submitting"
+      const isAssist = /assist|draft|save_draft/.test(kind) || /save_draft|assist/i.test(name)
+      const pct =
+        typeof ev.bestPct === "number"
+          ? ev.bestPct
+          : typeof ev.matchPct === "number"
+            ? ev.matchPct
+            : typeof (ev as AnyRecord).pct === "number"
+              ? ((ev as AnyRecord).pct as number)
+              : undefined
+
+      if (isCheck) {
+        observedAttempts++
+        // Driver reports a delta (`checks: 1` per event); count each event once.
+        this.attempts++
+        slot.checks = Math.max(slot.checks ?? 0, observedAttempts)
+        if (slot.current) slot.current.attempt = observedAttempts
+      } else if (isToolLike) {
+        // Generic tool calls still count as a step but not a checker attempt,
+        // unless the driver also flagged a check via name/text.
+        if (slot.steps !== undefined) slot.steps = (slot.steps ?? 0) + 1
+        else slot.steps = 1
+        if (/nwn2check|nwn2lint|attempt/i.test(name) || /tool|bash|shell|checker|nwn2check|attempt/.test(kind)) {
+          observedAttempts++
+          this.attempts++
+          slot.checks = Math.max(slot.checks ?? 0, observedAttempts)
+          if (slot.current) slot.current.attempt = observedAttempts
+        }
+      }
+      if (isSubmit) observedSubmitted = true
+      if (isAssist) observedAssists++
+      if (typeof ev.steps === "number") slot.steps = Math.max(slot.steps ?? 0, ev.steps)
+      if (typeof ev.checks === "number" && ev.checks > 0 && !isCheck) {
+        slot.checks = Math.max(slot.checks ?? 0, observedAttempts)
+      }
+
+      const phase: WorkerPhase =
+        (ev.phase as WorkerPhase | undefined) ??
+        (isSubmit ? "submitting" : isCheck ? "compiling" : isToolLike ? "thinking" : (slot.phase ?? "thinking"))
+      const actionText =
+        ev.current_action ??
+        ev.action ??
+        (isCheck
+          ? "Compiling with VC++ 2005 (nwn2check.py)…"
+          : isSubmit
+            ? `Submitting ${binary} ${unit}…`
+            : ev.message && ev.message.trim()
+              ? ev.message
+              : "AI reading assembly & writing C++…")
+      slot.phase = phase
+      slot.binary = binary
+      slot.unit = unit
+      slot.unit_size = unitSize || slot.unit_size || null
+      slot.current_action = actionText
+      if (slot.session_id == null && ev.sessionId) slot.session_id = ev.sessionId
+      if (typeof pct === "number" && Number.isFinite(pct)) {
+        slot.best_pct = Math.max(slot.best_pct ?? 0, pct)
+        if (slot.current) slot.current.best_pct = slot.best_pct
+      }
+      if (slot.current && isCheck) slot.current.attempt = Math.max(slot.current.attempt ?? 0, slot.checks ?? 0)
+
+      // One `this.attempts` increment per observed checker/tool event above;
+      // generic thinking events advance steps without inflating attempts.
+      this.updateSlotActivity(workerIndex, {
+        phase,
+        binary,
+        unit,
+        unit_size: unitSize || null,
+        current_action: actionText,
+        steps: slot.steps ?? 0,
+        checks: slot.checks ?? 0,
+        best_pct: slot.best_pct ?? 0,
+        session_id: slot.session_id ?? undefined,
+      })
       const evKind = String(ev.kind ?? ev.type ?? "")
-      if (evKind === "error") {
-        this.emitError(String(ev.message ?? "session error"), workerIndex)
-      }
+      if (evKind === "error") this.emitError(String(ev.message ?? "session error"), workerIndex)
     }
+    const onProgress = recordActivity
+    const onActivity = recordActivity
 
     const req: SessionRunRequest = {
       workerIndex,
@@ -2653,20 +3751,55 @@ export class AesirHybridPool {
       timeoutMs: this.unitTimeoutMs,
       onEvent: onProgress,
       onProgress,
+      onActivity,
+      onQuip,
       onSessionCreated: (sessionId) => {
         slot.session_id = sessionId
         handle.sessionId = sessionId
         handle.session_id = sessionId
+        this.updateSlotActivity(workerIndex, {
+          phase: "thinking",
+          binary,
+          unit,
+          unit_size: unitSize || null,
+          current_action: "AI reading assembly & writing C++…",
+          session_id: sessionId,
+        })
       },
     }
 
     slot.state = "solving"
-    this.emit({
-      kind: "progress",
-      message: `worker ${workerIndex} solving ${unit} (${binary})`,
-      worker: workerIndex,
-      attempt: 0,
+    this.updateSlotActivity(workerIndex, {
+      phase: "thinking",
+      binary,
+      unit,
+      unit_size: unitSize || null,
+      current_action: `Claimed ${binary} ${unit}${unitSize ? ` (${unitSize} B)` : ""} — AI reading assembly & writing C++…`,
+      steps: slot.steps ?? 0,
+      checks: slot.checks ?? 0,
+      best_pct: slot.best_pct ?? 0,
     })
+    // Periodic heartbeat while inside the session so the UI never flatlines.
+    const heartbeatTimer =
+      this.heartbeatMs > 0
+        ? setInterval(() => {
+            if (unitController.signal.aborted) return
+            this.updateSlotActivity(workerIndex, {
+              phase: (slot.phase as WorkerPhase | undefined) ?? "thinking",
+              binary,
+              unit,
+              unit_size: unitSize || slot.unit_size || null,
+              current_action:
+                slot.current_action ?? "AI reading assembly & writing C++…",
+              steps: slot.steps ?? 0,
+              checks: slot.checks ?? 0,
+              best_pct: slot.best_pct ?? 0,
+            })
+          }, this.heartbeatMs)
+        : null
+    const stopHeartbeat = () => {
+      if (heartbeatTimer) clearInterval(heartbeatTimer)
+    }
 
     const runFn =
       this.sessionDriver.run ??
@@ -2685,6 +3818,7 @@ export class AesirHybridPool {
       crashed = !(e instanceof Error && e.name === "AbortError") && !unitController.signal.aborted
       rawResult = undefined
     } finally {
+      stopHeartbeat()
       clearTimeout(timer)
       signal.removeEventListener?.("abort", onPoolAbort)
       this.activeSessions.delete(workerIndex)
@@ -2699,6 +3833,19 @@ export class AesirHybridPool {
       unitSize,
     )
     if (result.sessionId) slot.session_id = result.sessionId
+
+    // Final token reconciliation from the driver result (monotonic: never
+    // lower a worker's meter, and only adds if the result beats live totals).
+    if (result.totalTokens > 0 || result.tokensInput > 0 || result.tokensOutput > 0 || result.tokensReasoning > 0) {
+      recordTokens({
+        kind: "tokens",
+        tokens_input: result.tokensInput,
+        tokens_output: result.tokensOutput,
+        tokens_reasoning: result.tokensReasoning,
+        total_tokens: result.totalTokens,
+        tokens_per_sec: 0,
+      })
+    }
 
     // Stats deltas (result beats observed counts when it reports them).
     const attemptsDelta = result.attempts > 0 ? result.attempts : observedAttempts
@@ -2716,6 +3863,8 @@ export class AesirHybridPool {
       this.matches++
       this.bytes += result.bytes > 0 ? result.bytes : unitSize
       if (result.matchPct !== undefined && slot.current) slot.current.best_pct = result.matchPct
+      slot.phase = "submitting"
+      slot.current_action = `Matched ${binary} ${unit} — submitting…`
       this.pushSeriesPoint()
       this.emit({
         kind: "match",

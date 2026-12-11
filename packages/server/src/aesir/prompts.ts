@@ -172,6 +172,10 @@ export function buildUnitSolvePrompt(params: UnitSolvePromptParams): string {
     "- save_draft: for a near-miss assist at >=50% match that improved on the starting draft, save the draft via save_draft so it can be shared for co-credit.",
     `- submit: only on MATCH-BYTES with clean lint, call submit with binary ${binary}, unit ${unit}, agent_id ${agentId} and the matched source.`,
     "",
+    "Optional funny quips (dashboard only)",
+    "- Outside of code blocks (in your normal assistant chat text ONLY), once every few tool turns you may emit a single short, funny 1-line quip prefixed with `[QUIP] ` for the human watching the SETI@home dashboard (e.g. `[QUIP] I am trying my hardest now, human.`, `[QUIP] You try decoding a bunch of nonsensical numbers, human.`, `[QUIP] VC++ 2005 just swapped eax and ecx purely out of spite.`, `[QUIP] Only 4 bytes off — I can smell the match!`).",
+    "- STRICT RULE: NEVER put `[QUIP]`, jokes, or any mention of AI/models/tools inside `.cpp` files or code comments (must remain 100% compliant with `nwn2lint` Q1-Q15!).",
+    "",
     `Budget: at most ${attempts} checker attempts for this unit.`,
     "Finish by stating MATCH-BYTES (after submit) or gave up with the best match percent reached.",
   ]
