@@ -14,7 +14,7 @@ fn main() {
             .set("FileDescription", "Project Aesir Contributor")
             .set("ProductName", "Project Aesir Contributor")
             .set("LegalCopyright", "Project Aesir Contributors")
-            .set_version_info(0x0409, "040904B0") // LANG_EN_US / SUBLANG_EN_US, codepage 1200
+            .set_language(0x0409) // LANG_EN_US / SUBLANG_EN_US
             .compile()
             .expect("winresource compile");
     }
