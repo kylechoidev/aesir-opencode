@@ -209,6 +209,35 @@ describe("public exports", () => {
     expect(model("gpt-5.4", { apiKey: "fixture" }).api.name).toBe("responses")
   })
 
+  test("every provider path exports Settings and every language provider path except opencode exports model", async () => {
+    const providers = await import("@opencode/ai/providers")
+    const providerFns = new Set<unknown>(Object.values(providers).filter((value) => typeof value === "function"))
+    const entries = Object.entries(manifest.exports).filter(([path]) => path.startsWith("./providers/"))
+    const results = await Promise.all(
+      entries.map(async ([path, target]) => {
+        const mod = (await import(`@opencode/ai${path.slice(1)}`)) as Record<string, unknown>
+        const source = await Bun.file(new URL(`../${target.slice(2)}`, import.meta.url)).text()
+        const fn = Object.values(mod).find((value) => providerFns.has(value)) as
+          | ((settings: Record<string, never>) => { readonly apis: Record<string, unknown> })
+          | undefined
+        const expectsModel =
+          fn === undefined ? true : fn({}).apis.language !== undefined && path !== "./providers/opencode"
+        const hasModel = typeof mod.model === "function"
+        const hasSettings =
+          /\bexport\s+(?:type|interface)\s+Settings\b/.test(source) ||
+          /\bexport\s+(?:type\s+)?\{[^}]*\bSettings\b[^}]*\}/.test(source) ||
+          /\bexport\s+\*\s+from\b/.test(source)
+        return { path, expectsModel, hasModel, hasSettings }
+      }),
+    )
+    expect(results.filter((item) => !item.hasSettings).map((item) => item.path)).toEqual([])
+    expect(
+      results
+        .filter((item) => item.hasModel !== item.expectsModel)
+        .map((item) => `${item.path}: expected model=${item.expectsModel}, got ${item.hasModel}`),
+    ).toEqual([])
+  })
+
   test("provider functions build models on each of their APIs", () => {
     expect(openai({ apiKey: "fixture" }).model("gpt-5.4").api.name).toBe("responses")
     expect(cloudflareAIGateway({ accountId: "fixture", gatewayApiKey: "fixture" }).model).toBeFunction()

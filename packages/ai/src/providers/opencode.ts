@@ -77,4 +77,7 @@ export const opencode = Provider.make({
 
 export type Settings = Provider.SettingsOf<typeof opencode>
 
+// No top-level `model` export: `Provider.entrypoint` skips the bundled catalog and pins the first language API
+// (`chat-completions`), whereas OpenCode routes language models across six APIs and three endpoints.
+
 export * as OpenCode from "./opencode.js"

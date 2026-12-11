@@ -2,9 +2,17 @@ import { OpenAIChat } from "../src/protocols/openai-chat.js"
 import { Provider } from "../src/provider.js"
 import { AmazonBedrock } from "../src/providers/amazon-bedrock.js"
 import { Anthropic } from "../src/providers/anthropic.js"
+import { AssemblyAI } from "../src/providers/assemblyai.js"
 import { Azure } from "../src/providers/azure.js"
+import { BytePlus } from "../src/providers/byteplus.js"
+import { Cartesia } from "../src/providers/cartesia.js"
+import { Deepgram } from "../src/providers/deepgram.js"
+import { ElevenLabs } from "../src/providers/elevenlabs.js"
 import { Groq } from "../src/providers/groq.js"
 import { OpenAI } from "../src/providers/openai.js"
+import { OpenCode } from "../src/providers/opencode.js"
+import { TypeSafeAI } from "../src/providers/typesafe-ai.js"
+import { Volcengine } from "../src/providers/volcengine.js"
 
 type Equal<A, B> = [A, B] extends [B, A] ? true : false
 type Assert<T extends true> = T
@@ -68,3 +76,22 @@ void (true satisfies BedrockOwn)
 void (true satisfies MantleMessages)
 void (true satisfies MantleEffort)
 void (true satisfies MantleOwn)
+
+// Media-only and multi-API providers also export `Settings` derived from their provider function.
+type AssemblyAISettings = Assert<Equal<AssemblyAI.Settings, Provider.SettingsOf<typeof AssemblyAI.assemblyai>>>
+type BytePlusSettings = Assert<Equal<BytePlus.Settings, Provider.SettingsOf<typeof BytePlus.byteplus>>>
+type CartesiaSettings = Assert<Equal<Cartesia.Settings, Provider.SettingsOf<typeof Cartesia.cartesia>>>
+type DeepgramSettings = Assert<Equal<Deepgram.Settings, Provider.SettingsOf<typeof Deepgram.deepgram>>>
+type ElevenLabsSettings = Assert<Equal<ElevenLabs.Settings, Provider.SettingsOf<typeof ElevenLabs.elevenlabs>>>
+type OpenCodeSettings = Assert<Equal<OpenCode.Settings, Provider.SettingsOf<typeof OpenCode.opencode>>>
+type TypeSafeAISettings = Assert<Equal<TypeSafeAI.Settings, Provider.SettingsOf<typeof TypeSafeAI.typesafeAI>>>
+type VolcengineSettings = Assert<Equal<Volcengine.Settings, Provider.SettingsOf<typeof Volcengine.volcengine>>>
+
+void (true satisfies AssemblyAISettings)
+void (true satisfies BytePlusSettings)
+void (true satisfies CartesiaSettings)
+void (true satisfies DeepgramSettings)
+void (true satisfies ElevenLabsSettings)
+void (true satisfies OpenCodeSettings)
+void (true satisfies TypeSafeAISettings)
+void (true satisfies VolcengineSettings)
