@@ -26,9 +26,14 @@ const toolResultValueSchema = Schema.Union([
 export type ToolResultValue = Schema.Schema.Type<typeof toolResultValueSchema>
 const isToolResultValue = Schema.is(toolResultValueSchema)
 
+/** @internal Default wire representation for a raw tool result value: a string is text, anything else is JSON. */
+export const defaultToolResultValue = (value: unknown): ToolResultValue =>
+  typeof value === "string" ? { type: "text", value } : { type: "json", value }
+
 export const ToolResultValue = withStatics(toolResultValueSchema, {
-  make: (value: unknown, type: ToolResultValue["type"] = "json"): ToolResultValue => {
+  make: (value: unknown, type?: ToolResultValue["type"]): ToolResultValue => {
     if (isToolResultValue(value)) return value
+    if (type === undefined) return defaultToolResultValue(value)
     if (type === "content") return { type, value: Array.isArray(value) ? value : [] }
     return { type, value }
   },
