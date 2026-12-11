@@ -28,14 +28,16 @@ files directly (or embed them cleanly). Visual language matches
      with a `Saved ✓` badge (the raw key is **never echoed back**), Test Connection,
      optional Custom Base URL (only for the custom provider), and a
      helpers/session-caps drawer (workers, max API calls, max matches).
-- **Meta AI Ember 1.1:** simply pre-selected by default with a helpful link to
-  [dev.meta.ai](https://dev.meta.ai). There are **zero restrictions** on it in this UI —
-  no promo cutoff countdown, no auto-stop warning, no nag modal, no upsell. Users can
-  switch freely to any other provider (OpenCode Go, OpenRouter, Gemini, Anthropic,
-  OpenAI, DeepSeek, Custom OpenAI-compatible URL) with remembered per-provider keys
-  and models. The provider list is rendered from `GET /aesir/providers` in curated
-  order (Meta Ember first); a built-in fallback list with the same order is used only
-  if the server hasn't answered yet.
+- **Neutral provider default:** no provider is pre-selected for fresh users —
+  the dropdown starts on a "Choose an AI provider…" placeholder and the user
+  picks freely (OpenRouter, OpenCode Go, Google Gemini, Anthropic Claude,
+  OpenAI, DeepSeek, Meta AI Ember, Custom OpenAI-compatible). Meta AI Ember 1.1
+  (with a helpful link to [dev.meta.ai](https://dev.meta.ai) when selected) has
+  **zero restrictions** in this UI — no promo cutoff countdown, no auto-stop
+  warning, no nag modal, no upsell. Users can switch freely between providers
+  with remembered per-provider keys and models. The provider list is rendered
+  from `GET /aesir/providers` in that neutral order; a built-in fallback list
+  with the same order is used only if the server hasn't answered yet.
 - **Live session impact tiles:** Functions Matched, Bytes Matched, Near-Miss Assists,
   Active Helpers — driven by SSE `snapshot`/`match`/`assist` events and the community
   progress endpoint.

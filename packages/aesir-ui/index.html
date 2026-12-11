@@ -116,17 +116,22 @@
       </details>
 
       <label class="field-label" for="provider-select">AI provider</label>
-      <select id="provider-select" class="full-width"></select>
+      <select id="provider-select" class="full-width">
+        <option value="">Choose an AI provider…</option>
+      </select>
 
       <div id="meta-help" class="alert alert-gold small" hidden>
-        Meta Ember 1.1 is pre-selected for you — simply paste a Meta API key below when you&rsquo;re ready.
+        Meta Ember 1.1 — paste a Meta API key below when you&rsquo;re ready.
         Get one at <a href="https://dev.meta.ai" target="_blank" rel="noopener">dev.meta.ai ↗</a>.
-        Prefer another company? Just pick it above — everything works the same.
       </div>
       <p id="provider-help" class="small muted" aria-live="polite"></p>
 
       <label class="field-label" for="model-select">Model</label>
-      <select id="model-select" class="full-width"></select>
+      <div class="row">
+        <select id="model-select" class="grow"></select>
+        <button type="button" id="btn-refresh-models" class="btn btn-sm btn-ghost" title="Fetch the live model list from this provider">↻ Refresh</button>
+      </div>
+      <p id="model-hint" class="small muted" aria-live="polite"></p>
       <label class="field-label" for="model-custom">Custom model <span class="muted">(optional)</span></label>
       <input type="text" id="model-custom" class="full-width" autocomplete="off" spellcheck="false"
              placeholder="Type a model id and press Enter to use it">

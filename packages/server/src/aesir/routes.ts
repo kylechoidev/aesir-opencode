@@ -57,9 +57,12 @@ import { ensureKit, ensureToolchain, resolvePythonCommand, type ProgressInfo } f
 import { PairingManager, type PairingState } from "./pairing"
 import {
   AESIR_PROVIDERS,
+  fetchLiveProviderModels,
   getAesirProvider,
+  loadProvidersCatalog,
   redactSecret,
   testProviderConnection,
+  type AesirProviderPreset,
   type ProviderSelection,
 } from "./providers"
 import type {
@@ -570,6 +573,16 @@ export interface AesirControllerOptions {
   coordBaseUrl?: string
   /** Injected fetch for provider tests (default: global fetch). */
   providerFetch?: typeof fetch
+  /**
+   * Injected fetch for the Tier-1 remote provider catalog
+   * (`GET {coordBaseUrl}/aesir-providers.json`). Falls back to
+   * `providerFetch`, then global fetch. Tests inject a fake remote.
+   */
+  catalogFetch?: typeof fetch
+  /** Coordinator origin for the remote catalog (defaults to the bundled origin). */
+  catalogBaseUrl?: string
+  /** Disable the Tier-1 remote catalog (bundled registry only). */
+  disableRemoteCatalog?: boolean
   workspace?: string
   dataDir?: string
   uiDir?: string
@@ -1129,10 +1142,124 @@ export class AesirController {
 
   // -- providers -----------------------------------------------------------
 
+  /** Effective catalog base URL for the Tier-1 remote fetch. */
+  private catalogBaseUrl(): string | undefined {
+    return this.opts.catalogBaseUrl ?? this.opts.coordBaseUrl ?? this.coordClient?.baseUrl
+  }
+
+  /**
+   * Tier 1 catalog (cached per controller): validated remote
+   * `aesir-providers.json` merged over the bundled registry, falling back
+   * silently to cache/bundled on any failure. `forceRefresh` bypasses the
+   * 1-hour on-disk cache. Never throws.
+   */
+  async loadProviderCatalog(forceRefresh = false): Promise<AesirProviderPreset[]> {
+    if (this.opts.disableRemoteCatalog) return [...AESIR_PROVIDERS]
+    try {
+      const result = await loadProvidersCatalog({
+        dataDir: this.configStore.dir,
+        coordinatorBaseUrl: this.catalogBaseUrl(),
+        fetchImpl: this.opts.catalogFetch ?? this.opts.providerFetch ?? this.opts.coordFetch,
+        forceRefresh,
+      })
+      return result.providers
+    } catch {
+      return [...AESIR_PROVIDERS]
+    }
+  }
+
+  /** Catalog preset lookup (remote-merged), falling back to the bundled registry. */
+  private async catalogPreset(providerId: string): Promise<AesirProviderPreset | undefined> {
+    const catalog = await this.loadProviderCatalog()
+    const key = providerId.trim().toLowerCase()
+    return catalog.find((p) => p.id === key) ?? getAesirProvider(providerId)
+  }
+
+  /**
+   * Tier 2 — live `/models` discovery for one provider. Uses the supplied
+   * (ephemeral) key or the saved key for that provider; the key itself is
+   * NEVER returned. Falls back to the remote ("remote") / bundled
+   * ("bundled") model list when the live endpoint has no key or fails, so
+   * the UI always has something to show.
+   */
+  async fetchProviderModels(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const cfg = await this.configStore.load()
+    const requested = str(body.provider_id) ?? str(body.providerId) ?? str(body.provider) ?? cfg.providerId
+    if (!requested) {
+      return {
+        ok: false,
+        provider_id: "",
+        models: [],
+        source: "bundled",
+        count: 0,
+        error_code: "missing_provider",
+        message: "Choose an AI provider first.",
+      }
+    }
+    const preset = await this.catalogPreset(requested)
+    const resolvedId = preset?.id ?? requested
+    const bundled = getAesirProvider(resolvedId) ?? preset
+    const baseUrl =
+      str(body.base_url) ??
+      str(body.baseURL) ??
+      str(body.baseUrl) ??
+      (resolvedId === "custom" ? cfg.customBaseUrl || undefined : undefined)
+    const ephemeralKey = str(body.api_key) ?? str(body.apiKey)
+    const storedKey = cfg.apiKeyByProvider[resolvedId]
+    const refreshCatalog = body.refresh_catalog === true || body.refreshCatalog === true
+    const catalog = await this.loadProviderCatalog(refreshCatalog)
+    const catalogPreset = catalog.find((p) => p.id === resolvedId) ?? bundled
+
+    const selection: ProviderSelection = {
+      providerId: resolvedId,
+      ...(bundled?.defaultModel ? { model: bundled.defaultModel } : {}),
+      ...(baseUrl ? { base_url: baseUrl } : {}),
+    }
+    const live = await fetchLiveProviderModels(selection, ephemeralKey ?? storedKey, {
+      fetchImpl: this.opts.providerFetch,
+      timeoutMs: 15_000,
+    })
+    if (live.ok) {
+      return {
+        ok: true,
+        provider_id: live.providerId,
+        models: live.models,
+        source: "live",
+        count: live.models.length,
+        ...(live.status !== undefined ? { status: live.status } : {}),
+        message: scrub(live.message),
+      }
+    }
+    // Fallbacks (never leak the key; the live error is scrubbed upstream).
+    const remoteModels = catalogPreset?.models ?? []
+    if (remoteModels.length > 0 && catalogPreset && bundled && catalogPreset !== bundled) {
+      return {
+        ok: false,
+        provider_id: resolvedId,
+        models: [...remoteModels],
+        source: "remote",
+        count: remoteModels.length,
+        error_code: live.errorCode ?? "live_unavailable",
+        message: scrub(live.message),
+      }
+    }
+    const bundledModels = bundled?.models ?? []
+    return {
+      ok: false,
+      provider_id: resolvedId,
+      models: [...bundledModels],
+      source: "bundled",
+      count: bundledModels.length,
+      error_code: live.errorCode ?? "live_unavailable",
+      message: scrub(live.message),
+    }
+  }
+
   async listProviders(): Promise<{ providers: ProviderPreset[]; selected: SelectedModel }> {
     const cfg = await this.configStore.load()
     const selected: SelectedModel = { provider_id: cfg.providerId, model_id: cfg.model, variant: null }
-    const providers: ProviderPreset[] = AESIR_PROVIDERS.map((preset) => {
+    const catalog = await this.loadProviderCatalog()
+    const providers: ProviderPreset[] = catalog.map((preset) => {
       const hasKey = Boolean(cfg.apiKeyByProvider[preset.id])
       const remembered = cfg.modelByProvider[preset.id]
       const models = preset.models.map((id) => ({
@@ -1177,10 +1304,34 @@ export class AesirController {
   async testProvider(body: Record<string, unknown>): Promise<Record<string, unknown>> {
     const cfg = await this.configStore.load()
     const providerId = str(body.provider_id) ?? str(body.providerId) ?? cfg.providerId
-    const preset = getAesirProvider(providerId)
+    if (!providerId) {
+      return {
+        ok: false,
+        status: null,
+        latency_ms: 0,
+        latencyMs: 0,
+        models_seen: null,
+        probe_used: "models",
+        probeUsed: "models",
+        provider_id: "",
+        model_id: null,
+        base_url: "",
+        message: "Choose an AI provider first.",
+        error_code: "missing_provider",
+        errorCode: "missing_provider",
+      }
+    }
+    const preset = await this.catalogPreset(providerId)
     const resolvedId = preset?.id ?? providerId
+    const bundledPreset = getAesirProvider(resolvedId) ?? preset
     const modelId =
-      str(body.model_id) ?? str(body.modelId) ?? str(body.model) ?? cfg.modelByProvider[resolvedId] ?? preset?.defaultModel ?? undefined
+      str(body.model_id) ??
+      str(body.modelId) ??
+      str(body.model) ??
+      cfg.modelByProvider[resolvedId] ??
+      bundledPreset?.defaultModel ??
+      preset?.defaultModel ??
+      undefined
     const baseUrl = str(body.base_url) ?? str(body.baseURL) ?? (resolvedId === "custom" ? cfg.customBaseUrl || undefined : undefined)
     const ephemeralKey = str(body.api_key) ?? str(body.apiKey)
     const storedKey = cfg.apiKeyByProvider[resolvedId]
@@ -1207,6 +1358,12 @@ export class AesirController {
       model_id: result.model,
       base_url: result.baseURL,
       message: scrub(result.message),
+    }
+    // Tier 2: when the /models probe succeeds, hand the discovered ids to
+    // the UI so its dropdown updates immediately (ids only — no secrets).
+    if (result.ok && result.models && result.models.length > 0) {
+      out.models = [...result.models]
+      out.model_count = result.models.length
     }
     if (result.errorCode) {
       out.error_code = result.errorCode
@@ -1621,10 +1778,21 @@ export class AesirController {
     // accept provider_id/model_id/base_url here too for direct API callers).
     const providerId =
       str(body.provider_id) ?? str(body.providerId) ?? str(body.provider) ?? cfg.providerId
+    if (!providerId) {
+      throw new HttpProblem(400, "missing_provider", "Choose an AI provider first, then press Start Helping.")
+    }
     const preset = getAesirProvider(providerId)
     const resolvedId = preset?.id ?? providerId
     const modelId =
-      str(body.model_id) ?? str(body.modelId) ?? str(body.model) ?? cfg.modelByProvider[resolvedId] ?? preset?.defaultModel ?? cfg.model
+      str(body.model_id) ??
+      str(body.modelId) ??
+      str(body.model) ??
+      cfg.modelByProvider[resolvedId] ??
+      preset?.defaultModel ??
+      cfg.model
+    if (!modelId) {
+      throw new HttpProblem(400, "missing_model", "Choose a model for this provider, then press Start Helping.")
+    }
     const baseUrl = str(body.base_url) ?? str(body.baseURL) ?? (resolvedId === "custom" ? cfg.customBaseUrl || undefined : undefined)
     const workers = intInRange(body.workers ?? body.workerCount, 1, 12, cfg.workerCount)
     const maxApiCalls = intInRange(body.max_api_calls_session ?? body.maxApiCalls, 1, 100_000, Math.max(1, cfg.maxApiCalls))
@@ -2146,6 +2314,19 @@ export function createAesirRouter(controller: AesirController): Hono {
       return c.json(result)
     } catch (err) {
       return jsonError(c, 400, "invalid_config", scrub(errorMessageOf(err)))
+    }
+  })
+
+  // Tier 2 live discovery: { provider_id, api_key?, base_url?, refresh_catalog? }
+  // -> { ok, provider_id, models, source: "live"|"remote"|"bundled", count }.
+  // The key (supplied or saved) is used server-side only — NEVER echoed.
+  app.post("/providers/models", async (c) => {
+    const body = await readJsonBody(c)
+    try {
+      const result = await controller.fetchProviderModels(body)
+      return c.json(result)
+    } catch (err) {
+      return jsonError(c, 500, "models_failed", scrub(errorMessageOf(err)))
     }
   })
 

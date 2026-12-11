@@ -4,10 +4,11 @@
    The server serves this file (and graph.js / styles.css) directly.
 
    Strict SETI@home mode: friendly, clean, one Start/Stop button for
-   non-programmers. Meta AI Ember 1.1 is simply pre-selected by default
-   (helpful link to dev.meta.ai) and users can freely switch to any other
-   provider with remembered per-provider keys & models — completely free,
-   simple, and welcoming for everyone.
+   non-programmers. NO provider is pre-selected by default: fresh users
+   see a "Choose an AI provider…" placeholder and pick freely (Meta AI
+   Ember stays in the neutral list with zero restrictions, just not
+   promoted). Per-provider keys & models are remembered independently —
+   completely free, simple, and welcoming for everyone.
 
    Endpoints (specs 02 §3, 03 §6, 04 §2.9–2.12):
      GET  /aesir/status            snapshot (setup / pairing / account / pool)
@@ -21,7 +22,8 @@
      POST /aesir/pick-folder       folder picker fallback (plain browser)
      GET  /aesir/providers         curated providers + live models
      GET|POST /aesir/config        selection, provider defs, keys (write-only)
-     POST /aesir/providers/test    cheap connection probe
+     POST /aesir/providers/test    cheap connection probe (+ live models)
+     POST /aesir/providers/models  live model discovery (Tier 2)
      POST /aesir/worker/start      Start Helping
      POST /aesir/worker/stop       Stop Helping
      GET  /aesir/events            SSE stream (auto-reconnect)
@@ -206,6 +208,8 @@ const els = {
   metaHelp: $("meta-help"),
   providerHelp: $("provider-help"),
   modelSelect: $("model-select"),
+  btnRefreshModels: $("btn-refresh-models"),
+  modelHint: $("model-hint"),
   modelCustom: $("model-custom"),
   customBaseRow: $("custom-base-row"),
   customBaseUrl: $("custom-base-url"),
@@ -1520,21 +1524,22 @@ async function saveManualKey() {
 
 /* -------------------------------------------------------------- providers */
 
-/* Built-in fallback (curated order, spec 02 §3.3) used only if the local
-   server hasn't answered /aesir/providers yet. Meta Ember first. */
+/* Built-in fallback (neutral curated order, spec 02 §3.3) used only if the
+   local server hasn't answered /aesir/providers yet. OpenRouter first,
+   Meta Ember in its neutral position — nothing is pre-selected. */
 const FALLBACK_PROVIDERS = [
+  { id: "openrouter", provider_id: "openrouter", name: "OpenRouter", company: "OpenRouter", env_vars: ["OPENROUTER_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "opencode-go", provider_id: "opencode-go", name: "OpenCode Go", company: "OpenCode", env_vars: ["OPENCODE_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "google", provider_id: "google", name: "Gemini (Google)", company: "Google", env_vars: ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "anthropic", provider_id: "anthropic", name: "Anthropic", company: "Anthropic", env_vars: ["ANTHROPIC_API_KEY"], models: [{ id: "claude-sonnet-4-5", name: "claude-sonnet-4-5" }], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "openai", provider_id: "openai", name: "OpenAI", company: "OpenAI", env_vars: ["OPENAI_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
+  { id: "deepseek", provider_id: "deepseek", name: "DeepSeek", company: "DeepSeek", env_vars: ["DEEPSEEK_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
   {
     id: "meta_ember", provider_id: "meta_ember", name: "Meta AI — Ember 1.1", company: "Meta",
     base_url: "https://api.meta.ai/v1", env_vars: ["META_API_KEY", "META_MODEL_API_KEY"],
     default_model: "muse-ember-1.1", models: [{ id: "muse-ember-1.1", name: "Muse Ember 1.1" }],
     connected: false, promotion: null, restrictions: [], custom: { base_url_editable: false, model_input: true },
   },
-  { id: "google", provider_id: "google", name: "Gemini (Google)", company: "Google", env_vars: ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
-  { id: "anthropic", provider_id: "anthropic", name: "Anthropic", company: "Anthropic", env_vars: ["ANTHROPIC_API_KEY"], models: [{ id: "claude-sonnet-4-5", name: "claude-sonnet-4-5" }], connected: false, custom: { base_url_editable: false, model_input: true } },
-  { id: "openrouter", provider_id: "openrouter", name: "OpenRouter", company: "OpenRouter", env_vars: ["OPENROUTER_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
-  { id: "opencode-go", provider_id: "opencode-go", name: "OpenCode Go", company: "OpenCode", env_vars: ["OPENCODE_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
-  { id: "openai", provider_id: "openai", name: "OpenAI", company: "OpenAI", env_vars: ["OPENAI_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
-  { id: "deepseek", provider_id: "deepseek", name: "DeepSeek", company: "DeepSeek", env_vars: ["DEEPSEEK_API_KEY"], models: [], connected: false, custom: { base_url_editable: false, model_input: true } },
   { id: "custom", provider_id: "custom", name: "Custom (OpenAI-compatible)", company: "Custom", models: [], connected: false, custom: { base_url_editable: true, model_input: true } },
 ];
 
@@ -1583,16 +1588,39 @@ function currentModelId() {
   return els.modelSelect.value || "";
 }
 
-function renderModels(provider, preferredModel = "") {
+/** Subtle status line under the model picker (Tier 2/3). */
+function setModelHint(text) {
+  if (els.modelHint) els.modelHint.textContent = text ? scrub(text) : "";
+}
+
+/** Default hint for the current provider (built-in list posture). */
+function defaultModelHint(provider) {
+  if (!provider) return "Choose an AI provider above, then pick a model — or type any model id below.";
+  const n = Array.isArray(provider.models) ? provider.models.length : 0;
+  if (n > 0) return `Using built-in list (${n} model${n === 1 ? "" : "s"}) — enter a key & press ↻ Refresh for live models.`;
+  return "No built-in models yet — enter a key & press ↻ Refresh, or type any model id below.";
+}
+
+function renderModels(provider, preferredModel = "", source = "") {
   const models = provider ? provider.models : [];
   const prev = preferredModel || currentModelId();
   els.modelSelect.replaceChildren();
+  if (!provider) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "Choose an AI provider first…";
+    els.modelSelect.appendChild(opt);
+    els.modelSelect.value = "";
+    setModelHint("");
+    return;
+  }
   if (models.length === 0) {
     const opt = document.createElement("option");
     opt.value = "";
     opt.textContent = "Models load from your provider — or type one below";
     els.modelSelect.appendChild(opt);
     els.modelSelect.value = "";
+    setModelHint(defaultModelHint(provider));
     return;
   }
   for (const m of models) {
@@ -1607,10 +1635,27 @@ function renderModels(provider, preferredModel = "") {
     ? provider.default_model
     : models[0].id;
   els.modelSelect.value = valid ? prev : fallback;
+  if (source === "live") {
+    setModelHint(`${models.length} live model${models.length === 1 ? "" : "s"} loaded from endpoint`);
+  } else if (source === "remote") {
+    setModelHint(`${models.length} models loaded from the Project Aesir catalog — press ↻ Refresh for live models`);
+  } else {
+    setModelHint(defaultModelHint(provider));
+  }
+}
+
+/** Replace a provider's model list with live ids and re-render the picker. */
+function applyLiveModels(provider, ids, source = "live") {
+  if (!provider || !Array.isArray(ids) || ids.length === 0) return false;
+  const wanted = currentModelId();
+  provider.models = ids.map((id) => ({ id: String(id), label: String(id) }));
+  renderModels(provider, wanted, source);
+  return true;
 }
 
 function updateProviderChrome() {
   const p = currentProvider();
+  // Provider-specific quick tips ONLY when that provider is selected.
   const isMeta = Boolean(p && p.id === "meta_ember");
   if (els.metaHelp) els.metaHelp.hidden = !isMeta;
 
@@ -1622,7 +1667,7 @@ function updateProviderChrome() {
   els.keySavedBadge.hidden = !saved;
 
   if (!p) {
-    els.providerHelp.textContent = "";
+    els.providerHelp.textContent = "Pick any provider above — your key and models are remembered per provider, so you can switch freely anytime.";
     return;
   }
   if (saved) {
@@ -1638,16 +1683,23 @@ function renderProviders(rows, selected) {
   state.providers = rows;
   const prevId = els.providerSelect.value;
   els.providerSelect.replaceChildren();
+  // Neutral placeholder: NO provider is pre-selected by default. This only
+  // shows as the active choice when no provider is configured yet; saved
+  // selections (any provider, incl. meta_ember) still load normally below.
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "Choose an AI provider…";
+  els.providerSelect.appendChild(placeholder);
   for (const p of rows) {
     const opt = document.createElement("option");
     opt.value = p.id;
     opt.textContent = p.connected ? `${p.name} ✓` : p.name;
     els.providerSelect.appendChild(opt);
   }
-  const wanted = (selected && selected.provider_id) || prevId || (rows[0] && rows[0].id) || "";
-  els.providerSelect.value = rows.some((p) => p.id === wanted) ? wanted : (rows[0] ? rows[0].id : "");
+  const wanted = (selected && selected.provider_id) || prevId || "";
+  els.providerSelect.value = rows.some((p) => p.id === wanted) ? wanted : "";
   const provider = currentProvider();
-  renderModels(provider, selected && selected.model_id ? String(selected.model_id) : "");
+  renderModels(provider, provider && selected && selected.model_id ? String(selected.model_id) : "");
   updateProviderChrome();
 }
 
@@ -1662,7 +1714,7 @@ async function loadProviders() {
     logTech("info", `Loaded ${rows.length} AI providers`);
   } catch (e) {
     logTech("info", `Provider list from server unavailable (${e.message}) — showing built-in list.`);
-    renderProviders(FALLBACK_PROVIDERS.map(normaliseProvider).filter(Boolean), { provider_id: "meta_ember", model_id: "muse-ember-1.1" });
+    renderProviders(FALLBACK_PROVIDERS.map(normaliseProvider).filter(Boolean), { provider_id: "", model_id: "" });
   }
   // Merge redacted saved-state (has_api_key) from /aesir/config.
   await refreshConfigState({ quiet: true });
@@ -1714,7 +1766,7 @@ async function persistSelection({ apiKey = "" } = {}) {
   if (!pid) return null;
 
   const body = {};
-  if (mid) body.default_model = { provider_id: pid, model_id: mid, variant: null };
+  if (pid && mid) body.default_model = { provider_id: pid, model_id: mid, variant: null };
 
   const baseUrl = els.customBaseUrl.value.trim();
   const customModel = els.modelCustom.value.trim();
@@ -1767,6 +1819,45 @@ const TEST_ERRORS = {
   timeout: "That took too long — please try again.",
 };
 
+/** Tier 2/3: ask the server for the live model list and repaint the picker. */
+async function refreshLiveModels({ quiet = false } = {}) {
+  const provider = currentProvider();
+  const pid = provider ? provider.id : els.providerSelect.value;
+  if (!pid) {
+    if (!quiet) setMsg(els.providerMsg, "Pick a provider first, then press ↻ Refresh.", "warn");
+    return null;
+  }
+  const body = { provider_id: pid };
+  const baseUrl = els.customBaseUrl.value.trim();
+  if (!els.customBaseRow.hidden && baseUrl) body.base_url = baseUrl;
+  const typedKey = els.apiKey.value.trim();
+  if (typedKey) body.api_key = typedKey; // ephemeral: used server-side, never stored here
+  if (els.btnRefreshModels) els.btnRefreshModels.disabled = true;
+  try {
+    const payload = await api("/aesir/providers/models", { method: "POST", body, timeoutMs: 30000 });
+    const d = unwrap(payload);
+    const ids = Array.isArray(d.models) ? d.models.map((m) => String(m)).filter(Boolean) : [];
+    const source = d.source === "live" || d.source === "remote" ? d.source : "bundled";
+    if (provider && ids.length > 0 && applyLiveModels(provider, ids, source)) {
+      setModelHint(
+        source === "live"
+          ? `${ids.length} live model${ids.length === 1 ? "" : "s"} loaded from endpoint`
+          : `${ids.length} model${ids.length === 1 ? "" : "s"} loaded`,
+      );
+      logTech("info", `Refreshed ${ids.length} models for ${pid} (${source})`);
+      return d;
+    }
+    if (!quiet && d.message) setModelHint(scrub(d.message));
+    return d;
+  } catch (e) {
+    if (!quiet) setModelHint(`Live refresh unavailable: ${e.message} — type any model id below.`);
+    logTech("info", `Live model refresh unavailable for ${pid}: ${e.message}`);
+    return null;
+  } finally {
+    if (els.btnRefreshModels) els.btnRefreshModels.disabled = false;
+  }
+}
+
 async function testConnection() {
   const provider = currentProvider();
   const pid = provider ? provider.id : els.providerSelect.value;
@@ -1788,6 +1879,9 @@ async function testConnection() {
     const payload = await apiAny(["/aesir/providers/test"], { method: "POST", body, timeoutMs: 30000 });
     const d = unwrap(payload);
     if (d.ok) {
+      // Tier 2: the models probe hands back the live ids — paint them now.
+      const discovered = Array.isArray(d.models) ? d.models.map((m) => String(m)).filter(Boolean) : [];
+      if (provider && discovered.length > 0) applyLiveModels(provider, discovered, "live");
       const bits = [];
       if (d.status) bits.push(`HTTP ${d.status}`);
       if (typeof d.latency_ms === "number") bits.push(`${Math.round(d.latency_ms)} ms`);
@@ -1795,6 +1889,8 @@ async function testConnection() {
       if (d.probe_used) bits.push(`via ${d.probe_used}`);
       setMsg(els.providerMsg, `Connected ✓${bits.length ? ` (${bits.join(" · ")})` : ""} — you're all set.`, "ok");
       logTech("info", `Connection test OK for ${pid}${bits.length ? ` (${bits.join(", ")})` : ""}`);
+      // Auto-refresh the full list (no-op quietly if the endpoint is down).
+      void refreshLiveModels({ quiet: true });
     } else {
       const friendly = TEST_ERRORS[d.error_code] || d.message || "The test didn't pass.";
       setMsg(els.providerMsg, friendly, "err");
@@ -1832,6 +1928,8 @@ async function saveKeyFlow() {
     setMsg(els.providerMsg, "Key saved ✓ — now testing it…");
     logTech("info", `API key saved for ${provider ? provider.id : "provider"} (value not shown)`);
     await testConnection();
+    // Auto-refresh models with the freshly saved key (quiet on failure).
+    await refreshLiveModels({ quiet: true });
   } catch (e) {
     setMsg(els.providerMsg, e.message, "err");
     logTech("error", `Saving your key failed: ${e.message}`);
@@ -2021,6 +2119,17 @@ async function startHelping() {
   state.pendingStart = true;
   els.startStop.disabled = true;
   els.startStop.textContent = "Starting…";
+
+  // Neutral default: with no provider chosen there is nothing to start —
+  // ask the user to pick one instead of silently assuming Meta Ember.
+  if (!els.providerSelect.value) {
+    state.pendingStart = false;
+    els.startStop.disabled = false;
+    els.startStop.textContent = "▶ Start Helping";
+    setMsg(els.providerMsg, "Choose an AI provider first, then press Start Helping.", "warn");
+    els.providerSelect.focus();
+    return;
+  }
 
   const provider = currentProvider();
   const pid = provider ? provider.id : els.providerSelect.value;
@@ -2505,6 +2614,9 @@ function wireEvents() {
 
   els.saveKey.addEventListener("click", () => { saveKeyFlow().catch(() => {}); });
   els.testProvider.addEventListener("click", () => { testConnection().catch(() => {}); });
+  if (els.btnRefreshModels) {
+    els.btnRefreshModels.addEventListener("click", () => { void refreshLiveModels(); });
+  }
   els.apiKey.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();

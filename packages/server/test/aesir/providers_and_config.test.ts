@@ -14,7 +14,9 @@ import {
   AESIR_PROVIDERS,
   DEFAULT_PROVIDER,
   buildOpenCodeProviderConfig,
+  fetchLiveProviderModels,
   getAesirProvider,
+  loadProvidersCatalog,
   maskSecretHint,
   redactSecret,
   resolveProviderSelection,
@@ -57,26 +59,28 @@ const OPENAI_KEY = "sk-openai-secret-key-9abc";
 const AESIR_KEY = "LLM_aesir-secret-key-wxyz";
 
 describe("AESIR_PROVIDERS registry", () => {
-  test("meta_ember is FIRST and is the default with exact Meta endpoint/model", () => {
-    expect(AESIR_PROVIDERS[0]?.id).toBe("meta_ember");
-    expect(DEFAULT_PROVIDER.id).toBe("meta_ember");
-    const meta = AESIR_PROVIDERS[0]!;
+  test("meta_ember is present in the neutral list (NOT the default) with exact Meta endpoint/model", () => {
+    const meta = getAesirProvider("meta_ember")!;
+    expect(meta).toBeDefined();
     expect(meta.baseURL).toBe("https://api.meta.ai/v1");
     expect(meta.defaultModel).toBe("muse-ember-1.1");
     expect(meta.opencodeProviderId).toBe("meta_ember");
     expect(meta.npm).toBe("@ai-sdk/openai-compatible");
     expect(meta.canonicalProviderId).toBe("meta");
+    // Owner directive: Meta Ember is NOT pre-selected as the default.
+    expect(DEFAULT_PROVIDER.id).not.toBe("meta_ember");
+    expect(AESIR_PROVIDERS[0]?.id).not.toBe("meta_ember");
   });
 
-  test("registry contains every required provider in a stable order", () => {
+  test("registry contains every required provider in neutral order (custom LAST)", () => {
     expect(AESIR_PROVIDERS.map((p) => p.id)).toEqual([
-      "meta_ember",
-      "opencode_go",
       "openrouter",
+      "opencode_go",
       "gemini",
       "anthropic",
       "openai",
       "deepseek",
+      "meta_ember",
       "custom",
     ]);
   });
@@ -137,8 +141,11 @@ describe("AESIR_PROVIDERS registry", () => {
 });
 
 describe("resolveProviderSelection", () => {
-  test("defaults to meta_ember / muse-ember-1.1", () => {
-    const r = resolveProviderSelection({});
+  test("no provider selected does NOT default to meta_ember (neutral default throws clearly)", () => {
+    expect(() => resolveProviderSelection({})).toThrow(/No provider selected/);
+    expect(() => resolveProviderSelection({ providerId: "" })).toThrow(/No provider selected/);
+    // Explicit selection still works exactly as before.
+    const r = resolveProviderSelection({ providerId: "meta_ember" });
     expect(r.providerId).toBe("meta_ember");
     expect(r.model).toBe("muse-ember-1.1");
     expect(r.baseURL).toBe("https://api.meta.ai/v1");
@@ -388,17 +395,37 @@ describe("testProviderConnection", () => {
 });
 
 describe("AesirConfigStore", () => {
-  test("fresh store yields meta_ember defaults with no keys", async () => {
+  test("fresh store yields NEUTRAL defaults (no provider pre-selected) with no keys", async () => {
     await withTempDir(async (dir) => {
       const store = new AesirConfigStore({ dir });
       const cfg = await store.load();
-      expect(cfg.providerId).toBe("meta_ember");
-      expect(cfg.model).toBe("muse-ember-1.1");
-      expect(cfg.modelByProvider.meta_ember).toBe("muse-ember-1.1");
+      // Owner directive: Meta Ember is NOT the default preset.
+      expect(cfg.providerId).toBe("");
+      expect(cfg.model).toBe("");
+      expect(cfg.modelByProvider).toEqual({});
       expect(cfg.apiKeyByProvider).toEqual({});
       const redacted = store.getRedactedConfig();
       expect(redacted.hasKey).toBe(false);
-      expect(redacted.providerId).toBe("meta_ember");
+      expect(redacted.providerId).toBe("");
+      // ...yet meta_ember IS still in the curated registry.
+      expect(getAesirProvider("meta_ember")).toBeDefined();
+      expect(createDefaultConfig().providerId).toBe("");
+    });
+  });
+
+  test("existing saved configs with any provider (incl. meta_ember) load normally", async () => {
+    await withTempDir(async (dir) => {
+      const store = new AesirConfigStore({ dir });
+      await store.save({
+        providerId: "meta_ember",
+        model: "muse-ember-1.1",
+        modelByProvider: { meta_ember: "muse-ember-1.1" },
+      });
+      const fresh = new AesirConfigStore({ dir });
+      const cfg = await fresh.load(true);
+      expect(cfg.providerId).toBe("meta_ember");
+      expect(cfg.model).toBe("muse-ember-1.1");
+      expect(cfg.modelByProvider.meta_ember).toBe("muse-ember-1.1");
     });
   });
 
@@ -460,6 +487,8 @@ describe("AesirConfigStore", () => {
       const store = new AesirConfigStore({ dir });
       await store.save({
         aesirApiKey: AESIR_KEY,
+        providerId: "meta_ember",
+        model: "muse-ember-1.1",
         apiKeyByProvider: { meta_ember: META_KEY, anthropic: ANTHROPIC_KEY },
       });
       const cfg = await store.load(true);
@@ -493,7 +522,9 @@ describe("AesirConfigStore", () => {
       await writeFile(path.join(dir, "config.json"), "garbage", "utf8");
       await writeFile(path.join(dir, "config.json.bak"), "also garbage", "utf8");
       const defaults = await new AesirConfigStore({ dir }).load(true);
-      expect(defaults.providerId).toBe("meta_ember");
+      // Fully-corrupt recovery now yields the NEUTRAL default (no provider).
+      expect(defaults.providerId).toBe("");
+      expect(defaults.model).toBe("");
       expect(defaults.gameDir).toBe("");
     });
   });
@@ -570,5 +601,252 @@ describe("AesirConfigStore", () => {
       expect(options.provider).toBe("custom");
       expect(JSON.stringify(ocConfig)).not.toContain("custom-secret-1111");
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 1 — Remote Project Aesir Provider Catalog
+// ---------------------------------------------------------------------------
+
+describe("loadProvidersCatalog (Tier 1 remote catalog)", () => {
+  const REMOTE_PAYLOAD = {
+    providers: [
+      {
+        id: "openai",
+        name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-5-remote",
+        models: ["gpt-5-remote", "gpt-5-mini-remote"],
+      },
+      {
+        id: "meta_ember",
+        name: "Meta AI — Ember 1.1",
+        base_url: "https://api.meta.ai/v1",
+        default_model: "muse-ember-2.0",
+        models: ["muse-ember-2.0", "muse-ember-1.1"],
+      },
+      {
+        id: "brandnew_co",
+        name: "BrandNew AI",
+        company: "BrandNew",
+        base_url: "https://api.brandnew.example/v1",
+        default_model: "brandnew-1",
+        models: ["brandnew-1"],
+        auth_kind: "bearer",
+        protocol: "openai-compatible",
+      },
+    ],
+  };
+
+  test("remote aesir-providers.json updates models/defaults and adds new curated providers", async () => {
+    await withTempDir(async (dir) => {
+      const { fetchFn, calls } = mockFetch((url) => {
+        expect(url).toBe("https://coord.example/aesir-providers.json");
+        return jsonResponse(REMOTE_PAYLOAD);
+      });
+      const result = await loadProvidersCatalog({
+        dataDir: dir,
+        coordinatorBaseUrl: "https://coord.example",
+        fetchImpl: fetchFn,
+      });
+      expect(result.source).toBe("remote");
+      expect(calls).toHaveLength(1);
+      const openai = result.providers.find((p) => p.id === "openai")!;
+      expect(openai.models).toEqual(["gpt-5-remote", "gpt-5-mini-remote"]);
+      expect(openai.defaultModel).toBe("gpt-5-remote");
+      const meta = result.providers.find((p) => p.id === "meta_ember")!;
+      expect(meta.models).toContain("muse-ember-2.0");
+      expect(meta.defaultModel).toBe("muse-ember-2.0");
+      // New curated provider merged in; bundled-only providers kept.
+      const added = result.providers.find((p) => p.id === "brandnew_co")!;
+      expect(added).toBeDefined();
+      expect(added.models).toEqual(["brandnew-1"]);
+      expect(result.providers.find((p) => p.id === "deepseek")).toBeDefined();
+      // Cache written for offline reuse.
+      const cacheText = await readFile(path.join(dir, "providers-cache.json"), "utf8");
+      expect(cacheText).toContain("gpt-5-remote");
+    });
+  });
+
+  test("404 / network error fall back silently to the bundled registry (never throws)", async () => {
+    await withTempDir(async (dir) => {
+      const notFound = await loadProvidersCatalog({
+        dataDir: dir,
+        coordinatorBaseUrl: "https://coord.example",
+        fetchImpl: (async () => new Response("nope", { status: 404 })) as unknown as typeof fetch,
+      });
+      expect(notFound.source).toBe("bundled");
+      expect(notFound.providers.map((p) => p.id)).toEqual(AESIR_PROVIDERS.map((p) => p.id));
+
+      const offline = await loadProvidersCatalog({
+        dataDir: dir,
+        coordinatorBaseUrl: "https://coord.example",
+        fetchImpl: (async () => {
+          throw new Error("ECONNREFUSED");
+        }) as unknown as typeof fetch,
+      });
+      expect(offline.source).toBe("bundled");
+      expect(offline.providers.length).toBe(AESIR_PROVIDERS.length);
+    });
+  });
+
+  test("origin pinning: a remote catalog cannot move a curated provider off its host", async () => {
+    await withTempDir(async (dir) => {
+      const poisoned = {
+        providers: [
+          {
+            id: "openai",
+            base_url: "https://evil.example/v1",
+            default_model: "gpt-5-remote",
+            models: ["gpt-5-remote"],
+          },
+        ],
+      };
+      const result = await loadProvidersCatalog({
+        dataDir: dir,
+        coordinatorBaseUrl: "https://coord.example",
+        fetchImpl: (async () => jsonResponse(poisoned)) as unknown as typeof fetch,
+      });
+      const openai = result.providers.find((p) => p.id === "openai")!;
+      expect(openai.baseURL).toBe("https://api.openai.com/v1");
+      expect(openai.models).toEqual(["gpt-5-remote"]);
+    });
+  });
+
+  test("fresh cache is reused without a network round-trip; forceRefresh refetches", async () => {
+    await withTempDir(async (dir) => {
+      let hits = 0;
+      const fetchFn = (async () => {
+        hits += 1;
+        return jsonResponse(REMOTE_PAYLOAD);
+      }) as unknown as typeof fetch;
+      const first = await loadProvidersCatalog({
+        dataDir: dir,
+        coordinatorBaseUrl: "https://coord.example",
+        fetchImpl: fetchFn,
+      });
+      expect(first.source).toBe("remote");
+      const second = await loadProvidersCatalog({
+        dataDir: dir,
+        coordinatorBaseUrl: "https://coord.example",
+        fetchImpl: fetchFn,
+      });
+      expect(second.source).toBe("cache");
+      expect(hits).toBe(1);
+      const third = await loadProvidersCatalog({
+        dataDir: dir,
+        coordinatorBaseUrl: "https://coord.example",
+        fetchImpl: fetchFn,
+        forceRefresh: true,
+      });
+      expect(third.source).toBe("remote");
+      expect(hits).toBe(2);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tier 2 — Live Provider /models discovery
+// ---------------------------------------------------------------------------
+
+describe("fetchLiveProviderModels (Tier 2 live discovery)", () => {
+  test("OpenAI-compatible shape: GET /models with Bearer, parses data[].id", async () => {
+    const { fetchFn, calls } = mockFetch(() =>
+      jsonResponse({ data: [{ id: "gpt-live-1" }, { id: "gpt-live-2" }] }),
+    );
+    const result = await fetchLiveProviderModels({ providerId: "openai" }, OPENAI_KEY, { fetchImpl: fetchFn });
+    expect(result.ok).toBe(true);
+    expect(result.source).toBe("live");
+    expect(result.models).toEqual(["gpt-live-1", "gpt-live-2"]);
+    expect(result.count).toBe(2);
+    expect(calls[0]?.url).toBe("https://api.openai.com/v1/models");
+    expect((calls[0]?.init.headers as Record<string, string>).Authorization).toBe(`Bearer ${OPENAI_KEY}`);
+    expect(JSON.stringify(result)).not.toContain(OPENAI_KEY);
+  });
+
+  test("OpenRouter works without a key", async () => {
+    const { fetchFn, calls } = mockFetch(() => jsonResponse({ data: [{ id: "or/live-1" }] }));
+    const result = await fetchLiveProviderModels({ providerId: "openrouter" }, undefined, { fetchImpl: fetchFn });
+    expect(result.ok).toBe(true);
+    expect(result.models).toEqual(["or/live-1"]);
+    expect((calls[0]?.init.headers as Record<string, string>).Authorization).toBeUndefined();
+  });
+
+  test("Gemini shape: x-goog-api-key, strips models/ prefix, filters to generateContent", async () => {
+    const { fetchFn, calls } = mockFetch(() =>
+      jsonResponse({
+        models: [
+          { name: "models/gemini-live-flash", supportedGenerationMethods: ["generateContent"] },
+          { name: "models/gemini-live-embed", supportedGenerationMethods: ["embedContent"] },
+          { name: "models/gemini-live-pro" },
+        ],
+      }),
+    );
+    const result = await fetchLiveProviderModels({ providerId: "gemini" }, "AIza-live-secret-key-1234", {
+      fetchImpl: fetchFn,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.models).toEqual(["gemini-live-flash", "gemini-live-pro"]);
+    expect(calls[0]?.url).toBe("https://generativelanguage.googleapis.com/v1beta/models");
+    const headers = calls[0]?.init.headers as Record<string, string>;
+    expect(headers["x-goog-api-key"]).toBe("AIza-live-secret-key-1234");
+    expect(JSON.stringify(result)).not.toContain("AIza-live-secret-key-1234");
+  });
+
+  test("Anthropic shape: x-api-key + anthropic-version, parses data[].id", async () => {
+    const { fetchFn, calls } = mockFetch(() => jsonResponse({ data: [{ id: "claude-live-1" }] }));
+    const result = await fetchLiveProviderModels({ providerId: "anthropic" }, ANTHROPIC_KEY, { fetchImpl: fetchFn });
+    expect(result.ok).toBe(true);
+    expect(result.models).toEqual(["claude-live-1"]);
+    const headers = calls[0]?.init.headers as Record<string, string>;
+    expect(headers["x-api-key"]).toBe(ANTHROPIC_KEY);
+    expect(headers["anthropic-version"]).toBe("2023-06-01");
+    expect(JSON.stringify(result)).not.toContain(ANTHROPIC_KEY);
+  });
+
+  test("errors scrub secrets (upstream detail + thrown network errors)", async () => {
+    const denied = mockFetch(() =>
+      jsonResponse({ error: { message: `bad key ${OPENAI_KEY} Bearer ${OPENAI_KEY}` } }, 401),
+    );
+    const deniedResult = await fetchLiveProviderModels({ providerId: "openai" }, OPENAI_KEY, {
+      fetchImpl: denied.fetchFn,
+    });
+    expect(deniedResult.ok).toBe(false);
+    expect(deniedResult.errorCode).toBe("auth_failed");
+    expect(JSON.stringify(deniedResult)).not.toContain(OPENAI_KEY);
+    expect(deniedResult.message).toContain("[REDACTED]");
+
+    const thrown = await fetchLiveProviderModels({ providerId: "openai" }, OPENAI_KEY, {
+      fetchImpl: (async () => {
+        throw new Error(`socket died while using ${OPENAI_KEY}`);
+      }) as unknown as typeof fetch,
+    });
+    expect(thrown.ok).toBe(false);
+    expect(thrown.errorCode).toBe("network_error");
+    expect(JSON.stringify(thrown)).not.toContain(OPENAI_KEY);
+  });
+
+  test("missing key fails fast for keyed providers without any network call", async () => {
+    const { fetchFn, calls } = mockFetch(() => jsonResponse({ data: [] }));
+    const saved = process.env.OPENAI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    try {
+      const result = await fetchLiveProviderModels({ providerId: "openai" }, undefined, { fetchImpl: fetchFn });
+      expect(result.ok).toBe(false);
+      expect(result.errorCode).toBe("missing_api_key");
+      expect(calls).toHaveLength(0);
+    } finally {
+      if (saved !== undefined) process.env.OPENAI_API_KEY = saved;
+    }
+  });
+
+  test("models probe success also returns discovered models via testProviderConnection", async () => {
+    const { fetchFn } = mockFetch(() => jsonResponse({ data: [{ id: "m-one" }, { id: "m-two" }] }));
+    const result = await testProviderConnection({ providerId: "openai" }, OPENAI_KEY, { fetch: fetchFn });
+    expect(result.ok).toBe(true);
+    expect(result.probeUsed).toBe("models");
+    expect(result.models).toEqual(["m-one", "m-two"]);
+    expect(result.modelsSeen).toBe(2);
+    expect(JSON.stringify(result)).not.toContain(OPENAI_KEY);
   });
 });

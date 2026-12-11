@@ -27,13 +27,21 @@ export interface AesirConfig {
   workerCount: number;
 }
 
+/**
+ * NEUTRAL DEFAULT (owner directive): fresh configs pre-select NO provider.
+ * `providerId`/`model` start empty and `modelByProvider` starts empty, so
+ * the UI shows "Choose an AI provider…" and the user picks freely.
+ * `meta_ember` remains in the curated registry (with zero restrictions) —
+ * it is simply not promoted as the default. Existing saved configs that
+ * name a provider (meta_ember or any other) keep loading unchanged.
+ */
 export const DEFAULT_CONFIG: AesirConfig = {
   gameDir: "",
   aesirApiKey: "",
   githubHandle: "",
-  providerId: "meta_ember",
-  model: "muse-ember-1.1",
-  modelByProvider: { meta_ember: "muse-ember-1.1" },
+  providerId: "",
+  model: "",
+  modelByProvider: {},
   apiKeyByProvider: {},
   customBaseUrl: "",
   // Single source of truth for caps defaults (F-04): pool (hybrid_pool.ts)
@@ -92,8 +100,11 @@ function normalizeConfig(raw: unknown): AesirConfig {
     gameDir: typeof raw.gameDir === "string" ? raw.gameDir : base.gameDir,
     aesirApiKey: typeof raw.aesirApiKey === "string" ? raw.aesirApiKey : base.aesirApiKey,
     githubHandle: typeof raw.githubHandle === "string" ? raw.githubHandle : base.githubHandle,
-    providerId: typeof raw.providerId === "string" && raw.providerId !== "" ? raw.providerId : base.providerId,
-    model: typeof raw.model === "string" && raw.model !== "" ? raw.model : base.model,
+    // Existing saved configs with any providerId load normally (non-empty
+    // strings pass through verbatim). An explicit "" (or a missing field)
+    // keeps the neutral no-selection default rather than inventing one.
+    providerId: typeof raw.providerId === "string" ? raw.providerId : base.providerId,
+    model: typeof raw.model === "string" ? raw.model : base.model,
     modelByProvider: { ...base.modelByProvider, ...stringRecord(raw.modelByProvider) },
     apiKeyByProvider: stringRecord(raw.apiKeyByProvider),
     customBaseUrl: typeof raw.customBaseUrl === "string" ? raw.customBaseUrl : base.customBaseUrl,
@@ -270,6 +281,9 @@ export async function syncToOpenCodeAuth(
 ): Promise<SyncToOpenCodeAuthResult> {
   const config = normalizeConfig(input);
   const providerId = input.providerId ?? input.provider_id ?? config.providerId;
+  if (!providerId) {
+    throw new Error("No provider selected — choose an AI provider before syncing to OpenCode.");
+  }
   const preset = getAesirProvider(providerId);
   const explicitModel = input.model ?? input.model_id;
   const rememberedModel = input.modelByProvider?.[providerId];

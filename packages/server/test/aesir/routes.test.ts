@@ -286,14 +286,14 @@ describe("config redaction round-trip", () => {
 // Providers: Meta Ember preset has zero restrictions
 // ---------------------------------------------------------------------------
 
-describe("GET /aesir/providers — Meta Ember preset", () => {
-  test("meta_ember is first, default model muse-ember-1.1, zero restrictions", async () => {
+describe("GET /aesir/providers — Meta Ember preset (neutral, not pre-selected)", () => {
+  test("meta_ember is in the neutral list with default model muse-ember-1.1, zero restrictions; nothing pre-selected", async () => {
     const h = await makeHarness()
     const res = await h.app.request("/aesir/providers", authGet)
     expect(res.status).toBe(200)
     const body = (await res.json()) as { providers: Array<Record<string, unknown>>; selected: Record<string, unknown> }
-    const meta = body.providers[0]!
-    expect(meta.id).toBe("meta_ember")
+    const meta = body.providers.find((p) => p.id === "meta_ember")!
+    expect(meta).toBeDefined()
     expect(meta.provider_id).toBe("meta_ember")
     expect(meta.default_model).toBe("muse-ember-1.1")
     expect(meta.restrictions).toEqual([])
@@ -301,7 +301,10 @@ describe("GET /aesir/providers — Meta Ember preset", () => {
     expect(meta.base_url).toBe("https://api.meta.ai/v1")
     const models = meta.models as Array<Record<string, unknown>>
     expect(models.some((m) => m.id === "muse-ember-1.1")).toBe(true)
-    expect(body.selected.provider_id).toBe("meta_ember")
+    // Owner directive: fresh users start with NO provider pre-selected, and
+    // the bundled order is neutral (openrouter first, NOT meta_ember).
+    expect(body.selected.provider_id).toBe("")
+    expect(body.providers[0]!.id).toBe("openrouter")
     // No restriction-sounding truthy fields anywhere on the preset.
     for (const [k, v] of Object.entries(meta)) {
       if (/cutoff|promo|deadline|expir|auto.?stop|warning|timer/i.test(k)) {
@@ -349,12 +352,69 @@ describe("POST /aesir/providers/test", () => {
     const body = (await res.json()) as Record<string, unknown>
     expect(body.ok).toBe(true)
     expect(body.probe_used).toBe("models")
+    // Tier 2: discovered ids ride along so the UI dropdown updates at once.
+    expect(body.models).toEqual(["a"])
+    expect(body.model_count).toBe(1)
     expect(typeof body.latency_ms).toBe("number")
     expect(JSON.stringify(body)).not.toContain("sk-ephemeral-secret-9999")
     expect(seenAuth).toBe("Bearer sk-ephemeral-secret-9999")
     // Ephemeral key must NOT be persisted by the test endpoint.
     const cfg = (await (await h.app.request("/aesir/config", authGet)).json()) as Record<string, unknown>
     expect(cfg.has_api_key).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POST /aesir/providers/models (Tier 2 live discovery via Hono)
+// ---------------------------------------------------------------------------
+
+describe("POST /aesir/providers/models", () => {
+  test("returns live models for the selected provider and never leaks secrets", async () => {
+    let seenAuth: string | undefined
+    const providerFetch = (async (_url: string, init?: RequestInit) => {
+      seenAuth = (init?.headers as Record<string, string>)?.Authorization
+      return new Response(JSON.stringify({ data: [{ id: "live-model-1" }, { id: "live-model-2" }] }), {
+        headers: { "content-type": "application/json" },
+      })
+    }) as typeof fetch
+    const h = await makeHarness({ providerFetch })
+    const res = await h.app.request(
+      "/aesir/providers/models",
+      jsonInit({ provider_id: "openai", api_key: "sk-live-secret-7777" }),
+    )
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body.ok).toBe(true)
+    expect(body.provider_id).toBe("openai")
+    expect(body.source).toBe("live")
+    expect(body.models).toEqual(["live-model-1", "live-model-2"])
+    expect(body.count).toBe(2)
+    expect(JSON.stringify(body)).not.toContain("sk-live-secret-7777")
+    expect(seenAuth).toBe("Bearer sk-live-secret-7777")
+  })
+
+  test("no provider chosen -> missing_provider with bundled source; live failure falls back to bundled list", async () => {
+    const failingFetch = (async () => {
+      throw new Error("ECONNREFUSED")
+    }) as unknown as typeof fetch
+    const h = await makeHarness({ providerFetch: failingFetch })
+    const noProvider = await h.app.request("/aesir/providers/models", jsonInit({}))
+    expect(noProvider.status).toBe(200)
+    const noBody = (await noProvider.json()) as Record<string, unknown>
+    expect(noBody.ok).toBe(false)
+    expect(noBody.error_code).toBe("missing_provider")
+    expect(noBody.models).toEqual([])
+
+    const res = await h.app.request(
+      "/aesir/providers/models",
+      jsonInit({ provider_id: "openai", api_key: "sk-failing-secret-1111" }),
+    )
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body.ok).toBe(false)
+    expect(body.source).toBe("bundled")
+    expect(body.models).toEqual(["gpt-4.1", "gpt-4.1-mini"])
+    expect(JSON.stringify(body)).not.toContain("sk-failing-secret-1111")
   })
 })
 
