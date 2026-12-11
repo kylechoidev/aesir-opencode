@@ -99,7 +99,9 @@ jobs:
 
       - name: Build standalone opencode.exe (windows-x64, single target)
         working-directory: packages/cli
-        run: bun run build
+        run: |
+          export PATH="/c/Program Files/Git/usr/bin:$PATH"
+          bun run build
         env:
           OPENCODE_TARGET: windows-x64
           BUN_COMPILE_RELEASE: bun-v1.4.4
