@@ -208,7 +208,14 @@ async function smokeServer(opencodeExe: string, cwd: string) {
   const basic = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`
   const proc = Bun.spawn([opencodeExe, "aesir", "--port", "0"], {
     cwd,
-    env: { ...process.env, OPENCODE_PASSWORD: password, OPENCODE_CLIENT: "AesirContributor", AESIR_LAUNCHER: "1" },
+    env: {
+      ...process.env,
+      AESIR_LAUNCHER_TOKEN: password,
+      OPENCODE_PASSWORD: password,
+      OPENCODE_CLIENT: "AesirContributor",
+      AESIR_LAUNCHER: "1",
+    },
+    stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
   })
@@ -270,11 +277,14 @@ async function smokeServer(opencodeExe: string, cwd: string) {
 
     const shut = await fetch(`${origin}/aesir/shutdown`, {
       method: "POST",
-      headers: { Authorization: basic },
+      headers: { Authorization: `Bearer ${password}`, Connection: "close" },
       signal: AbortSignal.timeout(6000),
     })
     if (shut.status < 200 || shut.status >= 300) throw new Error(`POST /aesir/shutdown returned HTTP ${shut.status}`)
     log(`smoke: POST /aesir/shutdown HTTP ${shut.status}`)
+    try {
+      proc.stdin.end()
+    } catch {}
 
     const exit = await Promise.race([proc.exited, sleep(6000).then(() => null)])
     if (exit === null) throw new Error("server did not exit within 6s of POST /aesir/shutdown")
