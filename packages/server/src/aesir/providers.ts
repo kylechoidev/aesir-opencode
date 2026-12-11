@@ -527,6 +527,7 @@ export function redactSecret(text: string): string {
   if (!text) return text;
   let out = text;
   out = out.replace(/Bearer\s+[A-Za-z0-9._\-~+/=]{4,}/gi, `Bearer ${REDACTED}`);
+  out = out.replace(/Basic\s+[A-Za-z0-9._\-~+/=]{4,}/gi, `Basic ${REDACTED}`);
   out = out.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@:]+(?::[^\s/@]*)?@/g, `$1${REDACTED}@`);
   out = out.replace(/LLM_[A-Za-z0-9_\-]{4,}/g, REDACTED);
   out = out.replace(/oc_sk_[A-Za-z0-9_\-]{4,}/g, REDACTED);

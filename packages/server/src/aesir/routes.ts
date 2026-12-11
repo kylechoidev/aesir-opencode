@@ -85,7 +85,7 @@ import { AesirHybridPool, type AesirHybridPoolOptions, type HybridPoolListener }
 // Constants / small helpers
 // ---------------------------------------------------------------------------
 
-export const AESIR_VERSION = "0.1.0"
+export const AESIR_VERSION = "0.2.1"
 
 const HEARTBEAT_MS = 15_000
 const RING_BUFFER_SIZE = 256
@@ -354,7 +354,8 @@ export type HybridPoolFactory = (opts: HybridPoolFactoryOptions) => WorkerPoolLi
 /** Default: the real `AesirHybridPool` (defaults to the real `OpenCodeSessionDriver`). */
 export function createHybridPool(opts: HybridPoolFactoryOptions): WorkerPoolLike {
   let pool: AesirHybridPool | undefined
-  const build = (startOpts?: WorkerStartOptions) =>
+  let gen = 0
+  const build = (startOpts: WorkerStartOptions | undefined, onEvent: HybridPoolListener) =>
     new AesirHybridPool({
       coordClient: opts.coordClient as unknown as NonNullable<AesirHybridPoolOptions["coordClient"]>,
       workspace: opts.workspace,
@@ -362,7 +363,7 @@ export function createHybridPool(opts: HybridPoolFactoryOptions): WorkerPoolLike
       model: opts.modelId,
       aesirApiKey: opts.aesirApiKey || undefined,
       ...(opts.gameDir ? { gameDir: opts.gameDir } : {}),
-      onEvent: opts.onEvent,
+      onEvent,
       ...(opts.poolOptions ?? {}),
       // Per-start caps/worker count override the static factory defaults.
       ...(startOpts
@@ -375,7 +376,10 @@ export function createHybridPool(opts: HybridPoolFactoryOptions): WorkerPoolLike
     })
   return {
     async start(next: WorkerStartOptions) {
-      pool = build(next)
+      const myGen = ++gen
+      pool = build(next, (ev) => {
+        if (myGen === gen) opts.onEvent(ev)
+      })
       await pool.start()
       return pool.getState()
     },
@@ -388,7 +392,8 @@ export function createHybridPool(opts: HybridPoolFactoryOptions): WorkerPoolLike
       return pool ? pool.getState() : emptyPoolState()
     },
     async giveupActive() {
-      await pool?.stop()
+      if (!pool) return
+      await pool.stop()
     },
     /** The concrete pool, for hosts/tests that need caps or identity. */
     get underlying() {
@@ -1292,11 +1297,9 @@ export class AesirController {
     const preset = await this.catalogPreset(requested)
     const resolvedId = preset?.id ?? requested
     const bundled = getAesirProvider(resolvedId) ?? preset
-    const baseUrl =
-      str(body.base_url) ??
-      str(body.baseURL) ??
-      str(body.baseUrl) ??
-      (resolvedId === "custom" ? cfg.customBaseUrl || undefined : undefined)
+    const baseUrl = bundled?.customBaseUrlEditable
+      ? (str(body.base_url) ?? str(body.baseURL) ?? str(body.baseUrl) ?? (cfg.customBaseUrl || undefined))
+      : undefined
     const ephemeralKey = str(body.api_key) ?? str(body.apiKey)
     const storedKey = cfg.apiKeyByProvider[resolvedId]
     const refreshCatalog = body.refresh_catalog === true || body.refreshCatalog === true
@@ -1376,7 +1379,7 @@ export class AesirController {
         base_url: baseUrl || undefined,
         env_vars: [...preset.envVars],
         auth: { type: preset.authKind, header: preset.authHeader },
-        default_model: preset.defaultModel ?? remembered ?? null,
+        default_model: remembered ?? preset.defaultModel ?? null,
         models,
         connected: hasKey,
         has_api_key: hasKey,
@@ -1425,7 +1428,9 @@ export class AesirController {
       bundledPreset?.defaultModel ??
       preset?.defaultModel ??
       undefined
-    const baseUrl = str(body.base_url) ?? str(body.baseURL) ?? (resolvedId === "custom" ? cfg.customBaseUrl || undefined : undefined)
+    const baseUrl = bundledPreset?.customBaseUrlEditable
+      ? (str(body.base_url) ?? str(body.baseURL) ?? (cfg.customBaseUrl || undefined))
+      : undefined
     const ephemeralKey = str(body.api_key) ?? str(body.apiKey)
     const storedKey = cfg.apiKeyByProvider[resolvedId]
     const selection: ProviderSelection = {
@@ -1540,6 +1545,13 @@ export class AesirController {
   }
 
   async runSetup(gameDirInput?: string): Promise<{ started: boolean; already_running?: boolean }> {
+    if (this.running) {
+      throw new HttpProblem(
+        409,
+        "pool_running",
+        "Stop helpers before running setup so kit files are not replaced under active workers.",
+      )
+    }
     if (this.setup.running) return { started: false, already_running: true }
     const cfg = await this.configStore.load()
     const gameDir = gameDirInput ?? (cfg.gameDir || undefined)
@@ -1758,15 +1770,30 @@ export class AesirController {
           this.hub.publish({ kind: "account", message: scrub(event.message ?? "account status"), status_data: event.status_data })
           return
         }
+        if (event.kind === "kit_updated" as string) {
+          const kv = (event as unknown as Record<string, unknown>).kit_version
+          if (typeof kv === "string" && kv) this.setup = { ...this.setup, kitVersion: kv }
+          this.hub.publish({ kind: "info", message: scrub(typeof (event as { message?: unknown }).message === "string" ? (event as { message: string }).message : `Updated contributor kit to ${String(kv ?? "latest")}.`) })
+          this.hub.publish({ kind: "snapshot", status: this.getStatus() })
+          return
+        }
         const worker = typeof (event as { worker?: unknown }).worker === "number"
           ? ((event as { worker?: number }).worker as number)
           : undefined
         const message = scrub(typeof (event as { message?: unknown }).message === "string" ? (event as { message: string }).message : "")
+        const isFatal = (event as unknown as Record<string, unknown>).fatal === true
         switch (event.kind) {
           case "info":
           case "tech":
-          case "error":
             this.hub.publish({ kind: event.kind, message, ...(worker !== undefined ? { worker } : {}) })
+            break
+          case "error":
+            this.hub.publish({
+              kind: "error",
+              message,
+              ...(worker !== undefined ? { worker } : {}),
+              ...(isFatal ? { fatal: true } : {}),
+            } as AesirEventInput)
             break
           case "progress": {
             const ev = event as unknown as Record<string, unknown>
@@ -1884,7 +1911,10 @@ export class AesirController {
     if (!modelId) {
       throw new HttpProblem(400, "missing_model", "Choose a model for this provider, then press Start Helping.")
     }
-    const baseUrl = str(body.base_url) ?? str(body.baseURL) ?? (resolvedId === "custom" ? cfg.customBaseUrl || undefined : undefined)
+    const baseUrl =
+      str(body.base_url) ??
+      str(body.baseURL) ??
+      (preset?.customBaseUrlEditable ? cfg.customBaseUrl || undefined : undefined)
     const workers = intInRange(body.workers ?? body.workerCount, 1, 12, cfg.workerCount)
     const maxApiCalls = intInRange(body.max_api_calls_session ?? body.maxApiCalls, 1, 100_000, Math.max(1, cfg.maxApiCalls))
     const maxMatches = intInRange(body.max_matches_session ?? body.maxMatches, 1, 100_000, Math.max(1, cfg.maxMatches))
@@ -1981,7 +2011,9 @@ export class AesirController {
     if (this.shutdownRequested) return
     this.shutdownRequested = true
     try {
-      if (this.running) await this.pool.giveupActive("server_shutdown")
+      // Always await giveupActive (idempotent), even while pausing, so
+      // in-flight claim releases finish before the launcher exits.
+      await this.pool.giveupActive("server_shutdown")
     } catch (err) {
       this.hub.publish({ kind: "error", message: `Shutdown giveup failed: ${scrub(errorMessageOf(err))}` })
     }

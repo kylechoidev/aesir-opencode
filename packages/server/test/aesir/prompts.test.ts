@@ -125,6 +125,16 @@ describe("buildUnitSolvePrompt", () => {
     expect(() => buildUnitSolvePrompt({ ...baseParams(), sourcePath: "" })).toThrow("sourcePath")
   })
 
+  test("quotes spaced sourcePath in check/lint commands and includes sandbox & relative #include guidance (P0-B)", () => {
+    const prompt = buildUnitSolvePrompt({
+      ...baseParams(),
+      sourcePath: "C:\\Users\\John Doe\\workspace\\decomp\\nwn2server\\0x42e040.cpp",
+    })
+    expect(prompt).toContain('--src "C:\\Users\\John Doe\\workspace\\decomp\\nwn2server\\0x42e040.cpp"')
+    expect(prompt).toContain("Sandbox:")
+    expect(prompt).toContain("never hardcode an absolute disk path in #include")
+  })
+
   test("zero Meta Ember restriction text anywhere in the prompt", () => {
     const prompt = buildUnitSolvePrompt(baseParams())
     const lower = prompt.toLowerCase()
@@ -256,15 +266,20 @@ describe("buildAesirSessionPermissions", () => {
     }
   })
 
-  test("allows Aesir MCP tools (aesir_* and nwn2_* spellings)", () => {
+  test("allows only unit-solving Aesir MCP tools (save_draft, submit, giveup) and denies other coordinator tools", () => {
     const rs = ruleset()
-    expect(hasRule(rs, "aesir_*", "*", "allow")).toBe(true)
-    expect(hasRule(rs, "nwn2_*", "*", "allow")).toBe(true)
-    expect(effect(rs, "aesir_attempt", "*")).toBe("allow")
+    expect(hasRule(rs, "aesir_*", "*", "deny")).toBe(true)
+    expect(hasRule(rs, "nwn2_*", "*", "deny")).toBe(true)
     expect(effect(rs, "aesir_save_draft", "*")).toBe("allow")
     expect(effect(rs, "aesir_submit", "*")).toBe("allow")
-    expect(effect(rs, "nwn2_attempt", "*")).toBe("allow")
+    expect(effect(rs, "aesir_giveup", "*")).toBe("allow")
+    expect(effect(rs, "nwn2_save_draft", "*")).toBe("allow")
     expect(effect(rs, "nwn2_submit", "*")).toBe("allow")
+    expect(effect(rs, "nwn2_giveup", "*")).toBe("allow")
+    // Other coordinator tools (attempt, claim, admin, banked resets) are denied.
+    expect(effect(rs, "aesir_attempt", "*")).toBe("deny")
+    expect(effect(rs, "nwn2_attempt", "*")).toBe("deny")
+    expect(effect(rs, "nwn2_claim", "*")).toBe("deny")
   })
 
   test("every action is either explicitly allowed or denied (nothing falls through to ask)", () => {

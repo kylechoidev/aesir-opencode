@@ -409,7 +409,9 @@ function showFatalBanner(message, { title = "Helpers stopped — action needed" 
   if (els.fatalMessage) els.fatalMessage.textContent = text;
   // Auth-flavoured failures get the key-specific recovery hint; anything else
   // keeps the generic one already in the markup.
-  const isAuth = /401|invalid_api_key|provider\.auth|unauthori[sz]ed|auth failed|rejected your api key/i.test(text);
+  // Auth-flavoured failures get the key-specific recovery hint; use word boundary
+  // on 401 so NWN2 function addresses like 0x00401230 never false-match.
+  const isAuth = /\b401\b|invalid_api_key|provider\.auth|unauthori[sz]ed|auth failed|rejected your api key/i.test(text);
   if (els.fatalHint) {
     els.fatalHint.textContent = isAuth
       ? "Your API key was rejected — re-check the key and provider above, press Test Connection, then Start Helping again."
@@ -428,15 +430,13 @@ function hideFatalBanner() {
 
 /** True when an SSE error event is pool-wide/fatal rather than per-worker noise. */
 function isFatalErrorEvent(ev, message) {
-  const blob = `${message} ${String(ev?.code ?? "")} ${String(ev?.error_code ?? "")} ${String(ev?.fatal ?? "")}`;
-  if (/401|invalid_api_key|provider\.auth|unauthori[sz]ed|auth failed|rejected your api key|account_paused|agent_model|coordinator auth failed/i.test(blob)) {
+  if (ev?.fatal === true) return true;
+  if (typeof ev?.worker === "number") return false;
+  const blob = `${message} ${String(ev?.code ?? "")} ${String(ev?.error_code ?? "")}`;
+  if (/\b401\b|invalid_api_key|provider\.auth|unauthori[sz]ed|auth failed|rejected your api key|account_paused|agent_model|coordinator auth failed/i.test(blob)) {
     return true;
   }
-  // Server contract: pool-wide fatals carry NO worker index (see
-  // hybrid_pool.ts reportFatal → emitError(message) with no worker), while
-  // per-worker hiccups always include one. With no message to show there is
-  // nothing useful to banner-ify.
-  return !(typeof ev?.worker === "number") && Boolean(message);
+  return false;
 }
 
 function updateTiles() {
@@ -551,7 +551,7 @@ function mergeWorkerSlots(workers) {
       since: sameTarget && before.since ? before.since : Date.now(),
       // A live SSE action ("Compiling with VC++ 2005…") beats the generic
       // state text until the target changes.
-      action: sameTarget ? before.action : "",
+      action: (sameTarget && before.action) ? before.action : String(w.current_action ?? w.action ?? ""),
       actionKind: sameTarget ? before.actionKind : "",
     };
   });
@@ -605,8 +605,11 @@ function describeSlot(slot) {
   }
   const target = slotTargetText(slot);
   const recent = slot.lastEventAt && Date.now() - slot.lastEventAt < 30000;
+  if (slot.state === "error" || slot.state === "stopped") {
+    return { phase: "Stopped", phaseClass: "phase-paused", action: slot.action || "Helper stopped — check setup or technical log" };
+  }
   if (slot.actionKind === "error" && recent && slot.action) {
-    return { phase: "AI Thinking", phaseClass: "phase-thinking", action: slot.action };
+    return { phase: "Retrying", phaseClass: "phase-claiming", action: slot.action };
   }
   switch (slot.state) {
     case "picking":
@@ -827,6 +830,7 @@ function beginSessionUI(workers) {
   state.tokensLastSeenTotal = 0;
   state.tokenPhase = "";
   state.tokenMeterSig = "";
+  state.lastQuipKey = "";
   state.matchFlashUntil = 0;
   state.assistFlashUntil = 0;
   state.lastMatchCount = 0;
@@ -902,15 +906,15 @@ function workerPhaseNow() {
   return fallback;
 }
 
-/** Smoothly decay the displayed tok/s when no new tokens arrive (>12s). */
+/** Smoothly decay the displayed tok/s when no new generation rate arrives (>3s). */
 function decayedRate(now) {
   const rate = Math.max(0, Number(state.tokensRate) || 0);
   const last = state.tokensLastAt || 0;
   if (!last || !state.running) return 0;
   const idleMs = now - last;
-  if (idleMs <= 12000) return rate;
-  const over = (idleMs - 12000) / 1000;
-  return Math.max(0, rate * Math.exp(-over / 6));
+  if (idleMs <= 3000) return rate;
+  const over = (idleMs - 3000) / 1000;
+  return Math.max(0, rate * Math.exp(-over / 4));
 }
 
 function velocityBand(rate) {
@@ -1087,7 +1091,6 @@ function ingestTokens(src, { phaseHint = "" } = {}) {
   if (total !== undefined) {
     const next = Math.max(state.tokensTotal, total);
     if (next !== state.tokensTotal || state.tokensLastSeenTotal === 0) touched = true;
-    if (total > state.tokensLastSeenTotal) state.tokensLastAt = now;
     state.tokensLastSeenTotal = total;
     state.tokensTotal = next;
   } else if (input !== undefined || output !== undefined || reasoning !== undefined) {
@@ -1100,16 +1103,20 @@ function ingestTokens(src, { phaseHint = "" } = {}) {
   if (reasoning !== undefined) { state.tokensReasoning = Math.max(state.tokensReasoning, reasoning); touched = true; }
   if (rate !== undefined) {
     state.tokensRate = Math.max(0, rate);
-    state.tokensLastAt = now;
+    if (rate > 0) state.tokensLastAt = now;
     touched = true;
   }
-  // Latest quip, wherever this transport put it: pool.latest_quip (status /
-  // snapshot), event.latest_quip / event.quip (SSE quip + progress), or a
-  // slot-shaped last_quip. Only a genuinely NEW quip (different text, or one
-  // arriving after the bubble expired) re-shows the bubble + feed line.
+  // Latest quip: deduplicate by stable (worker, ts, text) key so an expired
+  // quip carried on periodic snapshots never pops back forever.
   const quipRaw = src.latest_quip ?? src.latestQuip ?? src.last_quip ?? src.lastQuip ?? src.quip;
   const quipObj = normaliseQuip(quipRaw);
-  if (quipObj && (quipObj.text !== (state.quip && state.quip.text) || Date.now() > state.quipUntil)) {
+  const qKey = quipObj
+    ? (quipRaw && typeof quipRaw === "object"
+      ? `${quipRaw.worker ?? ""}|${quipRaw.ts ?? ""}|${quipObj.text}`
+      : quipObj.text)
+    : "";
+  if (quipObj && qKey && qKey !== state.lastQuipKey) {
+    state.lastQuipKey = qKey;
     showQuip(quipObj, { appendFeed: false, modelHint: quipObj.model });
   }
   if (phaseHint) {
@@ -1359,27 +1366,16 @@ function pickFolderNative(currentPath) {
     };
     pendingPick = finish;
 
-    // Primary contract for the embedded launcher (04 §2.11): plain-string
-    // message, answered via window.__aesirFolderPicked below.
+    // Send ONE plain-string message (matches aesir-launcher webview.rs); do
+    // NOT fire a second JSON message while the native OS dialog is still open
+    // (sending both caused a second folder picker to pop up right after close).
     try {
       window.ipc.postMessage("pick-folder");
     } catch {
       finish(null);
       return;
     }
-    // Some launcher builds expect the JSON form — offer it if the plain
-    // string goes unanswered, so both shapes work.
-    t1 = setTimeout(() => {
-      try {
-        window.ipc.postMessage(JSON.stringify({
-          type: "aesir:pick-folder",
-          id: pickId,
-          title: "Browse NWN2 Folder",
-          defaultPath: currentPath || "",
-        }));
-      } catch { /* manual fallback remains */ }
-      t2 = setTimeout(() => finish(null), 30000);
-    }, 1500);
+    t1 = setTimeout(() => finish(null), 120000);
   });
 }
 

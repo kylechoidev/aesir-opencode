@@ -259,7 +259,7 @@ export type PairingEvent =
 // Worker pool state (03_hybrid_loop_spec.md sections 5.2, 6.2)
 // ---------------------------------------------------------------------------
 
-export type WorkerSlotState = "idle" | "picking" | "claimed" | "solving" | "submitting" | "releasing"
+export type WorkerSlotState = "idle" | "picking" | "claimed" | "solving" | "submitting" | "releasing" | "error"
 
 export interface WorkerCurrentClaim {
   binary: string
@@ -279,6 +279,7 @@ export type WorkerPhase =
   | "submitting"
   | "idle"
   | "paused"
+  | "error"
 
 /** One funny model quip surfaced on the dashboard (chat text only, never code). */
 export interface AesirQuip {
@@ -470,8 +471,9 @@ export interface CoordStartHereResponse {
   session_caps?: StartHereSessionCaps
   verified_binaries?: string[]
   verified_toolchains?: string[]
-  kit_manifest?: KitManifest & { update_required?: boolean }
+  kit_manifest?: KitManifest & { update_required?: boolean; update_available?: boolean; latest_kit_version?: string }
   grace_notice?: unknown
+  client_policy?: Record<string, unknown>
   [key: string]: unknown
 }
 
@@ -507,6 +509,9 @@ export interface CoordClaimResponse {
   toolchain_id?: string
   unit_facts?: Record<string, unknown> & { size?: number; addr?: string; binary?: string }
   source_path?: string
+  client_policy?: Record<string, unknown>
+  kit_update?: Record<string, unknown>
+  starting_draft?: Record<string, unknown> | null
   [key: string]: unknown
 }
 

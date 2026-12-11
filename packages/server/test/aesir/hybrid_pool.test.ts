@@ -305,8 +305,15 @@ describe("1 unit = 1 fresh session lifecycle", () => {
     expect(events.some((e) => e.kind === "match")).toBe(true)
     expect(events.some((e) => e.kind === "account")).toBe(true)
     expect(events.some((e) => e.kind === "snapshot")).toBe(true)
-    // Work dirs exist on disk.
+    // Work dirs exist on disk, AND P0-B canonical decomp/ layout is used:
+    // packDir = decomp/packs/<bin>/<canonicalUnit>, sourcePath = decomp/<bin>/<canonicalUnit>.cpp
     expect((await stat(join(workspace, "work"))).isDirectory()).toBe(true)
+    expect(sessions[0]!.packDir).toBe(join(workspace, "decomp", "packs", "nwn2main.exe", "0x10000"))
+    expect(sessions[0]!.sourcePath).toBe(join(workspace, "decomp", "nwn2main.exe", "0x10000.cpp"))
+    // Session permissions allow editing the exact claimed decomp/*.cpp file but NOT decomp/packs/ or other units
+    const perms0 = sessions[0]!.permissions
+    expect(perms0.some((p) => p.action === "edit" && p.resource === "decomp/nwn2main.exe/0x10000.cpp" && p.effect === "allow")).toBe(true)
+    expect(perms0.some((p) => p.action === "edit" && p.resource.includes("decomp/packs") && p.effect === "allow")).toBe(false)
   })
 
   test("unsubmitted session triggers clean giveup (zero penalty), no match counted", async () => {

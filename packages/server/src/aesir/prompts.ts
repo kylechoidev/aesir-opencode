@@ -14,6 +14,7 @@
  */
 
 import type { Permission } from "@opencode/schema/permission"
+import { renderCoordinatorNotes } from "./client_policy"
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -78,8 +79,17 @@ function resourceForPath(path: string, workspaceDir?: string): string {
   const s = toSlashes(path).trim()
   if (workspaceDir) {
     const ws = toSlashes(workspaceDir).trim().replace(/\/+$/, "")
-    if (ws && s === ws) return "."
-    if (ws && s.startsWith(`${ws}/`)) return s.slice(ws.length + 1)
+    if (ws) {
+      if (s === ws) return "."
+      if (s.startsWith(`${ws}/`)) return s.slice(ws.length + 1)
+      // Windows drive paths are case-insensitive (e.g. `c:/...` vs `C:/...`).
+      if (/^[A-Za-z]:\//.test(ws)) {
+        const sLower = s.toLowerCase()
+        const wsLower = ws.toLowerCase()
+        if (sLower === wsLower) return "."
+        if (sLower.startsWith(`${wsLower}/`)) return s.slice(ws.length + 1)
+      }
+    }
   }
   return s
 }
@@ -128,9 +138,18 @@ export interface UnitSolvePromptParams {
   /** Function name (`FUN_<8hex>`); derived from the address when omitted. */
   fnName?: string
   symbol?: string
-  /** Checker-attempt budget for this unit (default 10 per section 5.3). */
+  /** Checker-attempt budget for this unit (default 15, server-tunable via client_policy). */
   maxAttemptsPerUnit?: number
   maxAttempts?: number
+  /** Enforced assistant-turn cap for this unit (server-tunable via client_policy). */
+  maxTurnsPerUnit?: number
+  /** Enforced wall-clock timeout in ms for this unit (server-tunable via client_policy). */
+  unitTimeoutMs?: number
+  /** Sanitized server-managed advisory notes from start_here / claim client_policy. */
+  coordinatorNotes?: { global?: readonly string[]; unit?: readonly string[] }
+  /** Canonical sanitized binary/unit path segments matching decomp/packs/<bin>/<hex>/. */
+  canonicalBinary?: string
+  canonicalUnit?: string
   /** MCP server name OpenCode prefixes tools with (`nwn2` => `nwn2_submit`). Alias: `mcpServerName`. */
   mcpServer?: string
   mcpServerName?: string
@@ -165,15 +184,24 @@ export function buildUnitSolvePrompt(params: UnitSolvePromptParams): string {
   const checkScript = (params.checkScript ?? "scripts/nwn2check.py").trim()
   const lintScript = (params.lintScript ?? "scripts/nwn2lint.py").trim()
   const attempts = params.maxAttemptsPerUnit ?? params.maxAttempts ?? 10
+  const maxTurns = params.maxTurnsPerUnit
+  const timeoutMin =
+    typeof params.unitTimeoutMs === "number" && Number.isFinite(params.unitTimeoutMs) && params.unitTimeoutMs > 0
+      ? Math.max(1, Math.round(params.unitTimeoutMs / 60_000))
+      : undefined
+  const notesBlock = renderCoordinatorNotes(params.coordinatorNotes)
+  const incBin = (params.canonicalBinary ?? binary).trim() || binary
+  const incUnit = (params.canonicalUnit ?? unit).trim() || unit
   const mcp = mcpServerName(params.mcpServer ?? params.mcpServerName, "nwn2")
   const quoted = isQuotedPrefix(py)
   const windowsQuoted = quoted && isWindowsPrefix(py)
   const run = windowsQuoted ? `& ${py}` : py
 
-  const checkBase = `${run} ${checkScript} --binary ${binary} --unit ${unit} --src ${sourcePath}`
+  const quotedSrc = quoteArg(sourcePath)
+  const checkBase = `${run} ${checkScript} --binary ${binary} --unit ${unit} --src ${quotedSrc}`
   const checkCmd = `${checkBase} --listing --json`
   const probeCmd = `${checkBase} --probe-flags --json`
-  const lintCmd = `${run} ${lintScript} --binary ${binary} --unit ${unit} --src ${sourcePath} --json`
+  const lintCmd = `${run} ${lintScript} --binary ${binary} --unit ${unit} --src ${quotedSrc} --json`
   const regionCmd =
     typeof size === "number" && size >= 650 ? `${checkBase} --region-score --json` : undefined
 
@@ -195,7 +223,8 @@ export function buildUnitSolvePrompt(params: UnitSolvePromptParams): string {
     "- No inline asm: never use __asm or equivalent. Express everything in C++ the VC8 compiler spells the same way.",
     "- Q1-Q15 lint must be clean: no Ghidra leftovers (param_N, uVar*, local_*, CONCAT*, in_EAX), no sequential names (v1/r1/n1/argN), declare - never define - other FUN_/DAT_ symbols, and Q3_GEIGER1 is a refusal, never debt.",
     "- Comments: never mention AI, tools, or assistants in comments. Keep comments about the code only.",
-    `- First line of the source includes the pack types header (${toSlashes(packDir)}/types.h) exactly as the pack specifies; name the function ${fnName ?? unit} (extern "C" free function or thiscall member, per the pack).`,
+    `- Keep the pack's relative #include header (from ${toSlashes(packDir)}, e.g. #include "../packs/${incBin}/${incUnit}/pack.h" or types.h) exactly as the pack specifies — never hardcode an absolute disk path in #include; name the function ${fnName ?? unit} (extern "C" free function or thiscall member, per the pack).`,
+    `- Sandbox: shell is locked strictly to the exact ${checkScript} and ${lintScript} commands below (no dir, ls, python -c, match_check.py, or >/< redirects). Use the read/write/edit tools for file access; only ${toSlashes(sourcePath)} is writable, and do not inspect scripts/*.py.`,
     "",
     "Workflow",
     "1. Read the pack directory (types.h first, then the disassembly/target files).",
@@ -224,8 +253,9 @@ export function buildUnitSolvePrompt(params: UnitSolvePromptParams): string {
     "Optional funny quips (dashboard only)",
     "- Outside of code blocks (in your normal assistant chat text ONLY), once every few tool turns you may emit a single short, funny 1-line quip prefixed with `[QUIP] ` for the human watching the SETI@home dashboard (e.g. `[QUIP] I am trying my hardest now, human.`, `[QUIP] You try decoding a bunch of nonsensical numbers, human.`, `[QUIP] VC++ 2005 just swapped eax and ecx purely out of spite.`, `[QUIP] Only 4 bytes off — I can smell the match!`).",
     "- STRICT RULE: NEVER put `[QUIP]`, jokes, or any mention of AI/models/tools inside `.cpp` files or code comments (must remain 100% compliant with `nwn2lint` Q1-Q15!).",
+    ...(notesBlock ? ["", notesBlock] : []),
     "",
-    `Budget: at most ${attempts} checker attempts for this unit.`,
+    `Budget (enforced by the app; the session stops automatically when reached): at most ${attempts} checker attempts for this unit${typeof maxTurns === "number" ? `, ${maxTurns} assistant turns` : ""}${timeoutMin !== undefined ? `, ${timeoutMin} minutes` : ""}.`,
     "Finish by stating MATCH-BYTES (after submit) or gave up with the best match percent reached.",
   ]
   return `${lines.join("\n")}\n`
@@ -347,6 +377,14 @@ export function buildAesirSessionPermissions(
     }
     add(action, "*>*", "deny")
     add(action, "*<*", "deny")
+    // Security M1: block orchestrator/test flags on nwn2check/nwn2lint that
+    // could redirect cl.exe output (/P /Fi) or bypass decomp/ scope checks.
+    add(action, "*--flags*", "deny")
+    add(action, "*--decomp*", "deny")
+    add(action, "*--batch*", "deny")
+    add(action, "*--tu-manifest*", "deny")
+    add(action, "*--units*", "deny")
+    add(action, "*--exceptions*", "deny")
   }
 
   // No network, no outside-workspace access, no human prompts, no sub-agents,
@@ -364,10 +402,16 @@ export function buildAesirSessionPermissions(
     add(action, "*", "deny")
   }
 
-  // Aesir MCP tools (both server namings; see the doc comment above).
-  add(`${mcpServer}_*`, "*", "allow")
-  add("aesir_*", "*", "allow")
-  add("nwn2_*", "*", "allow")
+  // Aesir MCP tools: allow ONLY the three unit-solving tools (save_draft,
+  // submit, giveup) under every server prefix; deny admin/claim/reset tools
+  // so prompt-injected pack text or notes can never invoke them.
+  const mcpPrefixes = Array.from(new Set([mcpServer, "aesir", "nwn2"]))
+  for (const prefix of mcpPrefixes) {
+    add(`${prefix}_*`, "*", "deny")
+    for (const tool of ["save_draft", "submit", "giveup"] as const) {
+      add(`${prefix}_${tool}`, "*", "allow")
+    }
+  }
 
   return rules as Permission.Ruleset
 }

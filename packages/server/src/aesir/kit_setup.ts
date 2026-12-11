@@ -652,6 +652,19 @@ function parsePaxPath(content: Buffer): string | null {
   return null
 }
 
+/** Top-level workspace roots a kit archive must NEVER write into. */
+export const PROTECTED_KIT_ROOTS = new Set([
+  "game_data",
+  "decomp",
+  "work",
+  ".tools",
+  ".downloads",
+  ".kit-staging",
+  ".kit-prev",
+  "kit_manifest.json",
+  "config.json",
+])
+
 function validateTarMemberPath(name: string, destResolved: string): { parts: string[]; target: string } {
   if (!name || name.includes("\0")) {
     throw new Error(`Unsafe kit archive member path: ${JSON.stringify(name)}`)
@@ -665,6 +678,10 @@ function validateTarMemberPath(name: string, destResolved: string): { parts: str
     throw new Error(`Unsafe kit archive path (path traversal): ${name}`)
   }
   if (parts.length === 0) return { parts, target: destResolved }
+  const top = parts[0]!.toLowerCase()
+  if (PROTECTED_KIT_ROOTS.has(top) || top.startsWith(".")) {
+    throw new Error(`Unsafe kit archive path (protected workspace root "${parts[0]}"): ${name}`)
+  }
   const target = resolve(destResolved, ...parts)
   if (target !== destResolved && !target.startsWith(destResolved + sep)) {
     throw new Error(`Unsafe kit archive path (path traversal): ${name}`)

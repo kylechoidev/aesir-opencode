@@ -176,31 +176,69 @@ describe("TokenMeter (estimates + official reconciliation)", () => {
     expect(after.tokens_input).toBe(10)
   })
 
-  test("rolling tokens_per_sec computes over the window and decays toward 0 when idle", () => {
+  test("rolling tokens_per_sec measures generation (output+reasoning) only and decays toward 0 when idle (H3)", () => {
     const meter = new TokenMeter(10_000)
     const t0 = 5_000_000
-    meter.applyUsage({ messageId: "a", input: 100, output: 0, reasoning: 0 }, t0)
-    // 100 tokens in a 10s window -> 10/s
-    expect(meter.tokensPerSec(t0 + 100)).toBeCloseTo(10)
-    meter.addEstimate("output", 50, { messageId: "a", ts: t0 + 5_000 })
-    // (100 + 50) / 10 = 15/s at t0+5s
-    expect(meter.tokensPerSec(t0 + 5_000)).toBeCloseTo(15)
-    // 11s after the first sample but 6s after the second: only 50 remain
+    // 50,000 input + 200 output in a 10s window -> 20 tok/s (never 5020 tok/s!)
+    meter.applyUsage({ messageId: "a", input: 50_000, output: 200, reasoning: 0 }, t0)
+    expect(meter.tokensPerSec(t0 + 100)).toBeCloseTo(20)
+    // Pure input burst adds to tokens_input/total_tokens but NEVER spikes tok/s
+    meter.applyUsage({ messageId: "b", input: 100_000, output: 0, reasoning: 0 }, t0 + 1_000)
+    expect(meter.tokensPerSec(t0 + 1_100)).toBeCloseTo(20)
+    meter.addEstimate("reasoning", 50, { messageId: "b", ts: t0 + 5_000 })
+    // (200 + 50) / 10 = 25/s at t0+5s
+    expect(meter.tokensPerSec(t0 + 5_000)).toBeCloseTo(25)
+    // 11s after the first sample but 6s after the second: only 50 remain -> 5/s
     expect(meter.tokensPerSec(t0 + 11_000)).toBeCloseTo(5)
     // fully idle past the window -> 0
     expect(meter.tokensPerSec(t0 + 20_000)).toBe(0)
     expect(meter.snapshot(t0 + 20_000).tokens_per_sec).toBe(0)
     // totals themselves never decay
-    expect(meter.snapshot(t0 + 20_000).total_tokens).toBe(150)
+    expect(meter.snapshot(t0 + 20_000).tokens_input).toBe(150_000)
+    expect(meter.snapshot(t0 + 20_000).total_tokens).toBe(150_250)
   })
 
-  test("extractTokenUsage reads OpenCode shapes (tokens.*, usage.prompt_tokens, nested info)", () => {
+  test("extractTokenUsage reads OpenCode shapes (tokens.*, usage.prompt_tokens, cached subtraction H2, assistantMessageID H4)", () => {
     expect(
       extractTokenUsage({
         type: "message.updated",
         data: { info: { id: "msg_9", tokens: { input: 120, output: 30, reasoning: 7, total: 157 } } },
       }),
     ).toMatchObject({ input: 120, output: 30, reasoning: 7, total: 157, messageId: "msg_9" })
+
+    // OpenCode v2 session.step.ended: uses data.assistantMessageID, tokens.input is already non-cached, cache.read is separate
+    expect(
+      extractTokenUsage({
+        id: "evt_unique_1",
+        type: "session.step.ended",
+        data: {
+          sessionID: "ses_1",
+          assistantMessageID: "msg_v2_1",
+          tokens: { input: 300, output: 45, reasoning: 12, cache: { read: 97_000, write: 0 } },
+        },
+      }),
+    ).toMatchObject({ input: 300, output: 45, reasoning: 12, cacheRead: 97_000, messageId: "msg_v2_1" })
+
+    // OpenAI-style usage.prompt_tokens with cached_tokens: subtracts cached_tokens so tokens_input is non-cached (H2)
+    expect(
+      extractTokenUsage({
+        usage: {
+          prompt_tokens: 97_300,
+          completion_tokens: 8,
+          total_tokens: 97_308,
+          prompt_tokens_details: { cached_tokens: 97_000 },
+        },
+      }),
+    ).toMatchObject({ input: 300, output: 8, cacheRead: 97_000, total: 97_308 })
+
+    // SSE envelope without a messageID must NOT fall back to root.id (evt_...) (H1)
+    expect(
+      extractTokenUsage({
+        id: "evt_cumulative_99",
+        type: "session.usage.updated",
+        data: { sessionID: "ses_1", tokens: { input: 97_000, output: 100, reasoning: 0 } },
+      }).messageId,
+    ).toBeUndefined()
 
     expect(
       extractTokenUsage({ usage: { prompt_tokens: 42, completion_tokens: 8, total_tokens: 50 } }),
@@ -210,7 +248,7 @@ describe("TokenMeter (estimates + official reconciliation)", () => {
     expect(extractTokenUsage(null)).toEqual({})
   })
 
-  test("SessionTokenAggregator: monotonic per worker, summed across workers, decaying rate", () => {
+  test("SessionTokenAggregator: monotonic per worker, summed across workers, generation-only decaying rate (H3)", () => {
     const agg = new SessionTokenAggregator(10_000)
     const t0 = 9_000_000
     agg.report(0, { input: 100, output: 50, reasoning: 10 }, t0)
@@ -220,16 +258,19 @@ describe("TokenMeter (estimates + official reconciliation)", () => {
     expect(snap.tokens_output).toBe(150)
     expect(snap.tokens_reasoning).toBe(30)
     expect(snap.total_tokens).toBe(480)
-    expect(agg.tokensPerSec(t0)).toBeCloseTo(48)
+    // Generation-only: (150 output + 30 reasoning) / 10s = 18 tok/s (input excluded)
+    expect(agg.tokensPerSec(t0)).toBeCloseTo(18)
 
     // stale replay must not go backward or double-count the window
     snap = agg.report(0, { input: 10, output: 5, reasoning: 1 }, t0 + 100)
     expect(snap.total_tokens).toBe(480)
+    expect(agg.tokensPerSec(t0 + 100)).toBeCloseTo(18)
 
-    // growth only adds the delta
-    snap = agg.report(0, { input: 150, output: 50, reasoning: 10 }, t0 + 200)
-    expect(snap.tokens_input).toBe(350)
-    expect(snap.total_tokens).toBe(530)
+    // input-only growth adds to tokens_input/total_tokens without spiking tok/s
+    snap = agg.report(0, { input: 50_100, output: 50, reasoning: 10 }, t0 + 200)
+    expect(snap.tokens_input).toBe(50_300)
+    expect(snap.total_tokens).toBe(50_480)
+    expect(agg.tokensPerSec(t0 + 200)).toBeCloseTo(18)
 
     // idle decay
     expect(agg.tokensPerSec(t0 + 20_000)).toBe(0)
@@ -403,6 +444,107 @@ describe("OpenCodeSessionDriver token/quip SSE observer", () => {
     expect(result.tokens_output).toBe(40)
     expect(result.tokens_reasoning).toBe(9)
     expect(result.total_tokens).toBe(549)
+  })
+
+  test("OpenCode v2 SSE: cumulative session.usage.updated never inflates totals (H1), assistantMessageID reconciles deltas (H4), tok/s excludes input (H3)", async () => {
+    const events: Array<Record<string, unknown>> = [
+      { id: "evt_0", type: "server.connected", data: {} },
+      // Turn 1: V2 streamed deltas + ended + step.ended + cumulative session.usage.updated
+      {
+        id: "evt_1",
+        type: "session.reasoning.delta",
+        data: { sessionID: "ses_tok", assistantMessageID: "msg_1", ordinal: 0, delta: "checking prolog..." },
+      },
+      {
+        id: "evt_2",
+        type: "session.text.delta",
+        data: { sessionID: "ses_tok", assistantMessageID: "msg_1", ordinal: 1, delta: "[QUIP] VC++ 2005 swapped eax " },
+      },
+      {
+        id: "evt_3",
+        type: "session.text.delta",
+        data: { sessionID: "ses_tok", assistantMessageID: "msg_1", ordinal: 1, delta: "and ecx out of spite!" },
+      },
+      {
+        id: "evt_4",
+        type: "session.text.ended",
+        data: {
+          sessionID: "ses_tok",
+          assistantMessageID: "msg_1",
+          ordinal: 1,
+          text: "[QUIP] VC++ 2005 swapped eax and ecx out of spite!",
+        },
+      },
+      {
+        id: "evt_5",
+        type: "session.step.ended",
+        data: {
+          sessionID: "ses_tok",
+          assistantMessageID: "msg_1",
+          tokens: { input: 15_000, output: 100, reasoning: 20, cache: { read: 0, write: 0 } },
+        },
+      },
+      // Cumulative session.usage.updated with distinct evt.id MUST NOT be added!
+      {
+        id: "evt_6",
+        type: "session.usage.updated",
+        data: {
+          sessionID: "ses_tok",
+          tokens: { input: 15_000, output: 100, reasoning: 20, cache: { read: 0, write: 0 } },
+        },
+      },
+      // Turn 2: small non-cached input + large cache.read + cumulative session.usage.updated
+      {
+        id: "evt_7",
+        type: "session.step.ended",
+        data: {
+          sessionID: "ses_tok",
+          assistantMessageID: "msg_2",
+          tokens: { input: 300, output: 80, reasoning: 0, cache: { read: 97_000, write: 0 } },
+        },
+      },
+      // 5 cumulative session.usage.updated replays with distinct evt.ids (H1 regression)
+      {
+        id: "evt_8",
+        type: "session.usage.updated",
+        data: {
+          sessionID: "ses_tok",
+          tokens: { input: 97_000, output: 180, reasoning: 20, cache: { read: 97_000, write: 0 } },
+        },
+      },
+      {
+        id: "evt_9",
+        type: "session.usage.updated",
+        data: {
+          sessionID: "ses_tok",
+          tokens: { input: 97_000, output: 180, reasoning: 20, cache: { read: 97_000, write: 0 } },
+        },
+      },
+      {
+        id: "evt_10",
+        type: "session.usage.updated",
+        data: {
+          sessionID: "ses_tok",
+          tokens: { input: 97_000, output: 180, reasoning: 20, cache: { read: 97_000, write: 0 } },
+        },
+      },
+      { id: "evt_11", type: "session.execution.succeeded", data: { sessionID: "ses_tok" } },
+    ]
+    const { driver } = makeDriver(events)
+    const quips: Array<{ text: string; model: string }> = []
+    const result = await driver.run(baseReq({ onQuip: (q) => quips.push(q) }))
+
+    // H1 + H2: exact sum of per-step non-cached input (15,000 + 300), zero cumulative inflation
+    expect(result.tokens_input).toBe(15_300)
+    // H4: streamed delta estimates reconciled into msg_1, never added on top of official output
+    expect(result.tokens_output).toBe(180)
+    expect(result.tokens_reasoning).toBe(20)
+    expect(result.total_tokens).toBe(15_500)
+    // H3: tok/s = (180 + 20) / 10s = 20 tok/s (NEVER ~1550+ from input)
+    expect(result.tokens_per_sec).toBeCloseTo(20, 1)
+    // V2 split-chunk [QUIP] surfaced intact from session.text.ended
+    expect(quips).toHaveLength(1)
+    expect(quips[0]!.text).toBe("VC++ 2005 swapped eax and ecx out of spite!")
   })
 })
 

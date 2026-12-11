@@ -534,7 +534,11 @@ export function createProgressGraph(canvas, opts = {}) {
       if (!running && was) stopLoop();
     }
 
-    appendPoint(now);
+    // Throttle high-frequency SSE pushes so the 1200-point buffer covers long
+    // sessions smoothly without blanking the left side of the plot.
+    if (lastPointAt === 0 || now - lastPointAt >= 1000 || nextBytes > lastBytes || nextFuncs > lastFuncs) {
+      appendPoint(now);
+    }
     if (running) startLoop();
     else schedule();
   }

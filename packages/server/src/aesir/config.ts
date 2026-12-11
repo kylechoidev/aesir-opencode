@@ -297,13 +297,16 @@ export async function syncToOpenCodeAuth(
     explicitModel ??
     rememberedModel ??
     (input.modelByProvider ? (config.modelByProvider[providerId] ?? preset?.defaultModel ?? config.model) : (preset?.defaultModel ?? config.model));
-  const customBaseUrl = input.customBaseUrl ?? input.customBaseURL ?? config.customBaseUrl;
+  const customBaseUrl =
+    input.customBaseUrl ??
+    input.customBaseURL ??
+    (preset?.customBaseUrlEditable ? config.customBaseUrl : undefined);
+  // Never fall back to config.aesirApiKey (the coordinator ak_ key is NOT an AI provider key).
   const apiKey =
     input.apiKey ??
     input.api_key ??
     config.apiKeyByProvider[providerId] ??
     (preset ? config.apiKeyByProvider[preset.id] : undefined) ??
-    config.aesirApiKey ??
     undefined;
 
   const selection: ProviderSelection = {
@@ -451,24 +454,24 @@ export async function syncToLiveCredential(
     explicitModel ??
     rememberedModel ??
     (input.modelByProvider ? (config.modelByProvider[providerId] ?? preset?.defaultModel ?? config.model) : (preset?.defaultModel ?? config.model));
+  // Never fall back to config.aesirApiKey (coordinator ak_ key must never go to an AI provider).
   const apiKey =
     input.apiKey ??
     input.api_key ??
     config.apiKeyByProvider[providerId] ??
     (preset ? config.apiKeyByProvider[preset.id] : undefined) ??
-    config.aesirApiKey ??
     undefined;
   if (!apiKey) {
     throw new Error(`No API key saved for provider "${providerId}" — save a key before starting workers.`);
   }
-  // The custom provider's preset baseURL is empty by design: without the
-  // saved custom base URL threaded through, resolveProviderSelection would
-  // validate "" and throw — which would silently skip the live POST and
-  // leave the runtime keyless (401). Mirror syncToOpenCodeAuth's selection.
+  const customBaseUrl =
+    input.customBaseUrl ??
+    input.customBaseURL ??
+    (preset?.customBaseUrlEditable ? config.customBaseUrl : undefined);
   const selection: ProviderSelection = {
     providerId,
     model,
-    customBaseUrl: input.customBaseUrl ?? input.customBaseURL ?? config.customBaseUrl,
+    ...(customBaseUrl ? { customBaseUrl } : {}),
     ...(apiKey ? { apiKey } : {}),
   };
   const providerConfig = buildOpenCodeProviderConfig(selection);
@@ -483,11 +486,15 @@ export async function syncToLiveCredential(
     }
   };
 
+  const credSignal = options.signal
+    ? AbortSignal.any([options.signal, AbortSignal.timeout(15_000)])
+    : AbortSignal.timeout(15_000);
+
   // 1. Is the identical ACTIVE key already synced?
   const listRes = await fetchImpl(`${baseUrl}/api/credential`, {
     method: "GET",
     headers,
-    signal: options.signal,
+    signal: credSignal,
   });
   if (listRes.ok || (listRes.status >= 200 && listRes.status < 300)) {
     const parsed = asRecord(await readJson(listRes));
@@ -548,7 +555,7 @@ export async function syncToLiveCredential(
       value: { type: "key", key: apiKey },
       label: "aesir",
     }),
-    signal: options.signal,
+    signal: credSignal,
   });
   if (!(createRes.ok || (createRes.status >= 200 && createRes.status < 300))) {
     const detail = asRecord(await readJson(createRes));

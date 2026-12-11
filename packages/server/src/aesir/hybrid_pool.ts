@@ -27,14 +27,24 @@
 import { createHash, randomUUID } from "node:crypto"
 import { lstat, mkdir, readFile, stat, writeFile } from "node:fs/promises"
 import { cpus } from "node:os"
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { dirname, join, relative, resolve, sep } from "node:path"
 import {
   deriveWorkerAgentId,
   matchesMachinePrefix,
   type AgentIdentity,
 } from "./agent_id"
+import {
+  CLIENT_FEATURES,
+  POLICY_BOUNDS,
+  compareKitVersions,
+  parseClientPolicy,
+  renderCoordinatorNotes,
+  resolveUnitPolicy,
+  type ParsedPolicy,
+} from "./client_policy"
 import { CoordError, scrubSecrets } from "./coord_client"
 import {
+  ensureKit,
   resolvePythonCommand,
   runReportCaps as realRunReportCaps,
   type PythonCommand,
@@ -326,17 +336,46 @@ export interface ExtractedTokenUsage {
   input?: number
   output?: number
   reasoning?: number
+  cacheRead?: number
   total?: number
   messageId?: string
 }
 
-function tokenCountsFromRecord(rec: AnyRecord): { input?: number; output?: number; reasoning?: number; total?: number } {
+function tokenCountsFromRecord(rec: AnyRecord): {
+  input?: number
+  output?: number
+  reasoning?: number
+  cacheRead?: number
+  total?: number
+} {
   if (!isRecordLike(rec)) return {}
   const tokens = asRecord(rec.tokens)
   const usage = asRecord(rec.usage)
+  const tokensCache = asRecord(tokens.cache)
+  const promptDetails = asRecord(usage.prompt_tokens_details)
+  const inputDetails = asRecord(usage.input_tokens_details)
+  const inclusiveCached =
+    pickNumber(promptDetails, "cached_tokens", "cachedTokens") ??
+    pickNumber(inputDetails, "cached_tokens", "cachedTokens") ??
+    pickNumber(usage, "cachedInputTokens", "cached_tokens")
+  const anthropicCache = pickNumber(usage, "cache_read_input_tokens", "cacheReadInputTokens")
+  const cacheRead = pickNumber(tokensCache, "read") ?? inclusiveCached ?? anthropicCache
+  const tokensInput = pickNumber(tokens, "input")
+  const rawUsagePrompt = pickNumber(usage, "prompt_tokens", "input_tokens", "promptTokens", "inputTokens")
+  // OpenCode v2 `tokens.input` and Anthropic `input_tokens` (paired with
+  // `cache_read_input_tokens`) are already non-cached input. OpenAI-style
+  // `prompt_tokens` / `input_tokens` + `*_details.cached_tokens` / `cachedInputTokens`
+  // are inclusive of cache reads, so subtract those so `tokens_input` is non-cached.
   const input =
-    pickNumber(tokens, "input") ??
-    pickNumber(usage, "prompt_tokens", "input_tokens", "promptTokens", "inputTokens")
+    tokensInput !== undefined
+      ? tokensInput
+      : rawUsagePrompt !== undefined
+        ? anthropicCache !== undefined && inclusiveCached === undefined
+          ? rawUsagePrompt
+          : inclusiveCached !== undefined && inclusiveCached > 0 && rawUsagePrompt >= inclusiveCached
+            ? rawUsagePrompt - inclusiveCached
+            : rawUsagePrompt
+        : undefined
   const output =
     pickNumber(tokens, "output") ??
     pickNumber(usage, "completion_tokens", "output_tokens", "completionTokens", "outputTokens")
@@ -349,8 +388,34 @@ function tokenCountsFromRecord(rec: AnyRecord): { input?: number; output?: numbe
     ...(input !== undefined ? { input: Math.max(0, Math.trunc(input)) } : {}),
     ...(output !== undefined ? { output: Math.max(0, Math.trunc(output)) } : {}),
     ...(reasoning !== undefined ? { reasoning: Math.max(0, Math.trunc(reasoning)) } : {}),
+    ...(cacheRead !== undefined ? { cacheRead: Math.max(0, Math.trunc(cacheRead)) } : {}),
     ...(total !== undefined ? { total: Math.max(0, Math.trunc(total)) } : {}),
   }
+}
+
+/**
+ * Extract the message ID associated with any OpenCode v1/v2 SSE event or
+ * message object. Never falls back to an SSE envelope's `evt.id` (which is a
+ * unique per-event ID, not a message ID).
+ */
+export function extractEventMessageId(value: unknown): string | undefined {
+  const root = asRecord(value)
+  if (!isRecordLike(value)) return undefined
+  const info = asRecord(root.info)
+  const part = asRecord(root.part)
+  const data = asRecord(root.data)
+  const dataInfo = asRecord(data.info)
+  const dataPart = asRecord(data.part)
+  const isEnvelope = typeof root.type === "string" || isRecordLike(root.data)
+  return (
+    pickString(root, "assistantMessageID", "assistantMessageId", "messageID", "messageId") ??
+    pickString(info, "id", "assistantMessageID", "assistantMessageId", "messageID", "messageId") ??
+    pickString(part, "assistantMessageID", "assistantMessageId", "messageID", "messageId") ??
+    pickString(data, "assistantMessageID", "assistantMessageId", "messageID", "messageId") ??
+    pickString(dataInfo, "id", "assistantMessageID", "assistantMessageId", "messageID", "messageId") ??
+    pickString(dataPart, "assistantMessageID", "assistantMessageId", "messageID", "messageId") ??
+    (isEnvelope ? undefined : pickString(root, "id"))
+  )
 }
 
 /**
@@ -382,13 +447,7 @@ export function extractTokenUsage(value: unknown): ExtractedTokenUsage {
     }
   }
   if (!found) return {}
-  const messageId =
-    pickString(root, "messageID", "messageId") ??
-    pickString(info, "id", "messageID", "messageId") ??
-    pickString(part, "messageID", "messageId") ??
-    pickString(data, "messageID", "messageId") ??
-    pickString(asRecord(data.info), "id", "messageID", "messageId") ??
-    pickString(root, "id")
+  const messageId = extractEventMessageId(root)
   return { ...found, ...(messageId ? { messageId } : {}) }
 }
 
@@ -555,7 +614,8 @@ export class TokenMeter {
     if (dInput > 0) {
       this.input += dInput
       ledger.accountedInput = next.input
-      this.countTokens(dInput, ts)
+      // Exclude prompt/input tokens from rolling tok/s so speed reflects live
+      // AI generation velocity (output + reasoning), not prompt ingestion bursts.
     }
     if (dOutput > 0) {
       this.output += dOutput
@@ -631,14 +691,21 @@ export class SessionTokenAggregator {
       output: Math.max(0, Math.trunc(snap.output), prev.output),
       reasoning: Math.max(0, Math.trunc(snap.reasoning), prev.reasoning),
     }
-    const gained =
-      next.input - prev.input + (next.output - prev.output) + (next.reasoning - prev.reasoning)
+    // Generation velocity (output + reasoning) only; exclude prompt input
+    // deltas so initial prompt/context reads never spike live tok/s.
+    const gained = next.output - prev.output + (next.reasoning - prev.reasoning)
     this.perWorker.set(worker, next)
     if (gained > 0) {
       this.window.push({ ts, tokens: gained })
       this.pruneWindow(ts)
     }
     return this.snapshot(ts)
+  }
+
+  /** Current cumulative totals recorded for `worker` (for multi-unit offsets). */
+  workerTotals(worker: number): { input: number; output: number; reasoning: number } {
+    const cur = this.perWorker.get(worker)
+    return cur ? { input: cur.input, output: cur.output, reasoning: cur.reasoning } : { input: 0, output: 0, reasoning: 0 }
   }
 
   /** Rolling tokens/sec over the sliding window at `now` (decays when idle). */
@@ -672,13 +739,30 @@ export class SessionTokenAggregator {
   }
 }
 
-/** Sanitise one path segment (binary/unit) for use under packs/ and work/. */
+/** Sanitise one path segment (binary/unit) for use under decomp/ and work/. */
 export function sanitizePathSegment(raw: string): string {
   const cleaned = String(raw ?? "")
     .replace(/[\\/:*?"<>|]/g, "_")
     .replace(/\.\.+/g, "_")
     .trim()
   return cleaned && cleaned !== "." ? cleaned : "_"
+}
+
+/**
+ * Canonical hex unit path segment matching Python `hex(unit)` in
+ * `scripts/match_check.py` (lowercase, no leading zeros, e.g. `0x0042e040` ->
+ * `0x42e040`). Non-hex identifiers fall back to {@link sanitizePathSegment}.
+ */
+export function canonicalUnitPathSegment(raw: string): string {
+  const trimmed = String(raw ?? "").trim()
+  if (/^0x[0-9a-fA-F]+$/i.test(trimmed)) {
+    try {
+      return `0x${BigInt(trimmed).toString(16)}`
+    } catch {
+      /* fall through */
+    }
+  }
+  return sanitizePathSegment(trimmed)
 }
 
 function safeJoinUnder(base: string, relPath: string): string | null {
@@ -877,11 +961,15 @@ export function defaultBuildUnitSolvePrompt(input: UnitSolvePromptInput): UnitSo
   const pyPrefix = basePrefix === "-I" || basePrefix.endsWith(" -I") ? basePrefix : `${basePrefix} -I`
   // PowerShell (the Windows default shell) only runs a quoted exe via `&`.
   const run = /^"(?:[A-Za-z]:[\\/]|\\\\)/.test(pyPrefix) ? `& ${pyPrefix}` : pyPrefix
+  const quotedSrc =
+    /\s/.test(input.sourcePath) && !input.sourcePath.startsWith('"')
+      ? `"${input.sourcePath.replaceAll('"', "")}"`
+      : input.sourcePath
   const system = [
     "You are a C++ decompilation engineer matching NWN2 Complete (GoG 1.23) x86 machine code byte-for-byte.",
     "Target VC++ 2005 SP1 with /O2 /MD /EHsc /Gy. Write the file with `edit`, then verify with the allowlisted `bash` checker (`nwn2check` / `nwn2lint`); iterate on the first differing byte.",
-    `Checker: ${run} scripts/nwn2check.py --binary ${input.binary} --unit ${input.unit} --src ${input.sourcePath} --listing --json`,
-    `Lint: ${run} scripts/nwn2lint.py --binary ${input.binary} --unit ${input.unit} --src ${input.sourcePath} --json`,
+    `Checker: ${run} scripts/nwn2check.py --binary ${input.binary} --unit ${input.unit} --src ${quotedSrc} --listing --json`,
+    `Lint: ${run} scripts/nwn2lint.py --binary ${input.binary} --unit ${input.unit} --src ${quotedSrc} --json`,
     "Declare — never define — other FUN_/DAT_ symbols. No __asm, no <windows.h>, no <stdint.h>. No Ghidra leftovers (param_N, uVar*, local_*, CONCAT*, in_EAX) and no sequential v1/r1/n1/argN names.",
     "When the checker says MATCH-BYTES and nwn2lint is clean, call the MCP submit tool with binary, unit, agent_id, source (the exact checked file text) and verdict (the complete checker --json object, verbatim). There is no attempt tool.",
   ].join("\n")
@@ -899,7 +987,13 @@ export function defaultBuildUnitSolvePrompt(input: UnitSolvePromptInput): UnitSo
     .slice(0, 8)
     .map((f) => `\n--- ${f.path} ---\n${f.content.slice(0, 12000)}`)
     .join("\n")
-  return { system, prompt: `${header}\n${packText}\n\nWrite ${input.sourcePath} so it compiles byte-exact, run the checker, and iterate.` }
+  const notesText = renderCoordinatorNotes(
+    (input as unknown as { coordinatorNotes?: { global?: readonly string[]; unit?: readonly string[] } }).coordinatorNotes,
+  )
+  return {
+    system,
+    prompt: `${header}\n${packText}${notesText ? `\n\n${notesText}` : ""}\n\nWrite ${input.sourcePath} so it compiles byte-exact, run the checker, and iterate.`,
+  }
 }
 
 /** Importable alias matching the prompts.ts builder name. */
@@ -926,10 +1020,15 @@ export function defaultBuildAesirSessionPermissions(
     { action: "read", resource: "*", effect: "allow" },
     { action: "grep", resource: "*", effect: "allow" },
     { action: "glob", resource: "*", effect: "allow" },
-    { action: "edit", resource: "*", effect: "deny" },
-    { action: "edit", resource: resolve(input.sourcePath), effect: "allow" },
   ]
-  if (relSource) rules.push({ action: "edit", resource: relSource, effect: "allow" })
+  for (const editAction of ["edit", "write", "patch"] as const) {
+    rules.push(
+      { action: editAction, resource: "*", effect: "deny" },
+      { action: editAction, resource: resolve(input.sourcePath), effect: "allow" },
+    )
+    if (relSource) rules.push({ action: editAction, resource: relSource, effect: "allow" })
+    rules.push({ action: editAction, resource: "*..*", effect: "deny" })
+  }
   // PERM-02: the fallback mirrors prompts.ts — BOTH `bash` and `shell`
   // spellings, anchored allows only (no `*nwn2check.py *` suffix smuggling,
   // P0-1), and the full mandatory denies (task/execute/skill/doom_loop).
@@ -939,7 +1038,7 @@ export function defaultBuildAesirSessionPermissions(
   const basePrefix = pythonDisplay || "python3"
   const pyPrefix = basePrefix === "-I" || basePrefix.endsWith(" -I") ? basePrefix : `${basePrefix} -I`
   // A quoted (spaced) interpreter also gets the PowerShell `& "<py>"` form;
-  // `>` and `<` redirections are denied last (mirrors prompts.ts).
+  // `>` and `<` redirections and orchestrator-only flags are denied last.
   const heads = pyPrefix.startsWith('"') ? [pyPrefix, `& ${pyPrefix}`] : [pyPrefix]
   for (const action of ["bash", "shell"] as const) {
     rules.push({ action, resource: "*", effect: "deny" })
@@ -951,7 +1050,16 @@ export function defaultBuildAesirSessionPermissions(
         { action, resource: `${head} scripts/nwn2lint.py`, effect: "allow" },
       )
     }
-    rules.push({ action, resource: "*>*", effect: "deny" }, { action, resource: "*<*", effect: "deny" })
+    rules.push(
+      { action, resource: "*>*", effect: "deny" },
+      { action, resource: "*<*", effect: "deny" },
+      { action, resource: "*--flags*", effect: "deny" },
+      { action, resource: "*--decomp*", effect: "deny" },
+      { action, resource: "*--batch*", effect: "deny" },
+      { action, resource: "*--tu-manifest*", effect: "deny" },
+      { action, resource: "*--units*", effect: "deny" },
+      { action, resource: "*--exceptions*", effect: "deny" },
+    )
   }
   rules.push(
     { action: "webfetch", resource: "*", effect: "deny" },
@@ -963,11 +1071,12 @@ export function defaultBuildAesirSessionPermissions(
     { action: "doom_loop", resource: "*", effect: "deny" },
   )
   const mcpServer = (input.mcpServerName ?? input.mcpServer ?? "aesir").trim().replaceAll(/[^A-Za-z0-9_-]/g, "_") || "aesir"
-  rules.push({ action: `${mcpServer}_*`, resource: "*", effect: "allow" })
-  rules.push(
-    { action: "aesir_*", resource: "*", effect: "allow" },
-    { action: "nwn2_*", resource: "*", effect: "allow" },
-  )
+  for (const prefix of Array.from(new Set([mcpServer, "aesir", "nwn2"]))) {
+    rules.push({ action: `${prefix}_*`, resource: "*", effect: "deny" })
+    for (const tool of ["save_draft", "submit", "giveup"] as const) {
+      rules.push({ action: `${prefix}_${tool}`, resource: "*", effect: "allow" })
+    }
+  }
   void input.mcpServerName
   return rules
 }
@@ -1065,6 +1174,7 @@ export interface SessionRunRequest {
   source_path: string
   prompt: string
   text?: string
+  budget?: { maxChecks: number; maxTurns: number; timeoutMs: number }
   system?: string
   systemPrompt?: string
   permissions: PermissionRule[]
@@ -1194,6 +1304,10 @@ export interface NormalizedSessionResult {
   message?: string
   /** Structured provider/session error, when the driver surfaced one. */
   error?: SessionStructuredError
+  /** Best checked draft captured before budget/giveup (for closest_source_code). */
+  bestDraft?: { source: string; pct: number }
+  turns?: number
+  checkRuns?: number
   tokensInput: number
   tokensOutput: number
   tokensReasoning: number
@@ -1258,6 +1372,18 @@ export function normalizeSessionResult(
     tokensInput + tokensOutput + tokensReasoning
   // P0-2: the checker verdict must survive normalization for the safety-net submit.
   const verdict = parseCheckerVerdict(rec.verdict)
+  const rawBestDraft = asRecord(rec.best_draft ?? rec.bestDraft)
+  const bestDraftSource =
+    typeof rawBestDraft.source === "string" && rawBestDraft.source.length <= 256 * 1024
+      ? rawBestDraft.source
+      : undefined
+  const bestDraftPct = pickNumber(rawBestDraft, "pct", "match_pct")
+  const bestDraft =
+    bestDraftSource !== undefined && bestDraftPct !== undefined && bestDraftPct >= 0 && bestDraftPct <= 100
+      ? { source: bestDraftSource, pct: bestDraftPct }
+      : undefined
+  const turns = pickNumber(rec, "turns")
+  const checkRuns = pickNumber(rec, "check_runs", "checkRuns")
   return {
     sessionId: pickString(rec, "sessionId", "session_id"),
     outcome: outcomeRaw || (matched ? "submitted" : "completed"),
@@ -1273,6 +1399,9 @@ export function normalizeSessionResult(
     reason: pickString(rec, "reason"),
     message: pickString(rec, "message", "text"),
     ...(structuredError ? { error: structuredError } : {}),
+    ...(bestDraft ? { bestDraft } : {}),
+    ...(turns !== undefined ? { turns: Math.max(0, Math.trunc(turns)) } : {}),
+    ...(checkRuns !== undefined ? { checkRuns: Math.max(0, Math.trunc(checkRuns)) } : {}),
     // An all-zero result (tests / older drivers) carries no token signal —
     // the pool falls back to its live meter, never to a fake count.
     tokensInput,
@@ -1370,21 +1499,23 @@ export async function releaseStaleClaims(deps: ReleaseStaleClaimsDeps): Promise<
   let released = 0
   for (const cl of deps.status.claims ?? []) {
     const cid = cl.agent_id ?? ""
+    const clRec = cl as unknown as Record<string, unknown>
+    const unit = cl.unit ?? (typeof clRec.addr === "string" ? clRec.addr : "")
     const isOwn = !!deps.ownAgentId && cid === deps.ownAgentId
     const isSibling =
       deps.includeSiblings && !!cid && matchesMachinePrefix(cid, deps.baseId)
-    if (!(isOwn || isSibling) || !cl.binary || !cl.unit) continue
+    if (!(isOwn || isSibling) || !cl.binary || !unit) continue
     try {
       await client.giveup({
         binary: cl.binary,
-        unit: cl.unit,
+        unit,
         agentId: cid,
         agent_id: cid,
         reason: "recovered_stale_client_claim",
       })
       released++
     } catch (e) {
-      deps.log?.(`stale-claim release failed for ${cid} ${cl.binary} ${cl.unit}: ${scrubSecrets(errorMessageOf(e))}`)
+      deps.log?.(`stale-claim release failed for ${cid} ${cl.binary} ${unit}: ${scrubSecrets(errorMessageOf(e))}`)
     }
   }
   return released
@@ -1496,18 +1627,11 @@ export class OpenCodeSessionDriver implements SessionDriver {
     } catch {
       /* activity listeners must never break the session */
     }
+    // Call ONE request callback alias (onActivity/onProgress/onEvent are aliases
+    // often bound to the exact same handler; calling all three tripled every event).
+    const cb = req.onActivity ?? req.onProgress ?? req.onEvent
     try {
-      req.onActivity?.(event)
-    } catch {
-      /* ignore */
-    }
-    try {
-      req.onEvent?.(event)
-    } catch {
-      /* ignore */
-    }
-    try {
-      req.onProgress?.(event)
+      cb?.(event)
     } catch {
       /* ignore */
     }
@@ -1519,19 +1643,22 @@ export class OpenCodeSessionDriver implements SessionDriver {
     } catch {
       /* quip listeners must never break the session */
     }
-    try {
-      req.onQuip?.(quip)
-    } catch {
-      /* ignore */
+    if (req.onQuip) {
+      try {
+        req.onQuip(quip)
+      } catch {
+        /* ignore */
+      }
+    } else {
+      this.notifyActivity(req, {
+        kind: "quip",
+        type: "quip",
+        sessionId: undefined,
+        message: quip.text,
+        quip: quip.text,
+        model: quip.model,
+      })
     }
-    this.notifyActivity(req, {
-      kind: "quip",
-      type: "quip",
-      sessionId: undefined,
-      message: quip.text,
-      quip: quip.text,
-      model: quip.model,
-    })
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {
@@ -1713,38 +1840,176 @@ export class OpenCodeSessionDriver implements SessionDriver {
     this.running.set(sessionId, runningEntry)
 
     let toolCalls = 0
+    // Hard per-unit budget enforcement (server-tunable via client_policy).
+    type BudgetReason = "check_budget_exceeded" | "turn_budget_exceeded" | "session_timeout"
+    const clampNum = (v: number | undefined, b: { def: number; min: number; max: number }) =>
+      typeof v === "number" && Number.isFinite(v) && v > 0
+        ? Math.max(b.min, Math.min(b.max, Math.trunc(v)))
+        : b.def
+    const budget = {
+      maxChecks: clampNum(req.budget?.maxChecks, POLICY_BOUNDS.maxChecksPerUnit),
+      maxTurns: clampNum(req.budget?.maxTurns, POLICY_BOUNDS.maxTurnsPerUnit),
+      timeoutMs:
+        typeof req.budget?.timeoutMs === "number" && Number.isFinite(req.budget.timeoutMs) && req.budget.timeoutMs > 0
+          ? Math.max(60_000, Math.min(POLICY_BOUNDS.unitTimeoutMs.max, Math.trunc(req.budget.timeoutMs)))
+          : typeof req.timeoutMs === "number" && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0
+            ? Math.max(60_000, Math.min(POLICY_BOUNDS.unitTimeoutMs.max, Math.trunc(req.timeoutMs)))
+            : POLICY_BOUNDS.unitTimeoutMs.def,
+    }
+    const CHECKER_RE = /(?:^|[\s"'&])(?:[^\s"']*[\\/])?scripts[\\/]nwn2check\.py(?=[\s"]|$)/i
+    let checkRuns = 0
+    const checkKeys = new Set<string>()
+    let v2Steps = 0
+    const v2StepKeys = new Set<string>()
+    let v1Turns = 0
+    const v1TurnIds = new Set<string>()
+    const currentTurns = () => Math.max(v2Steps, v1Turns)
+    let budgetTrip: BudgetReason | null = null
+    let pendingTrip: BudgetReason | null = null
+    const submitCalls = new Set<string>()
+    let bestDraft: { source: string; pct: number; sha: string } | undefined
+    let draftCapture: Promise<void> = Promise.resolve()
+
     // P0-2: tool calls are correlated by call id so a MATCH-BYTES verdict is
     // read from a real `nwn2check.py --json` result and `submitted` from a
-    // successful MCP submit result — never from prose or a mere submit call.
+    // successful MCP submit result — never from prose or a rejected submit.
     const toolCallsById = new Map<string, { name?: string; command?: string }>()
     let matchVerdict: CheckerVerdict | undefined
     let mcpSubmitted = false
-    const onToolResult = (name: string, command: string, output: string, type: string) => {
+
+    let terminalOutcome: string | null = null
+    let resolveTerminal: () => void = () => undefined
+    const terminalPromise = new Promise<void>((r) => {
+      resolveTerminal = r
+    })
+
+    let pendingSubmitTimer: ReturnType<typeof setTimeout> | undefined
+    const tripBudget = (reason: BudgetReason) => {
+      if (budgetTrip || terminalOutcome) return
+      if (submitCalls.size > 0 && reason !== "session_timeout") {
+        pendingTrip ??= reason
+        if (!pendingSubmitTimer) {
+          pendingSubmitTimer = setTimeout(() => {
+            if (pendingTrip) {
+              submitCalls.clear()
+              tripBudget(pendingTrip)
+            }
+          }, 30_000)
+        }
+        return
+      }
+      budgetTrip = reason
+      terminalOutcome = "budget_exceeded"
+      this.notifyActivity(req, {
+        kind: "budget",
+        type: "budget",
+        reason,
+        check_runs: checkRuns,
+        turns: currentTurns(),
+        sessionId,
+        binary: req.binary,
+        unit: req.unit,
+        current_action: `Stopping: ${reason.replaceAll("_", " ")}`,
+        message: `Budget reached (${reason.replaceAll("_", " ")})`,
+      })
+      void runningEntry.interrupt().catch(() => undefined)
+      runningEntry.abortWait()
+      resolveTerminal()
+    }
+    const countCheck = (key: string, command: string) => {
+      if (!CHECKER_RE.test(command) || /--report-caps|--doctor/i.test(command) || checkKeys.has(key)) return
+      checkKeys.add(key)
+      checkRuns++
+      this.notifyActivity(req, {
+        kind: "compiling",
+        type: "compiling",
+        check_runs: checkRuns,
+        turns: currentTurns(),
+        sessionId,
+        binary: req.binary,
+        unit: req.unit,
+        phase: "compiling",
+        current_action: `Compiling with VC++ 2005 (check ${checkRuns}/${budget.maxChecks})…`,
+        message: `Compiling with VC++ 2005 (check ${checkRuns}/${budget.maxChecks})…`,
+      })
+      if (checkRuns > budget.maxChecks) tripBudget("check_budget_exceeded")
+    }
+    const afterTurn = () => {
+      if (currentTurns() >= budget.maxTurns) tripBudget("turn_budget_exceeded")
+    }
+
+    const isAcceptedSubmitOutput = (output: string): boolean => {
+      const trimmed = output.trim()
+      if (!trimmed) return true // legacy mock drivers with empty output
+      const firstBrace = trimmed.indexOf("{")
+      const lastBrace = trimmed.lastIndexOf("}")
+      if (firstBrace >= 0 && lastBrace > firstBrace) {
+        try {
+          const parsed = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>
+          if (parsed.error || parsed.isError === true || parsed.ok === false) return false
+          return true
+        } catch {
+          /* fall through */
+        }
+      }
+      return !/\b(error|no_claim|hash_mismatch|refused|submit_paused|rate_limited|rejected)\b/i.test(trimmed)
+    }
+
+    const onToolResult = (name: string, command: string, output: string, type: string, callKey?: string) => {
       if (/(?:^|_)submit$/i.test(name)) {
-        if (mcpSubmitted) return
-        mcpSubmitted = true
-        this.notifyActivity(req, {
-          kind: "submitted",
-          type,
-          sessionId,
-          binary: req.binary,
-          unit: req.unit,
-          phase: "submitting",
-          submitted: true,
-          current_action: `Submitted ${req.binary} ${req.unit}`,
-          action: `Submitted ${req.binary} ${req.unit}`,
-          steps: toolCalls,
-          message: `Submitted ${req.unit}`,
-        })
+        if (callKey) submitCalls.delete(callKey)
+        if (!mcpSubmitted && isAcceptedSubmitOutput(output)) {
+          mcpSubmitted = true
+          this.notifyActivity(req, {
+            kind: "submitted",
+            type,
+            sessionId,
+            binary: req.binary,
+            unit: req.unit,
+            phase: "submitting",
+            submitted: true,
+            current_action: `Submitted ${req.binary} ${req.unit}`,
+            action: `Submitted ${req.binary} ${req.unit}`,
+            steps: toolCalls,
+            message: `Submitted ${req.unit}`,
+          })
+        }
+        if (pendingTrip && submitCalls.size === 0) tripBudget(pendingTrip)
         return
       }
       if (!/nwn2check\.py/i.test(command)) return
       const verdict = parseCheckerVerdict(output, req.binary, req.unit)
-      if (verdict?.verdict === "MATCH-BYTES") matchVerdict = verdict
+      if (!verdict) return
+      if (verdict.verdict === "MATCH-BYTES") matchVerdict = verdict
+      const pct =
+        verdict.verdict === "MATCH-BYTES"
+          ? 100
+          : (typeof (verdict as AnyRecord).overall_match_pct === "number"
+              ? ((verdict as AnyRecord).overall_match_pct as number)
+              : typeof (verdict as AnyRecord).match_pct === "number"
+                ? ((verdict as AnyRecord).match_pct as number)
+                : typeof verdict.diff_bytes === "number" && typeof req.size === "number" && req.size > 0
+                  ? Math.max(0, 100 * (1 - verdict.diff_bytes / req.size))
+                  : undefined)
+      if (pct !== undefined && pct > (bestDraft?.pct ?? -1) && typeof verdict.src_sha256 === "string") {
+        const want = verdict.src_sha256.toLowerCase()
+        draftCapture = draftCapture.then(async () => {
+          const st = await stat(req.sourcePath).catch(() => null)
+          if (!st || st.size > 256 * 1024) return
+          const src = await readFile(req.sourcePath, "utf8").catch(() => undefined)
+          if (src !== undefined && sha256Text(src) === want) {
+            bestDraft = { source: src, pct, sha: want }
+          }
+        })
+      }
+      if (checkRuns >= budget.maxChecks && !matchVerdict) {
+        tripBudget("check_budget_exceeded")
+      }
     }
     // -- Live token meter + quip dedupe (per session; see TokenMeter) --
     const tokenMeter = new TokenMeter()
     const seenQuips = new Set<string>()
+    const partEst = new Map<string, number>()
     let lastQuipAt = 0
     const modelLabel = req.claimModel || (req.providerID && req.modelId ? `${req.providerID}:${req.modelId}` : req.modelId || "")
     const emitTokens = (estimated: boolean, ts: number) => {
@@ -1763,24 +2028,34 @@ export class OpenCodeSessionDriver implements SessionDriver {
         estimated,
       })
     }
-    const handleTextDelta = (text: string, kind: "output" | "reasoning", messageId: string | undefined, ts: number) => {
+    const bumpPartEstimate = (
+      key: string,
+      text: string,
+      mode: "delta" | "full",
+      kind: "output" | "reasoning",
+      messageId: string | undefined,
+      ts: number,
+    ) => {
       if (!text) return
       const est = estimateTokensForText(text)
       if (est <= 0) return
-      tokenMeter.addEstimate(kind, est, { messageId, ts })
+      const prev = partEst.get(key) ?? 0
+      const next = mode === "delta" ? prev + est : Math.max(prev, est)
+      if (next <= prev) return
+      partEst.set(key, next)
+      tokenMeter.addEstimate(kind, next - prev, { messageId, ts })
       emitTokens(true, ts)
     }
     const considerQuips = (text: string, ts: number) => {
       if (!text) return
       for (const quip of extractQuips(text)) {
         if (seenQuips.has(quip)) continue
+        if (ts - lastQuipAt < 2_000) continue // light throttle: do not burn seenQuips before emitting
         seenQuips.add(quip)
-        if (ts - lastQuipAt < 2_000) continue // light throttle: fun, never spam
         lastQuipAt = ts
         this.notifyQuip(req, { text: quip, model: modelLabel })
       }
     }
-    let terminalOutcome: string | null = null
     // Bug #2: capture the structured provider/session error so a failed
     // FIRST turn (401 invalid_api_key etc.) surfaces as outcome "failed"
     // with {type,status,message} instead of a silent "crashed"/giveup.
@@ -1804,28 +2079,39 @@ export class OpenCodeSessionDriver implements SessionDriver {
         ...(typeof body === "string" ? { response: { body } } : {}),
       }
     }
-    let resolveTerminal: () => void = () => undefined
-    const terminalPromise = new Promise<void>((r) => {
-      resolveTerminal = r
-    })
 
     const onAbort = () => {
       void runningEntry.interrupt().catch(() => undefined)
       runningEntry.abortWait()
       resolveTerminal()
     }
-    signal?.addEventListener?.("abort", onAbort, { once: true })
+    signal.addEventListener("abort", onAbort, { once: true })
+
+    // Dedicated SSE abort controller so /api/event never leaks past run exit,
+    // plus sseReady so POST /prompt waits briefly for the stream to connect.
+    const sseAbort = new AbortController()
+    const onSseAbort = () => sseAbort.abort()
+    signal.addEventListener("abort", onSseAbort, { once: true })
+    let markSseReady!: () => void
+    const sseReady = new Promise<void>((r) => {
+      markSseReady = r
+    })
+    const budgetTimer = setTimeout(() => tripBudget("session_timeout"), budget.timeoutMs)
 
     // SSE observation (fetch + reader — EventSource cannot set auth headers).
     const ssePromise = (async () => {
       try {
         const res = await this.fetchImpl(`${this.baseUrl}/api/event`, {
           headers: this.headers({ Accept: "text/event-stream" }),
-          signal,
+          signal: sseAbort.signal,
         })
         const body = (res as Response).body as ReadableStream<Uint8Array> | null
-        if (!body || typeof body.getReader !== "function") return
+        if (!body || typeof body.getReader !== "function") {
+          markSseReady()
+          return
+        }
         reader = body.getReader()
+        markSseReady()
         const decoder = new TextDecoder()
         let buffer = ""
         for (;;) {
@@ -1864,8 +2150,12 @@ export class OpenCodeSessionDriver implements SessionDriver {
                 const command = asRecord(data.input).command
                 if (typeof command === "string") entry.command = command
                 toolCallsById.set(callId, entry)
+                if (type === "session.tool.called") {
+                  if (entry.name && /(?:^|_)submit$/i.test(entry.name)) submitCalls.add(callId)
+                  if (typeof entry.command === "string") countCheck(callId, entry.command)
+                }
               }
-            } else if (type === "session.tool.success") {
+            } else if (type === "session.tool.success" || type === "session.tool.failed" || type === "session.tool.error") {
               const entry = callId ? toolCallsById.get(callId) : undefined
               const output = (Array.isArray(data.content) ? (data.content as unknown[]) : [])
                 .map((c) => asRecord(c))
@@ -1873,58 +2163,114 @@ export class OpenCodeSessionDriver implements SessionDriver {
                 .map((c) => c.text as string)
                 .join("\n")
               const successCommand = asRecord(data.input).command
-              onToolResult(
-                entry?.name ?? String(data.name ?? ""),
-                entry?.command ?? (typeof successCommand === "string" ? successCommand : ""),
-                output,
-                type,
-              )
+              const resolvedCmd = entry?.command ?? (typeof successCommand === "string" ? successCommand : "")
+              const resolvedName = entry?.name ?? String(data.name ?? "")
+              if (resolvedCmd) countCheck(callId || String(evt.id ?? `chk_${checkRuns}`), resolvedCmd)
+              if (type === "session.tool.success") {
+                onToolResult(resolvedName, resolvedCmd, output, type, callId || undefined)
+              } else if (callId) {
+                submitCalls.delete(callId)
+                if (pendingTrip && submitCalls.size === 0) tripBudget(pendingTrip)
+              }
               if (callId) toolCallsById.delete(callId)
             }
             // V1-style projection: one completed tool part carries all three.
             const toolPart = asRecord(data.part)
             const toolState = asRecord(toolPart.state)
-            if (type === "message.part.updated" && toolPart.type === "tool" && toolState.status === "completed") {
+            if (type === "message.part.updated" && toolPart.type === "tool") {
               const command = asRecord(toolState.input).command
-              onToolResult(
-                String(toolPart.tool ?? ""),
-                typeof command === "string" ? command : "",
-                typeof toolState.output === "string" ? toolState.output : "",
-                type,
-              )
+              const v1CallKey = String(toolPart.callID ?? toolPart.id ?? evt.id ?? "")
+              if (typeof command === "string" && (toolState.status === "running" || toolState.status === "completed" || toolState.status === "error")) {
+                countCheck(v1CallKey || `v1_${checkRuns}`, command)
+              }
+              if (toolState.status === "completed") {
+                onToolResult(
+                  String(toolPart.tool ?? ""),
+                  typeof command === "string" ? command : "",
+                  typeof toolState.output === "string" ? toolState.output : "",
+                  type,
+                  v1CallKey || undefined,
+                )
+              }
+            }
+            // Count completed assistant turns for hard turn-cap enforcement.
+            if (type === "session.step.ended" || type === "session.step.failed") {
+              const stepKey =
+                typeof evt.id === "string" && evt.id
+                  ? evt.id
+                  : `${extractEventMessageId(evt) ?? "anon"}:${v2Steps}`
+              if (!v2StepKeys.has(stepKey)) {
+                v2StepKeys.add(stepKey)
+                v2Steps++
+                afterTurn()
+              }
+            } else if (type === "message.updated") {
+              const info = asRecord(data.info)
+              const done = typeof asRecord(info.time).completed === "number" || typeof info.finish === "string"
+              if (info.role === "assistant" && done && typeof info.id === "string" && !v1TurnIds.has(info.id)) {
+                v1TurnIds.add(info.id)
+                v1Turns++
+                afterTurn()
+              }
             }
             // -- Live tokens + quips from every relevant event shape --
-            // Official usage (`tokens.*`, `usage.prompt_tokens`, ...) lives on
-            // message.updated info (and sometimes part/data wrappers); reconcile
-            // it monotonically against the streamed estimates above.
-            const officialUsage = extractTokenUsage(evt)
+            // Per-message official usage lives on OpenCode v2 `session.step.ended`
+            // / `session.step.failed` / `session.compaction.{ended,failed}` and
+            // V1 `message.updated` / `message.part.updated`. NEVER feed cumulative
+            // session summary events (`session.usage.updated`, `session.updated`)
+            // into `TokenMeter.applyUsage` — those carry running session totals
+            // with fresh event IDs and would cause quadratic O(N^2) inflation.
+            const isCompactionUsageEvent =
+              type === "session.compaction.ended" || type === "session.compaction.failed"
+            const isPerMessageUsageEvent =
+              type === "session.step.ended" ||
+              type === "session.step.failed" ||
+              isCompactionUsageEvent ||
+              type === "message.updated" ||
+              type === "message.part.updated"
+            const officialUsage = isPerMessageUsageEvent ? extractTokenUsage(evt) : {}
             if (
               officialUsage.input !== undefined ||
               officialUsage.output !== undefined ||
               officialUsage.reasoning !== undefined ||
               officialUsage.total !== undefined
             ) {
-              tokenMeter.applyUsage(officialUsage, nowTs)
+              const reconciledUsage =
+                isCompactionUsageEvent && !officialUsage.messageId && typeof evt.id === "string" && evt.id
+                  ? { ...officialUsage, messageId: `compaction:${evt.id}` }
+                  : officialUsage
+              tokenMeter.applyUsage(reconciledUsage, nowTs)
               emitTokens(false, nowTs)
             }
             const part = asRecord(data.part)
             const partType = String(part.type ?? "")
             const partText = typeof part.text === "string" ? part.text : ""
-            const partMessageId =
-              pickString(data, "messageID", "messageId") ??
-              pickString(part, "messageID", "messageId") ??
-              pickString(asRecord(data.info), "id") ??
-              officialUsage.messageId
-            if (type === "message.part.delta") {
+            const streamMessageId = extractEventMessageId(evt) ?? officialUsage.messageId
+            const v2Ord = typeof data.ordinal === "number" ? String(data.ordinal) : "_"
+            const v1PartKey = String(data.partID ?? part.id ?? "_")
+            if (type === "session.text.delta") {
+              const deltaText = typeof data.delta === "string" ? data.delta : ""
+              bumpPartEstimate(`out:${streamMessageId ?? "anon"}:${v2Ord}`, deltaText, "delta", "output", streamMessageId, nowTs)
+            } else if (type === "session.text.ended") {
+              const fullText = typeof data.text === "string" ? data.text : ""
+              bumpPartEstimate(`out:${streamMessageId ?? "anon"}:${v2Ord}`, fullText, "full", "output", streamMessageId, nowTs)
+              considerQuips(fullText, nowTs)
+            } else if (type === "session.reasoning.delta") {
+              const deltaText = typeof data.delta === "string" ? data.delta : ""
+              bumpPartEstimate(`reas:${streamMessageId ?? "anon"}:${v2Ord}`, deltaText, "delta", "reasoning", streamMessageId, nowTs)
+            } else if (type === "session.reasoning.ended") {
+              const fullText = typeof data.text === "string" ? data.text : ""
+              bumpPartEstimate(`reas:${streamMessageId ?? "anon"}:${v2Ord}`, fullText, "full", "reasoning", streamMessageId, nowTs)
+            } else if (type === "message.part.delta") {
               const deltaText = typeof data.delta === "string" ? data.delta : ""
               const field = String(data.field ?? "")
               const kind: "output" | "reasoning" =
                 field === "reasoning" || partType === "reasoning" ? "reasoning" : "output"
-              handleTextDelta(deltaText, kind, partMessageId, nowTs)
+              bumpPartEstimate(`${kind}:${streamMessageId ?? "anon"}:${v1PartKey}`, deltaText, "delta", kind, streamMessageId, nowTs)
               if (kind === "output") considerQuips(deltaText, nowTs)
             } else if (type === "message.part.updated" && (partType === "text" || partType === "reasoning")) {
               const kind: "output" | "reasoning" = partType === "reasoning" ? "reasoning" : "output"
-              handleTextDelta(partText, kind, partMessageId, nowTs)
+              bumpPartEstimate(`${kind}:${streamMessageId ?? "anon"}:${v1PartKey}`, partText, "full", kind, streamMessageId, nowTs)
               if (kind === "output") considerQuips(partText, nowTs)
             }
             // Extract any match-% a tool result may carry (nwn2check JSON/text).
@@ -2035,25 +2381,32 @@ export class OpenCodeSessionDriver implements SessionDriver {
               captureError(asRecord(data.info))
               captureError(asRecord(data.error))
             }
-            if (type === "session.execution.succeeded") {
-              terminalOutcome = "completed"
-              resolveTerminal()
-            } else if (type === "session.execution.failed") {
-              terminalOutcome = "failed"
-              resolveTerminal()
-            } else if (type === "session.execution.interrupted") {
-              terminalOutcome = signal.aborted ? "aborted" : "interrupted"
-              resolveTerminal()
+            if (!budgetTrip) {
+              if (type === "session.execution.succeeded") {
+                terminalOutcome = "completed"
+                resolveTerminal()
+              } else if (type === "session.execution.failed") {
+                terminalOutcome = "failed"
+                resolveTerminal()
+              } else if (type === "session.execution.interrupted") {
+                terminalOutcome = signal.aborted ? "aborted" : "interrupted"
+                resolveTerminal()
+              }
             }
           }
         }
       } catch {
         /* SSE is best-effort; the wait endpoint below is authoritative */
+      } finally {
+        markSseReady()
       }
     })()
     void ssePromise
 
     try {
+      // Wait briefly for /api/event SSE stream to connect before prompting so
+      // early turn-1 deltas/events are not missed.
+      await Promise.race([sseReady, sleepAbortable(2_000, signal)])
       // §3.5 Prompt (ack-only), then wait for idle.
       const prompted = await this.requestJson(
         "POST",
@@ -2084,13 +2437,19 @@ export class OpenCodeSessionDriver implements SessionDriver {
         })
 
       await Promise.race([terminalPromise, waitPromise])
-      // §3.6 On abort, interrupt explicitly (omit resume for Stop).
-      if (signal.aborted) {
-        await runningEntry.interrupt().catch(() => undefined)
-        if (!terminalOutcome || terminalOutcome === "completed") terminalOutcome = "aborted"
+      // §3.6 On abort or budget trip, interrupt explicitly before reading disk.
+      if (signal.aborted || budgetTrip) {
+        await Promise.race([runningEntry.interrupt().catch(() => undefined), sleepAbortable(5_000)])
+        if (signal.aborted && !budgetTrip && (!terminalOutcome || terminalOutcome === "completed")) {
+          terminalOutcome = "aborted"
+        }
       }
     } finally {
-      signal?.removeEventListener?.("abort", onAbort)
+      clearTimeout(budgetTimer)
+      if (pendingSubmitTimer) clearTimeout(pendingSubmitTimer)
+      sseAbort.abort()
+      signal.removeEventListener("abort", onSseAbort)
+      signal.removeEventListener("abort", onAbort)
       try {
         waitController?.abort()
       } catch {
@@ -2104,15 +2463,17 @@ export class OpenCodeSessionDriver implements SessionDriver {
       this.running.delete(sessionId)
     }
 
-    // Best-effort result text (quips + structured errors). Prose never marks
-    // a match: that needs a captured verdict or a successful MCP submit.
+    await draftCapture
+
+    // Best-effort single final GET (with 5s timeout) for result text,
+    // structured errors, quips, and official usage reconciliation.
     let text = ""
     try {
       const msg = await this.requestJson(
         "GET",
         `/api/session/${encodeURIComponent(sessionId)}/message?type=assistant&limit=1`,
         undefined,
-        undefined,
+        AbortSignal.timeout(5_000),
       )
       const data = asRecord(msg.json).data
       const first = Array.isArray(data) ? asRecord(data[0]) : asRecord(data)
@@ -2133,43 +2494,22 @@ export class OpenCodeSessionDriver implements SessionDriver {
       if (structuredError && (!terminalOutcome || terminalOutcome === "completed")) {
         terminalOutcome = "failed"
       }
+      // Reconcile official usage ONLY when messageId is present (never into
+      // shared "anon" ledger which could double-count against assistantMessageID).
+      const finalUsage = extractTokenUsage({ data: { info: first } })
+      if (
+        finalUsage.messageId &&
+        (finalUsage.input !== undefined ||
+          finalUsage.output !== undefined ||
+          finalUsage.reasoning !== undefined)
+      ) {
+        tokenMeter.applyUsage(finalUsage, Date.now())
+        emitTokens(false, Date.now())
+      }
     } catch {
       /* ignore */
     }
-    // The final assistant message is the authoritative quip source when the
-    // SSE delta path missed the one-shot completion (v2 streams don't always
-    // deliver `message.part.delta` for short completions). Route through the
-    // same dedupe/throttle so it surfaces exactly once.
     if (text) considerQuips(text, Date.now())
-    const timedOut = req.timeoutMs !== undefined && terminalOutcome === "aborted" && !signal.aborted
-    // Final message fetch may also carry official usage — reconcile once more
-    // (monotonic; a no-op when the SSE stream already delivered it). It may
-    // also carry the structured error when SSE missed it (bug #2).
-    try {
-      const finalTokenMsg = await this.requestJson(
-        "GET",
-        `/api/session/${encodeURIComponent(sessionId)}/message?type=assistant&limit=1`,
-        undefined,
-        undefined,
-      ).catch(() => null)
-      if (finalTokenMsg) {
-        const finalData = asRecord(finalTokenMsg.json).data
-        const firstFinal = Array.isArray(finalData) ? asRecord(finalData[0]) : asRecord(finalData)
-        captureError(firstFinal)
-        if (firstFinal.error && typeof firstFinal.error === "object") captureError(firstFinal.error as AnyRecord)
-        const finalUsage = extractTokenUsage({ data: { info: firstFinal } })
-        if (
-          finalUsage.input !== undefined ||
-          finalUsage.output !== undefined ||
-          finalUsage.reasoning !== undefined ||
-          finalUsage.total !== undefined
-        ) {
-          tokenMeter.applyUsage(finalUsage, Date.now())
-        }
-      }
-    } catch {
-      /* best effort */
-    }
     if (structuredError && (!terminalOutcome || terminalOutcome === "completed")) terminalOutcome = "failed"
     if (structuredError && terminalOutcome === "crashed") terminalOutcome = "failed"
     const finalTokens = tokenMeter.snapshot()
@@ -2182,14 +2522,17 @@ export class OpenCodeSessionDriver implements SessionDriver {
       matched: mcpSubmitted || matchVerdict !== undefined,
       submitted: mcpSubmitted,
       ...(matchVerdict ? { verdict: matchVerdict } : {}),
-      attempts: toolCalls,
+      attempts: checkRuns > 0 ? checkRuns : toolCalls,
+      check_runs: checkRuns,
+      turns: currentTurns(),
+      ...(bestDraft ? { best_draft: { source: bestDraft.source, pct: bestDraft.pct } } : {}),
       text: text || undefined,
       tokens_input: finalTokens.tokens_input,
       tokens_output: finalTokens.tokens_output,
       tokens_reasoning: finalTokens.tokens_reasoning,
       total_tokens: finalTokens.total_tokens,
       tokens_per_sec: finalTokens.tokens_per_sec,
-      ...(timedOut ? { reason: "session_timeout" } : {}),
+      ...(budgetTrip ? { reason: budgetTrip } : {}),
       ...(structuredError ? { error: structuredError } : {}),
     }
   }
@@ -2382,6 +2725,12 @@ export class AesirHybridPool {
   // -- Live token meter + latest quip (aggregated across workers) --
   private tokenAggregator = new SessionTokenAggregator()
   private latestQuip: AesirQuip | null = null
+  // -- Server-driven client_policy + single-flight kit refresh + local unit lock --
+  private globalPolicy: ParsedPolicy | null = null
+  private localActiveUnits = new Set<string>()
+  private kitRefreshPromise: Promise<void> | null = null
+  private kitRefreshTried = new Set<string>()
+  private kitGeneration = 0
 
   constructor(options: AesirHybridPoolOptions = {}) {
     this.opts = options
@@ -2793,7 +3142,13 @@ export class AesirHybridPool {
         try {
           const st = await this.coordClient.status()
           this.lastAccountStatus = st
-          tierMaxClaims = st.tier_limits?.open_claims
+          const stRec = st as unknown as Record<string, unknown>
+          const quotas = asRecord(stRec.quotas)
+          const limits = asRecord(asRecord(stRec.limits).open_claims)
+          tierMaxClaims =
+            pickNumber(quotas, "max_claims") ??
+            pickNumber(limits, "limit") ??
+            st.tier_limits?.open_claims
         } catch {
           /* sizing falls back to the hard cap */
         }
@@ -2944,7 +3299,7 @@ export class AesirHybridPool {
     this.fatalError = scrubSecrets(message)
     if (!this.fatalReported) {
       this.fatalReported = true
-      this.emitError(message)
+      this.emit({ kind: "error", message: scrubSecrets(message), fatal: true } as unknown as Record<string, unknown>)
     }
     try {
       this.abortController?.abort()
@@ -2964,28 +3319,43 @@ export class AesirHybridPool {
 
   // -- claim release (exactly once per claim) -----------------------------------
 
-  private async releaseClaim(claim: ActiveClaim, reason: string): Promise<boolean> {
+  private async releaseClaim(
+    claim: ActiveClaim,
+    reason: string,
+    draft?: { source: string; pct: number },
+  ): Promise<boolean> {
     if (claim.released) return false
     claim.released = true
     const slot = this.slots[claim.workerIndex]
     if (slot) slot.state = "releasing"
+    const unitKey = `${claim.binary}|${canonicalUnitPathSegment(claim.unit)}`
     try {
-      await this.coordClient.giveup({
+      const giveupBody: Record<string, unknown> = {
         binary: claim.binary,
         unit: claim.unit,
         agentId: claim.agentId,
         agent_id: claim.agentId,
         reason: reason.slice(0, 280),
         timeoutMs: this.giveupTimeoutMs,
-      })
+      }
+      if (draft && draft.source && draft.pct > 0) {
+        giveupBody.closestSourceCode = draft.source
+        giveupBody.closest_source_code = draft.source
+        giveupBody.closestMatchPct = Math.round(draft.pct * 100) / 100
+        giveupBody.closest_match_pct = Math.round(draft.pct * 100) / 100
+      }
+      await this.coordClient.giveup(giveupBody as unknown as Parameters<CoordClientLike["giveup"]>[0])
       return true
     } catch (e) {
+      // 409 no_claim means the AI already released/submitted this claim — treat as clean.
+      if (errorStatusOf(e) === 409) return true
       this.emitTech(
         `giveup failed for ${claim.binary} ${claim.unit} (${claim.agentId}): ${errorMessageOf(e)}`,
         claim.workerIndex,
       )
       return false
     } finally {
+      this.localActiveUnits.delete(unitKey)
       if (this.activeClaims.get(claim.workerIndex) === claim) {
         this.activeClaims.delete(claim.workerIndex)
       }
@@ -3206,7 +3576,52 @@ export class AesirHybridPool {
     if (!caps.agent_id && !caps.agentId) caps.agent_id = identity.agentId
     caps.harness = "aesir-opencode"
     caps.model_family = identity.claimModel
+    if (!caps.host_os) {
+      caps.host_os =
+        process.platform === "win32"
+          ? "windows"
+          : process.platform === "darwin"
+            ? "macos_wine"
+            : "linux_wine"
+    }
     return caps
+  }
+
+  /** Single-flight automatic kit refresh when start_here/claim signals an update. */
+  private async ensureKitFresh(targetVersion: string, required: boolean, workerIndex: number, signal: AbortSignal): Promise<void> {
+    if (!targetVersion || this.kitRefreshTried.has(targetVersion)) return
+    if (this.kitRefreshPromise) {
+      await this.kitRefreshPromise
+      return
+    }
+    this.kitRefreshTried.add(targetVersion)
+    this.kitRefreshPromise = (async () => {
+      try {
+        this.emitInfo(`Updating local contributor kit to ${targetVersion}…`, workerIndex)
+        const res = await ensureKit(this.workspace, {
+          client: this.coordClient as unknown as Parameters<typeof ensureKit>[1] extends { client?: infer C } ? C : never,
+          signal,
+        })
+        if (res.kitVersion) {
+          this.kitGeneration++
+          this.emit({
+            kind: "kit_updated",
+            kit_version: res.kitVersion,
+            message: `Contributor kit updated to ${res.kitVersion}.`,
+          } as unknown as Record<string, unknown>)
+        }
+      } catch (e) {
+        const msg = `Automatic kit update to ${targetVersion} failed: ${scrubSecrets(errorMessageOf(e))}`
+        if (required) {
+          this.reportFatal(`${msg} — press Set Up Automatically to refresh your kit.`)
+        } else {
+          this.emitTech(msg, workerIndex)
+        }
+      } finally {
+        this.kitRefreshPromise = null
+      }
+    })()
+    await this.kitRefreshPromise
   }
 
   // -- stale recovery -------------------------------------------------------------
@@ -3224,9 +3639,16 @@ export class AesirHybridPool {
       return 0
     }
     this.lastAccountStatus = status
+    // Skip any agent_id currently holding an in-process claim so worker 0
+    // never releases a sibling worker's freshly acquired claim (M7).
+    const activeAgentIds = new Set(Array.from(this.activeClaims.values()).map((c) => c.agentId))
+    const filteredStatus: CoordStatus = {
+      ...status,
+      claims: (status.claims ?? []).filter((cl) => !cl.agent_id || !activeAgentIds.has(cl.agent_id)),
+    }
     const released = await releaseStaleClaims({
       client: this.coordClient,
-      status,
+      status: filteredStatus,
       baseId: identity.baseId,
       ownAgentId: identity.agentId,
       includeSiblings,
@@ -3359,29 +3781,72 @@ export class AesirHybridPool {
       if (signal.aborted) return
 
       // Caps gate + start_here (per worker; no Meta Ember cutoff checks, ever).
+      let myKitGen = this.kitGeneration
       let attested: CoordStartHereResponse | undefined
-      try {
-        const caps = await this.obtainCaps(identity, signal)
-        attested = await this.coordClient.startHere(caps, { signal })
-      } catch (e) {
-        if (isAgentModelError(e)) {
-          this.reportFatal(`agent_model: ${errorMessageOf(e)}`)
-          return
+      const attest = async (): Promise<boolean> => {
+        try {
+          const caps = await this.obtainCaps(identity, signal)
+          attested = await this.coordClient.startHere(caps, { signal })
+          myKitGen = this.kitGeneration
+          const parsedPolicy = parseClientPolicy(attested?.client_policy, {
+            onWarning: (w) => this.emitTech(w, workerIndex),
+          })
+          if (parsedPolicy) this.globalPolicy = parsedPolicy
+          const km = attested?.kit_manifest
+          const latestVer =
+            typeof km?.latest_kit_version === "string"
+              ? km.latest_kit_version
+              : typeof km?.kit_version === "string"
+                ? km.kit_version
+                : ""
+          const localVer = typeof caps.kit_version === "string" ? caps.kit_version : ""
+          const reqUpdate = km?.update_required === true
+          const availUpdate =
+            Boolean(latestVer && localVer && compareKitVersions(latestVer, localVer) > 0) &&
+            typeof (this.coordClient as unknown as Record<string, unknown>).fetchKitLatest === "function"
+          if ((reqUpdate || availUpdate) && latestVer && !this.kitRefreshTried.has(latestVer)) {
+            await this.ensureKitFresh(latestVer, reqUpdate, workerIndex, signal)
+            if (signal.aborted) return false
+            if (this.kitGeneration !== myKitGen) {
+              const refreshedCaps = await this.obtainCaps(identity, signal)
+              attested = await this.coordClient.startHere(refreshedCaps, { signal })
+              myKitGen = this.kitGeneration
+            }
+          }
+          return true
+        } catch (e) {
+          if (isAgentModelError(e)) {
+            this.reportFatal(`agent_model: ${errorMessageOf(e)}`)
+            return false
+          }
+          if (errorStatusOf(e) === 401) {
+            this.reportFatal(`coordinator auth failed (401): ${errorMessageOf(e)}`)
+            return false
+          }
+          if (e instanceof KitAttestationError) {
+            this.reportFatal(e.message)
+            return false
+          }
+          if (slot) {
+            slot.state = "error"
+            slot.phase = "error"
+            slot.current_action = "Setup/attestation failed"
+          }
+          this.emitError(`worker ${workerIndex} caps/start_here failed: ${errorMessageOf(e)}`, workerIndex)
+          return false
         }
-        // No worker can attest without the kit: one clear pool-wide stop.
-        if (e instanceof KitAttestationError) {
-          this.reportFatal(e.message)
-          return
-        }
-        this.emitError(`worker ${workerIndex} caps/start_here failed: ${errorMessageOf(e)}`, workerIndex)
-        return
       }
+      if (!(await attest())) return
       // What the coordinator verified lives on the RESPONSE (`session_caps`);
       // the request only carries `detected_*`.
       const verifiedToolchains = attested?.session_caps?.verified_toolchains ?? attested?.verified_toolchains ?? []
       const verifiedBinaries = attested?.session_caps?.verified_binaries ?? attested?.verified_binaries ?? []
       if (verifiedToolchains.length === 0 || verifiedBinaries.length === 0) {
         const rejected = attested?.session_caps?.rejected_hashes ?? []
+        this.emitInfo(
+          `Attestation warning: verified ${verifiedToolchains.length} toolchain(s) and ${verifiedBinaries.length} game binary(ies). Re-run Set Up Automatically if helpers cannot claim work.`,
+          workerIndex,
+        )
         this.emitTech(
           `worker ${workerIndex} start_here verified ${verifiedToolchains.length} toolchain(s) and ${verifiedBinaries.length} binary(ies)${rejected.length > 0 ? ` (rejected: ${rejected.slice(0, 6).join(", ")})` : ""}; the coordinator will refuse claims until the kit toolchain and game binaries attest`,
           workerIndex,
@@ -3389,13 +3854,30 @@ export class AesirHybridPool {
       }
       this.emitInfo(`worker ${workerIndex} ready (${agentId}, ${identity.claimModel})`, workerIndex)
 
-      // Stale recovery: worker 0 releases siblings with each claim's own id.
+      // Stale recovery: worker 0 releases stale claims from prior runs while
+      // skipping any agent_id currently holding an in-process claim (M7).
       if (workerIndex === 0) {
         await this.recoverStaleForWorker(workerIndex, identity, true)
       }
 
+      const backoffMsForError = (e: unknown, fallbackMs: number): number => {
+        const st = errorStatusOf(e)
+        if (st === 429) {
+          const body = e instanceof CoordError ? asRecord(e.payload) : {}
+          const sec = pickNumber(body, "retry_after_seconds", "retryAfterSeconds")
+          if (sec !== undefined && sec > 0) return Math.min(60_000, Math.max(1_000, Math.trunc(sec * 1_000)))
+          return Math.max(fallbackMs, 5_000)
+        }
+        return fallbackMs
+      }
+
       let consecutiveBusy = 0
       while (!signal.aborted && !this.capsHit()) {
+        if (this.kitRefreshPromise) await this.kitRefreshPromise
+        if (signal.aborted) break
+        if (myKitGen !== this.kitGeneration) {
+          if (!(await attest())) break
+        }
         slot.state = "picking"
         let claimed: {
           binary: string
@@ -3411,8 +3893,12 @@ export class AesirHybridPool {
           bandsRaw = await this.coordClient.listBands(agentId, { signal })
         } catch (e) {
           if (signal.aborted) break
+          if (errorStatusOf(e) === 401) {
+            this.reportFatal(`coordinator auth failed (401): ${errorMessageOf(e)}`)
+            return
+          }
           this.emitTech(`listBands failed (worker ${workerIndex}): ${errorMessageOf(e)}`, workerIndex)
-          await sleepAbortable(this.pollDelayMs, signal)
+          await sleepAbortable(backoffMsForError(e, this.pollDelayMs), signal)
           continue
         }
         const bands = (Array.isArray(bandsRaw) ? bandsRaw : (bandsRaw.bands ?? [])) as CoordBand[]
@@ -3432,6 +3918,7 @@ export class AesirHybridPool {
         }
         const binary = this.bandBinary(band)
         const sizeBand = this.bandKey(band)
+        const bandToolchain = (typeof band.toolchain_id === "string" && band.toolchain_id.trim()) || "vc8_sp1"
         this.updateSlotActivity(workerIndex, {
           phase: "claiming",
           binary,
@@ -3443,11 +3930,10 @@ export class AesirHybridPool {
         try {
           unitsRaw = await this.coordClient.listUnits({
             binary,
-            band: sizeBand,
             sizeBand,
             size_band: sizeBand,
-            toolchainId: "vc8_sp1",
-            toolchain_id: "vc8_sp1",
+            toolchainId: bandToolchain,
+            toolchain_id: bandToolchain,
             state: "open",
             format: "full",
             limit: 80,
@@ -3455,59 +3941,71 @@ export class AesirHybridPool {
           })
         } catch (e) {
           if (signal.aborted) break
+          if (errorStatusOf(e) === 401) {
+            this.reportFatal(`coordinator auth failed (401): ${errorMessageOf(e)}`)
+            return
+          }
           this.emitTech(`listUnits failed (worker ${workerIndex}): ${errorMessageOf(e)}`, workerIndex)
-          await sleepAbortable(this.pollDelayMs, signal)
+          await sleepAbortable(backoffMsForError(e, this.pollDelayMs), signal)
           continue
         }
         const units = (Array.isArray(unitsRaw) ? unitsRaw : (unitsRaw.units ?? [])) as CoordUnit[]
         const candidates = units.filter((u) => {
           const uid = this.unitAddrOf(u)
           if (!uid) return false
-          if (u.state === "paused") return false
-          if (u.toolchain_id && u.toolchain_id !== "vc8_sp1") return false
+          const uRec = u as unknown as Record<string, unknown>
+          if (u.state === "paused" || uRec.paused === true) return false
+          if (u.toolchain_id && u.toolchain_id !== bandToolchain) return false
           if (typeof u.failed_attempts === "number" && u.failed_attempts >= 3) return false
           if (this.triedUnits.has(`${binary}|${uid}`)) return false
+          if (this.localActiveUnits.has(`${binary}|${canonicalUnitPathSegment(uid)}`)) return false
           return true
         })
 
-        // Claim: candidate-by-candidate, then band claim.
-        const claimAttempts: Array<() => Promise<CoordClaimResponse>> = []
+        // Claim: candidate-by-candidate, then v2 size_band claim (NEVER legacy `band`).
+        const claimAttempts: Array<{ candidate?: CoordUnit; run: () => Promise<CoordClaimResponse> }> = []
         for (const cand of candidates.slice(0, 3)) {
           const uid = this.unitAddrOf(cand)
-          claimAttempts.push(() =>
+          claimAttempts.push({
+            candidate: cand,
+            run: () =>
+              this.coordClient.claim({
+                binary,
+                unit: uid,
+                agentId,
+                agent_id: agentId,
+                model: identity.claimModel,
+                client_features: [...CLIENT_FEATURES],
+                idempotencyKey: randomUUID(),
+              }),
+          })
+        }
+        claimAttempts.push({
+          candidate: undefined,
+          run: () =>
             this.coordClient.claim({
               binary,
-              unit: uid,
+              sizeBand,
+              size_band: sizeBand,
               agentId,
               agent_id: agentId,
               model: identity.claimModel,
+              client_features: [...CLIENT_FEATURES],
+              excludeUnits: this.triedForBinary(binary),
+              exclude_units: this.triedForBinary(binary),
               idempotencyKey: randomUUID(),
             }),
-          )
-        }
-        claimAttempts.push(() =>
-          this.coordClient.claim({
-            binary,
-            band: sizeBand,
-            sizeBand,
-            size_band: sizeBand,
-            agentId,
-            agent_id: agentId,
-            model: identity.claimModel,
-            excludeUnits: this.triedForBinary(binary),
-            exclude_units: this.triedForBinary(binary),
-            idempotencyKey: randomUUID(),
-          }),
-        )
+        })
 
         for (let attemptIdx = 0; attemptIdx < claimAttempts.length && !claimed; attemptIdx++) {
           if (signal.aborted || this.capsHit()) break
+          const currentAttempt = claimAttempts[attemptIdx]!
           // agent_busy: recover own stale claim and retry the same candidate.
           let busyRetries = 0
           for (;;) {
             if (signal.aborted) break
             try {
-              const resp = await claimAttempts[attemptIdx]!()
+              const resp = await currentAttempt.run()
               const respRec = resp as unknown as Record<string, unknown>
               const claimRec = (resp.claim ?? {}) as unknown as Record<string, unknown>
               const respBinary = String(
@@ -3524,7 +4022,7 @@ export class AesirHybridPool {
               claimed = {
                 binary: respBinary,
                 unit: respUnit,
-                candidate: candidates[attemptIdx],
+                candidate: currentAttempt.candidate,
                 response: resp,
               }
               consecutiveBusy = 0
@@ -3541,6 +4039,15 @@ export class AesirHybridPool {
                 )
                 return
               }
+              const status = errorStatusOf(e)
+              const code = errorCodeOf(e)
+              if (status === 426 || code === "kit_update_required") {
+                const body = e instanceof CoordError ? asRecord(e.payload) : {}
+                const latest = typeof body.latest === "string" ? body.latest : ""
+                if (latest) await this.ensureKitFresh(latest, true, workerIndex, signal)
+                restartLoop = true
+                break
+              }
               if (isAgentBusyError(e)) {
                 consecutiveBusy++
                 if (busyRetries < 3 && consecutiveBusy <= 3) {
@@ -3555,9 +4062,7 @@ export class AesirHybridPool {
                 restartLoop = true
                 break
               }
-              const status = errorStatusOf(e)
-              const code = errorCodeOf(e)
-              if (code === "account_paused" || status === 403 && code === "account_paused") {
+              if (code === "account_paused" || (status === 403 && code === "account_paused")) {
                 this.reportFatal(`account_paused: ${errorMessageOf(e)}`)
                 return
               }
@@ -3565,20 +4070,37 @@ export class AesirHybridPool {
                 this.reportFatal(`coordinator auth failed (401): ${errorMessageOf(e)}`)
                 return
               }
+              if (status === 403) {
+                if (code === "unverified_binary" || code === "unverified_toolchain") {
+                  this.emitInfo(`Attestation mismatch (${code}) — skipping ${binary} ${sizeBand}.`, workerIndex)
+                  this.exhaustedSlots.add(`${binary}|${sizeBand}`)
+                } else {
+                  // e.g. open_claims tier limit: back off without poisoning shared triedUnits!
+                  this.emitTech(`claim deferred (403 ${code || "limit"}): ${errorMessageOf(e)}`, workerIndex)
+                  await sleepAbortable(Math.max(this.pollDelayMs, 5_000), signal)
+                }
+                restartLoop = true
+                break
+              }
               if (isNothingOpenError(e)) {
                 this.exhaustedSlots.add(`${binary}|${sizeBand}`)
                 restartLoop = true
                 break
               }
-              if (isTransientCoordError(e) && status !== 409) {
+              if (status === 429 || (isTransientCoordError(e) && status !== 409)) {
                 this.emitTech(`claim transient failure (worker ${workerIndex}): ${errorMessageOf(e)}`, workerIndex)
+                await sleepAbortable(backoffMsForError(e, this.pollDelayMs), signal)
                 restartLoop = true
                 break
               }
-              // 409 claim race (any other 409): mark candidate tried, next.
-              const candUid = candidates[attemptIdx] ? this.unitAddrOf(candidates[attemptIdx]!) : ""
-              if (candUid) this.markTried(binary, candUid)
-              this.emitTech(`claim race lost for ${binary} ${candUid || sizeBand} (worker ${workerIndex})`, workerIndex)
+              // Only 409 claim races mark the specific candidate as tried.
+              if (status === 409 && currentAttempt.candidate) {
+                const candUid = this.unitAddrOf(currentAttempt.candidate)
+                if (candUid) this.markTried(binary, candUid)
+                this.emitTech(`claim race lost for ${binary} ${candUid} (worker ${workerIndex})`, workerIndex)
+              } else {
+                this.emitTech(`claim rejected (${status ?? "err"} ${code || ""}) for ${binary} ${sizeBand} (worker ${workerIndex})`, workerIndex)
+              }
               break
             }
           }
@@ -3591,14 +4113,22 @@ export class AesirHybridPool {
         }
 
         const { binary: claimBinary, unit: claimUnit } = claimed
-        if (this.triedUnits.has(`${claimBinary}|${claimUnit}`)) {
+        const localUnitKey = `${claimBinary}|${canonicalUnitPathSegment(claimUnit)}`
+        const invalidIdentifiers =
+          !/^[A-Za-z0-9_.+-]{1,64}$/.test(claimBinary) || !/^0x[0-9a-fA-F]{1,16}$/i.test(claimUnit)
+        if (invalidIdentifiers || this.triedUnits.has(`${claimBinary}|${claimUnit}`) || this.localActiveUnits.has(localUnitKey)) {
+          const skipReason = invalidIdentifiers
+            ? "invalid_unit_identifier"
+            : this.localActiveUnits.has(localUnitKey)
+              ? "already_claimed_locally"
+              : "already_tried_in_session"
           try {
             await this.coordClient.giveup({
               binary: claimBinary,
               unit: claimUnit,
               agentId,
               agent_id: agentId,
-              reason: "already_tried_in_session",
+              reason: skipReason,
               timeoutMs: this.giveupTimeoutMs,
             })
           } catch {
@@ -3608,6 +4138,7 @@ export class AesirHybridPool {
           continue
         }
         this.markTried(claimBinary, claimUnit)
+        this.localActiveUnits.add(localUnitKey)
         const activeClaim: ActiveClaim = {
           workerIndex,
           binary: claimBinary,
@@ -3696,9 +4227,20 @@ export class AesirHybridPool {
     const agentId = identity.agentId
     const pack = claimed.response.pack
 
-    // Stage pack + prepare output dir.
-    const packDir = join(this.workspace, "packs", sanitizePathSegment(binary), sanitizePathSegment(unit))
-    const workDir = join(this.workspace, "work", sanitizePathSegment(binary), sanitizePathSegment(unit))
+    // Stage pack + prepare canonical decomp/ layout + isolated scratch dir.
+    // `scripts/match_check.py` requires BOTH:
+    //   1. `--src` inside `<workspace>/decomp/`
+    //   2. quoted `#include "../packs/<binary>/<hex(unit)>/{pack.h,types.h}"`
+    //      resolving to `<workspace>/decomp/packs/<binary>/<hex(unit)>/`.
+    // Using sanitized `<binary>` and canonical Python-`hex(unit)` keeps each
+    // unit disjoint across parallel helpers while satisfying PACK-01 (no
+    // untrusted coordinator path can ever escape into `scripts/` or another
+    // unit, and `decomp/packs/` stays read-only under session permissions).
+    const safeBin = sanitizePathSegment(binary)
+    const safeUnit = canonicalUnitPathSegment(unit)
+    const decompRoot = join(this.workspace, "decomp")
+    const packDir = join(decompRoot, "packs", safeBin, safeUnit)
+    const workDir = join(this.workspace, "work", safeBin, safeUnit)
     let packFiles: PackFile[] = []
     let sourceContent: string | undefined
     try {
@@ -3718,7 +4260,9 @@ export class AesirHybridPool {
         }
         await mkdir(dirname(target), { recursive: true })
         await writeFile(target, file.content, "utf8")
-        if (!sourceContent && (file.path.endsWith("target.cpp") || file.path.endsWith(".cpp"))) {
+        if (file.path.endsWith("target.cpp")) {
+          sourceContent = file.content
+        } else if (!sourceContent && file.path.endsWith(".cpp")) {
           sourceContent = file.content
         }
       }
@@ -3726,30 +4270,33 @@ export class AesirHybridPool {
       this.emitTech(`pack staging failed (worker ${workerIndex}): ${errorMessageOf(e)}`, workerIndex)
     }
 
-    const sourcePath = (() => {
-      // PACK-01: the coordinator-supplied source_path must stay inside the
-      // unit workDir. It gets an exact edit allow, so accepting e.g.
-      // `scripts/nwn2check.py` would hand the session a legitimate edit
-      // target that IS the checker. Absolute/escaping paths clamp to the
-      // workDir basename (never honoured as-is).
-      // Real `_packet` puts `source_path` at the top level; `pack.source_path`
-      // is the fallback spelling.
-      const rawTop = (claimed.response as unknown as Record<string, unknown>).source_path
-      const raw: string | undefined =
-        (typeof rawTop === "string" ? rawTop : undefined) ?? pack?.source_path
-      if (raw) {
-        const joined = safeJoinUnder(workDir, isAbsolute(raw) ? relative(workDir, raw) : raw)
-        if (joined) return joined
-        const base = basename(raw)
-        if (base && base !== "." && base !== "..") return join(workDir, base)
-      }
-      return join(workDir, `${sanitizePathSegment(unit)}.cpp`)
-    })()
+    // Seed from coordinator starting_draft (shared near-miss assist) if present and valid.
+    const rawDraft = asRecord((claimed.response as unknown as Record<string, unknown>).starting_draft)
+    const draftSrc = typeof rawDraft.source_code === "string" && rawDraft.source_code.length > 0 && rawDraft.source_code.length <= 128 * 1024
+      ? rawDraft.source_code
+      : typeof rawDraft.source === "string" && rawDraft.source.length > 0 && rawDraft.source.length <= 128 * 1024
+        ? rawDraft.source
+        : undefined
+    if (draftSrc) {
+      // Rewrite any twin-seed `#include "../packs/<otherBin>/<otherUnit>/"` to this unit's pack.
+      sourceContent = draftSrc.replace(
+        /#include\s+"\.\.\/packs\/[^/"\r\n]+\/[^/"\r\n]+\/(pack\.h|types\.h)"/g,
+        `#include "../packs/${safeBin}/${safeUnit}/$1"`,
+      )
+    }
+
+    const sourcePath =
+      safeJoinUnder(decompRoot, join(safeBin, `${safeUnit}.cpp`)) ??
+      join(decompRoot, safeBin, `${safeUnit}.cpp`)
     try {
       await mkdir(dirname(sourcePath), { recursive: true })
       await mkdir(workDir, { recursive: true })
-      if (sourceContent !== undefined) await writeFile(sourcePath, sourceContent, "utf8")
-      else await writeFile(sourcePath, "", "utf8").catch(() => undefined)
+      if (await assertNoSymlinkParents(decompRoot, sourcePath)) {
+        if (sourceContent !== undefined) await writeFile(sourcePath, sourceContent, "utf8")
+        else await writeFile(sourcePath, "", "utf8").catch(() => undefined)
+      } else {
+        this.emitTech(`rejecting source path through symlinked parent: ${sourcePath}`, workerIndex)
+      }
     } catch {
       /* driver may still create it via edit */
     }
@@ -3793,9 +4340,25 @@ export class AesirHybridPool {
       }
       return resolvedPython?.display ?? ""
     })()
+    const unitPolicy = resolveUnitPolicy({
+      global: this.globalPolicy,
+      unit: parseClientPolicy(claimed.response.client_policy, {
+        onWarning: (w) => this.emitTech(w, workerIndex),
+      }),
+      claimModel: identity.claimModel,
+      host: {
+        maxChecksPerUnit: this.maxAttemptsPerUnit,
+        unitTimeoutMs: this.unitTimeoutMs,
+      },
+      leaseUntil: typeof claimed.response.claim?.lease_until === "string" ? claimed.response.claim.lease_until : undefined,
+      now: Date.now(),
+    })
+
     const promptInput: UnitSolvePromptInput = {
       binary,
       unit,
+      canonicalBinary: safeBin,
+      canonicalUnit: safeUnit,
       fn_name: fnName || undefined,
       fnName: fnName || undefined,
       size: unitSize || undefined,
@@ -3820,7 +4383,12 @@ export class AesirHybridPool {
       packFiles,
       claim: claimed.response,
       candidate: claimed.candidate,
-      maxAttemptsPerUnit: this.maxAttemptsPerUnit,
+      maxAttemptsPerUnit: unitPolicy.maxChecksPerUnit,
+      maxTurnsPerUnit: unitPolicy.maxTurnsPerUnit,
+      unitTimeoutMs: unitPolicy.unitTimeoutMs,
+      coordinatorNotes: unitPolicy.notes,
+      mcpServer: this.mcpServerName,
+      mcpServerName: this.mcpServerName,
       python: pythonDisplay,
       pythonCmd: pythonDisplay,
       pythonDisplay,
@@ -3859,7 +4427,8 @@ export class AesirHybridPool {
       protocol: "auto",
     }
 
-    // Fresh session per unit, with its own abort controller + timeout.
+    // Fresh session per unit, with its own abort controller + backstop timer
+    // (+30s after the driver's own budget timer so draft capture finishes cleanly).
     const unitController = new AbortController()
     const onPoolAbort = () => unitController.abort()
     if (signal.aborted) unitController.abort()
@@ -3868,7 +4437,7 @@ export class AesirHybridPool {
     const timer = setTimeout(() => {
       timedOut = true
       unitController.abort()
-    }, this.unitTimeoutMs)
+    }, unitPolicy.unitTimeoutMs + 30_000)
     const handle: SessionHandle = { workerIndex, agentId, binary, unit }
     this.activeSessions.set(workerIndex, { controller: unitController, handle })
 
@@ -3878,6 +4447,7 @@ export class AesirHybridPool {
     // -- Rich live telemetry: every SSE/tool/check event updates the slot,
     //    appends a series point, and emits progress + snapshot. --
     // -- Live token meter + quips for this unit's session --
+    const workerTokenBase = this.tokenAggregator.workerTotals(workerIndex)
     let sessionTokens = { input: 0, output: 0, reasoning: 0 }
     const recordTokens = (ev: SessionProgressEvent) => {
       if (
@@ -3896,7 +4466,11 @@ export class AesirHybridPool {
         ),
       }
       sessionTokens = next
-      this.tokenAggregator.report(workerIndex, next)
+      this.tokenAggregator.report(workerIndex, {
+        input: workerTokenBase.input + next.input,
+        output: workerTokenBase.output + next.output,
+        reasoning: workerTokenBase.reasoning + next.reasoning,
+      })
       // Per-slot meter fields (so one slow worker never hides another's work).
       slot.tokens_input = next.input
       slot.tokens_output = next.output
@@ -3938,24 +4512,40 @@ export class AesirHybridPool {
       this.emit({ kind: "snapshot", status: this.snapshotStatus() })
     }
 
+    let lastTokenProgressAt = 0
     const recordActivity = (ev: SessionProgressEvent) => {
       const kind = String(ev.kind ?? ev.type ?? "").toLowerCase()
       const name = String(ev.name ?? ev.tool ?? "")
       const text = String(ev.message ?? "")
-      // Token + quip events update the meter/quips but never double-count as
-      // steps/checks (and quips still surface as SSE even mid-turn).
+      // Token + quip events update the meter/quips without flooding snapshots
+      // or graph series points on every single streaming delta (S8).
       if (kind === "tokens") {
         recordTokens(ev)
-        this.updateSlotActivity(workerIndex, {
-          phase: (slot.phase as WorkerPhase | undefined) ?? "thinking",
-          binary,
-          unit,
-          unit_size: unitSize || null,
-          current_action: slot.current_action ?? "AI reading assembly & writing C++…",
-          steps: slot.steps ?? 0,
-          checks: slot.checks ?? 0,
-          best_pct: slot.best_pct ?? 0,
-        })
+        const now = Date.now()
+        const isOfficial = (ev as AnyRecord).estimated === false
+        if (isOfficial || now - lastTokenProgressAt >= 250) {
+          lastTokenProgressAt = now
+          const meter = this.tokenAggregator.snapshot(now)
+          this.emit({
+            kind: "progress",
+            message: slot.current_action ?? "AI reading assembly & writing C++…",
+            worker: workerIndex,
+            phase: (slot.phase as WorkerPhase | undefined) ?? "thinking",
+            binary,
+            unit,
+            unit_size: unitSize || null,
+            current_action: slot.current_action ?? "AI reading assembly & writing C++…",
+            steps: slot.steps ?? 0,
+            checks: slot.checks ?? 0,
+            best_pct: slot.best_pct ?? 0,
+            tokens_input: meter.tokens_input,
+            tokens_output: meter.tokens_output,
+            tokens_reasoning: meter.tokens_reasoning,
+            total_tokens: meter.total_tokens,
+            tokens_per_sec: meter.tokens_per_sec,
+            latest_quip: this.latestQuip ? { ...this.latestQuip } : null,
+          } as unknown as Record<string, unknown>)
+        }
         return
       }
       if (kind === "quip") {
@@ -3964,17 +4554,24 @@ export class AesirHybridPool {
         return
       }
       recordTokens(ev)
+      const authoritativeChecks = typeof (ev as AnyRecord).check_runs === "number"
+        ? ((ev as AnyRecord).check_runs as number)
+        : undefined
+      if (authoritativeChecks !== undefined) {
+        if (authoritativeChecks > observedAttempts) {
+          this.attempts += authoritativeChecks - observedAttempts
+          observedAttempts = authoritativeChecks
+        }
+        slot.checks = Math.max(slot.checks ?? 0, observedAttempts)
+        if (slot.current) slot.current.attempt = observedAttempts
+      }
       const isToolLike =
         /tool|thinking|assistant|bash|shell/.test(kind) || ev.steps !== undefined || ev.current_action !== undefined
       const isCheck =
         /compiling|nwn2check|nwn2lint|attempt|checker/.test(kind) ||
         /nwn2check|nwn2lint/i.test(name) ||
         /Compiling with VC/i.test(text)
-      // P0-2: only a *successful* MCP submit counts as submitted. A mere
-      // submit tool call (kind "submitting" / phase "submitting", no
-      // `submitted` flag) may have been rejected by the coordinator
-      // (missing verdict, hash mismatch); counting it would suppress the
-      // safety-net REST submit and strand the claim.
+      // P0-2: only a *successful* MCP submit counts as submitted.
       const isSubmit = ev.submitted === true
       const isAssist = /assist|draft|save_draft/.test(kind) || /save_draft|assist/i.test(name)
       const pct =
@@ -3986,23 +4583,25 @@ export class AesirHybridPool {
               ? ((ev as AnyRecord).pct as number)
               : undefined
 
-      if (isCheck) {
-        observedAttempts++
-        // Driver reports a delta (`checks: 1` per event); count each event once.
-        this.attempts++
-        slot.checks = Math.max(slot.checks ?? 0, observedAttempts)
-        if (slot.current) slot.current.attempt = observedAttempts
-      } else if (isToolLike) {
-        // Generic tool calls still count as a step but not a checker attempt,
-        // unless the driver also flagged a check via name/text.
-        if (slot.steps !== undefined) slot.steps = (slot.steps ?? 0) + 1
-        else slot.steps = 1
-        if (/nwn2check|nwn2lint|attempt/i.test(name) || /tool|bash|shell|checker|nwn2check|attempt/.test(kind)) {
+      if (authoritativeChecks === undefined) {
+        if (isCheck) {
           observedAttempts++
           this.attempts++
           slot.checks = Math.max(slot.checks ?? 0, observedAttempts)
           if (slot.current) slot.current.attempt = observedAttempts
+        } else if (isToolLike) {
+          if (slot.steps !== undefined) slot.steps = (slot.steps ?? 0) + 1
+          else slot.steps = 1
+          if (/nwn2check|nwn2lint|attempt/i.test(name)) {
+            observedAttempts++
+            this.attempts++
+            slot.checks = Math.max(slot.checks ?? 0, observedAttempts)
+            if (slot.current) slot.current.attempt = observedAttempts
+          }
         }
+      } else if (isToolLike) {
+        if (slot.steps !== undefined) slot.steps = (slot.steps ?? 0) + 1
+        else slot.steps = 1
       }
       if (isSubmit) observedSubmitted = true
       if (isAssist) observedAssists++
@@ -4099,7 +4698,12 @@ export class AesirHybridPool {
       pack,
       packFiles,
       signal: unitController.signal,
-      timeoutMs: this.unitTimeoutMs,
+      timeoutMs: unitPolicy.unitTimeoutMs,
+      budget: {
+        maxChecks: unitPolicy.maxChecksPerUnit,
+        maxTurns: unitPolicy.maxTurnsPerUnit,
+        timeoutMs: unitPolicy.unitTimeoutMs,
+      },
       onEvent: onProgress,
       onProgress,
       onActivity,
@@ -4267,23 +4871,38 @@ export class AesirHybridPool {
           }
         }
         if (sourceText !== undefined && verdict) {
-          try {
-            await this.coordClient.submit({
-              binary,
-              unit,
-              agentId,
-              agent_id: agentId,
-              source: sourceText,
-              sourceCode: sourceText,
-              verdict,
-              modelName: identity.claimModel,
-              model_name: identity.claimModel,
-              harnessName: "aesir-opencode",
-              harness_name: "aesir-opencode",
-            })
-            acceptedByCoordinator = true
-          } catch (e) {
-            this.emitTech(`safety-net submit failed for ${unit}: ${errorMessageOf(e)}`, workerIndex)
+          // Strip huge `--listing` arrays before submitting so we stay well
+          // under the coordinator's 512 KiB request limit, and retry transient
+          // 429/5xx/network failures instead of throwing away a real match.
+          const { listing: _dropListing, ...slimVerdict } = verdict as unknown as Record<string, unknown>
+          for (let tryNum = 0; tryNum < 3 && !acceptedByCoordinator; tryNum++) {
+            try {
+              await this.coordClient.submit({
+                binary,
+                unit,
+                agentId,
+                agent_id: agentId,
+                source: sourceText,
+                sourceCode: sourceText,
+                verdict: slimVerdict as unknown as CheckerVerdict,
+                modelName: identity.claimModel,
+                model_name: identity.claimModel,
+                harnessName: "aesir-opencode",
+                harness_name: "aesir-opencode",
+              })
+              acceptedByCoordinator = true
+            } catch (e) {
+              const st = errorStatusOf(e)
+              const retryable = st === 429 || (st !== undefined && st >= 500) || isTransientCoordError(e)
+              if (retryable && tryNum < 2 && !signal.aborted) {
+                const body = e instanceof CoordError ? asRecord(e.payload) : {}
+                const waitSec = pickNumber(body, "retry_after_seconds", "retryAfterSeconds") ?? (tryNum + 1) * 2
+                await sleepAbortable(Math.min(15_000, Math.max(1_000, waitSec * 1_000)), signal)
+                continue
+              }
+              this.emitTech(`safety-net submit failed for ${unit}: ${errorMessageOf(e)}`, workerIndex)
+              break
+            }
           }
         } else {
           this.emitTech(
@@ -4303,28 +4922,35 @@ export class AesirHybridPool {
       this.emit({ kind: "snapshot", status: this.snapshotStatus() })
       if (acceptedByCoordinator) {
         // Matched units are submitted — never giveup.
+        this.localActiveUnits.delete(`${binary}|${safeUnit}`)
         if (this.activeClaims.get(workerIndex) === activeClaim && !activeClaim.released) {
           activeClaim.released = true
           this.activeClaims.delete(workerIndex)
         }
       } else if (this.activeClaims.get(workerIndex) === activeClaim && !activeClaim.released) {
         // The coordinator never accepted this match (safety-net submit
-        // impossible or rejected): release the claim with a clean
-        // zero-penalty giveup rather than stranding it until lease expiry.
-        await this.releaseClaim(activeClaim, "unit_not_submitted")
+        // impossible or rejected): release with 100% closest_source_code so
+        // the recovered work is never lost.
+        const fallbackDraft =
+          result.bestDraft ??
+          (result.source ? { source: result.source, pct: 100 } : undefined)
+        await this.releaseClaim(activeClaim, "unit_not_submitted", fallbackDraft)
       }
     } else {
       // Not submitted as a match: clean zero-penalty giveup (exactly once).
+      const BUDGET_REASONS = new Set(["check_budget_exceeded", "turn_budget_exceeded", "session_timeout"])
       const reason = isTimeout
         ? "session_timeout"
         : crashed
           ? "session_crashed"
-          : signal.aborted || unitController.signal.aborted
-            ? "user_paused"
-            : result.reason && /^[a-z0-9_]+$/i.test(result.reason)
-              ? result.reason
-              : "unit_not_submitted"
-      // Bug #2: fatal auth failure — stop the WHOLE pool on the first
+          : result.reason && BUDGET_REASONS.has(result.reason)
+            ? result.reason
+            : signal.aborted || unitController.signal.aborted
+              ? "user_paused"
+              : result.reason && /^[a-z0-9_]+$/i.test(result.reason)
+                ? result.reason
+                : "unit_not_submitted"
+      // Bug #2: fatal auth/billing failure — stop the WHOLE pool on the first
       // rejection instead of giveup-looping unit after unit.
       const authError = result.error
       const authStatus = authError?.status
@@ -4339,9 +4965,13 @@ export class AesirHybridPool {
           authStatus === 403 ||
           /invalid_api_key|Unauthorized|authentication_error/i.test(`${authMessage} ${authBody}`))
       if (isAuthFailure && !matched) {
-        this.triggerPoolFatal(
-          "Provider rejected your API key (401 Unauthorized) — check your key and provider selection.",
-        )
+        const fatalMsg =
+          authStatus === 402
+            ? "Provider reported insufficient credits / billing required (HTTP 402) — check your provider account balance."
+            : authStatus === 403
+              ? "Provider denied access (HTTP 403 Forbidden) — check your key permissions and model access."
+              : "Provider rejected your API key (401 Unauthorized) — check your key and provider selection."
+        this.triggerPoolFatal(fatalMsg)
       }
       if (assistsDelta > 0) {
         this.emit({
@@ -4353,7 +4983,14 @@ export class AesirHybridPool {
           ...(result.matchPct !== undefined ? { match_pct: result.matchPct } : {}),
         })
       }
-      await this.releaseClaim(activeClaim, reason)
+      await this.releaseClaim(activeClaim, reason, result.bestDraft)
+    }
+
+    // If the claim packet signalled a mandatory kit update, trigger refresh now
+    // that this unit has finished cleanly.
+    const kitUpdateRec = asRecord((claimed.response as unknown as Record<string, unknown>).kit_update)
+    if (kitUpdateRec.update_required === true && typeof kitUpdateRec.latest === "string" && kitUpdateRec.latest) {
+      await this.ensureKitFresh(kitUpdateRec.latest, true, workerIndex, signal)
     }
 
     if (this.opts.cleanupPacks) {
