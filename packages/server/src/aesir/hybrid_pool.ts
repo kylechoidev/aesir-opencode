@@ -122,6 +122,8 @@ export interface ExtendedPoolState extends WorkerPoolState {
   graphSeries: GraphSeriesPoint[]
   agent_ids: string[]
   agentIds: string[]
+  /** Pool-wide fatal error (e.g. rejected API key); null while healthy. */
+  fatal?: string | null
 }
 
 /** Events emitted to registered listeners (superset of the SSE taxonomy). */
@@ -785,6 +787,10 @@ export interface UnitSolvePromptInput {
   workDir: string
   outputDir: string
   sourcePath: string
+  /** Resolved bundled-Python display (`resolvePythonCommand(...).display`); prompts.ts prefers it over bare `python3`. */
+  python?: string
+  pythonCmd?: string
+  pythonDisplay?: string
   pack?: ClaimPack
   packFiles: PackFile[]
   claim?: CoordClaimResponse
@@ -819,6 +825,10 @@ export interface AesirSessionPermissionsInput {
   mcpServerName: string
   /** Alias of `mcpServerName` (prompts.ts). */
   mcpServer: string
+  /** Resolved bundled-Python display (`resolvePythonCommand(...).display`); bash allowlist prefers it over bare `python3`. */
+  python?: string
+  pythonCmd?: string
+  pythonDisplay?: string
   [key: string]: unknown
 }
 
@@ -854,9 +864,14 @@ function normalizePromptResult(
 
 /** Fallback unit prompt (used only when prompts.ts / injected builder absent). */
 export function defaultBuildUnitSolvePrompt(input: UnitSolvePromptInput): UnitSolvePromptResult {
+  const python = (input.python ?? input.pythonCmd ?? input.pythonDisplay ?? "").trim()
+  const basePrefix = python || "python3"
+  const pyPrefix = basePrefix === "-I" || basePrefix.endsWith(" -I") ? basePrefix : `${basePrefix} -I`
   const system = [
     "You are a C++ decompilation engineer matching NWN2 Complete (GoG 1.23) x86 machine code byte-for-byte.",
     "Target VC++ 2005 SP1 with /O2 /MD /EHsc /Gy. Write the file with `edit`, then verify with the allowlisted `bash` checker (`nwn2check` / `nwn2lint`); iterate on the first differing byte.",
+    `Checker: ${pyPrefix} scripts/nwn2check.py --binary ${input.binary} --unit ${input.unit} --src ${input.sourcePath} --listing --json`,
+    `Lint: ${pyPrefix} scripts/nwn2lint.py --binary ${input.binary} --unit ${input.unit} --src ${input.sourcePath} --json`,
     "Declare — never define — other FUN_/DAT_ symbols. No __asm, no <windows.h>, no <stdint.h>. No Ghidra leftovers (param_N, uVar*, local_*, CONCAT*, in_EAX) and no sequential v1/r1/n1/argN names.",
     "When the checker says MATCH-BYTES and nwn2lint is clean, call the MCP submit tool (or finish reporting the match).",
   ].join("\n")
@@ -908,11 +923,19 @@ export function defaultBuildAesirSessionPermissions(
   // PERM-02: the fallback mirrors prompts.ts — BOTH `bash` and `shell`
   // spellings, anchored allows only (no `*nwn2check.py *` suffix smuggling,
   // P0-1), and the full mandatory denies (task/execute/skill/doom_loop).
+  // Bug #3: the resolved bundled-Python display replaces the bare `python3`
+  // hardcode (`resolvePythonCommand(...).display`, quoted when it has spaces).
+  const pythonDisplay = (input.python ?? input.pythonCmd ?? input.pythonDisplay ?? "").trim()
+  const basePrefix = pythonDisplay || "python3"
+  const pyPrefix = basePrefix === "-I" || basePrefix.endsWith(" -I") ? basePrefix : `${basePrefix} -I`
   for (const action of ["bash", "shell"] as const) {
     rules.push(
       { action, resource: "*", effect: "deny" },
-      { action, resource: "python3 -I scripts/nwn2check.py *", effect: "allow" },
-      { action, resource: "python3 -I scripts/nwn2lint.py *", effect: "allow" },
+      { action, resource: `${pyPrefix} scripts/nwn2check.py *`, effect: "allow" },
+      { action, resource: `${pyPrefix} scripts/nwn2check.py`, effect: "allow" },
+      { action, resource: `${pyPrefix} scripts/nwn2lint.py *`, effect: "allow" },
+      { action, resource: `${pyPrefix} scripts/nwn2lint.py`, effect: "allow" },
+      { action, resource: "*>*", effect: "deny" },
     )
   }
   rules.push(
@@ -1067,17 +1090,30 @@ export type SessionOutcome =
   | "completed"
   | "gave_up"
   | "aborted"
+  | "failed"
   | "crashed"
   | "timed_out"
   | "timeout"
   | "error"
   | "finished"
 
+/** Structured provider/session error (`@opencode/schema/session-error`). */
+export interface SessionStructuredError {
+  type?: string
+  message?: string
+  status?: number
+  response?: { body?: string; [key: string]: unknown }
+  retryAfterMs?: number
+  [key: string]: unknown
+}
+
 export interface SessionRunResult {
   sessionId?: string
   session_id?: string
   outcome?: SessionOutcome | string
   status?: SessionOutcome | string
+  /** Structured provider error (e.g. 401 `provider.auth` `invalid_api_key`). */
+  error?: string | Error | SessionStructuredError
   matched?: boolean
   submitted?: boolean
   isMatch?: boolean
@@ -1100,7 +1136,6 @@ export interface SessionRunResult {
   reason?: string
   message?: string
   text?: string
-  error?: string | Error
   tokens_input?: number
   tokens_output?: number
   tokens_reasoning?: number
@@ -1140,6 +1175,8 @@ export interface NormalizedSessionResult {
   source?: string
   reason?: string
   message?: string
+  /** Structured provider/session error, when the driver surfaced one. */
+  error?: SessionStructuredError
   tokensInput: number
   tokensOutput: number
   tokensReasoning: number
@@ -1170,6 +1207,25 @@ export function normalizeSessionResult(
   }
   const rec = asRecord(raw ?? {})
   const outcomeRaw = String(rec.outcome ?? rec.status ?? "").toLowerCase()
+  // Structured error survives normalization so the pool can detect fatal
+  // auth failures (`provider.auth` / 401 / invalid_api_key) instead of
+  // silently giving up unit after unit.
+  const structuredError = (() => {
+    const e = rec.error
+    if (e && typeof e === "object" && !Array.isArray(e)) {
+      const srec = e as SessionStructuredError
+      if (typeof srec.type === "string" || typeof srec.message === "string" || typeof srec.status === "number") {
+        return {
+          ...(typeof srec.type === "string" ? { type: srec.type } : {}),
+          ...(typeof srec.message === "string" ? { message: srec.message } : {}),
+          ...(typeof srec.status === "number" ? { status: srec.status } : {}),
+          ...(srec.response && typeof srec.response === "object" ? { response: srec.response } : {}),
+          ...(typeof srec.retryAfterMs === "number" ? { retryAfterMs: srec.retryAfterMs } : {}),
+        } as SessionStructuredError
+      }
+    }
+    return undefined
+  })()
   const matchedFlag =
     rec.matched === true || rec.isMatch === true || rec.match === true || rec.submitted === true
   const matchOutcome = ["matched", "match", "submitted", "match-bytes"].includes(outcomeRaw)
@@ -1196,6 +1252,7 @@ export function normalizeSessionResult(
     source: pickString(rec, "source", "sourceCode", "source_code"),
     reason: pickString(rec, "reason"),
     message: pickString(rec, "message", "text"),
+    ...(structuredError ? { error: structuredError } : {}),
     // An all-zero result (tests / older drivers) carries no token signal —
     // the pool falls back to its live meter, never to a fake count.
     tokensInput,
@@ -1612,6 +1669,29 @@ export class OpenCodeSessionDriver implements SessionDriver {
       }
     }
     let terminalOutcome: string | null = null
+    // Bug #2: capture the structured provider/session error so a failed
+    // FIRST turn (401 invalid_api_key etc.) surfaces as outcome "failed"
+    // with {type,status,message} instead of a silent "crashed"/giveup.
+    let structuredError: SessionStructuredError | undefined
+    const captureError = (candidate: unknown): void => {
+      if (structuredError) return
+      const rec = asRecord(candidate)
+      const errRec = rec.error && typeof rec.error === "object" ? asRecord(rec.error) : rec
+      const type = typeof errRec.type === "string" ? errRec.type : undefined
+      const message = typeof errRec.message === "string" ? errRec.message : undefined
+      const status = typeof errRec.status === "number" ? errRec.status : undefined
+      if (type === undefined && message === undefined && status === undefined) return
+      const body =
+        errRec.response && typeof errRec.response === "object" && !Array.isArray(errRec.response)
+          ? (errRec.response as Record<string, unknown>).body
+          : undefined
+      structuredError = {
+        ...(type !== undefined ? { type } : {}),
+        ...(message !== undefined ? { message } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(typeof body === "string" ? { response: { body } } : {}),
+      }
+    }
     let resolveTerminal: () => void = () => undefined
     const terminalPromise = new Promise<void>((r) => {
       resolveTerminal = r
@@ -1792,11 +1872,24 @@ export class OpenCodeSessionDriver implements SessionDriver {
                 ).catch(() => undefined)
               }
             }
+            // Bug #2: harvest structured errors from every event shape
+            // (`session.execution.failed` data.error, status/message
+            // `session.idle` on V1-ish streams, `message.updated` info.error).
+            if (
+              type === "session.execution.failed" ||
+              type === "session.idle" ||
+              type === "message.updated" ||
+              type === "session.error"
+            ) {
+              captureError(data)
+              captureError(asRecord(data.info))
+              captureError(asRecord(data.error))
+            }
             if (type === "session.execution.succeeded") {
               terminalOutcome = "completed"
               resolveTerminal()
             } else if (type === "session.execution.failed") {
-              terminalOutcome = "crashed"
+              terminalOutcome = "failed"
               resolveTerminal()
             } else if (type === "session.execution.interrupted") {
               terminalOutcome = signal.aborted ? "aborted" : "interrupted"
@@ -1872,17 +1965,36 @@ export class OpenCodeSessionDriver implements SessionDriver {
       )
       const data = asRecord(msg.json).data
       const first = Array.isArray(data) ? asRecord(data[0]) : asRecord(data)
-      text = String(first.text ?? first.content ?? "")
+      text = String(first.text ?? "")
+      if (!text && Array.isArray(first.content)) {
+        text = (first.content as AnyRecord[])
+          .filter((p) => p.type === "text" || typeof p.text === "string")
+          .map((p) => String(p.text ?? ""))
+          .join("\n")
+      }
       if (!text && Array.isArray(first.parts)) {
         text = (first.parts as AnyRecord[]).map((p) => String(p.text ?? "")).join("\n")
+      }
+      // Bug #2: the final assistant message may carry the error instead of
+      // text (info.error / top-level error on the payload).
+      captureError(first)
+      if (first.error && typeof first.error === "object") captureError(first.error as AnyRecord)
+      if (structuredError && (!terminalOutcome || terminalOutcome === "completed")) {
+        terminalOutcome = "failed"
       }
     } catch {
       /* ignore */
     }
+    // The final assistant message is the authoritative quip source when the
+    // SSE delta path missed the one-shot completion (v2 streams don't always
+    // deliver `message.part.delta` for short completions). Route through the
+    // same dedupe/throttle so it surfaces exactly once.
+    if (text) considerQuips(text, Date.now())
     if (/MATCH-BYTES/i.test(text)) submitted = true
     const timedOut = req.timeoutMs !== undefined && terminalOutcome === "aborted" && !signal.aborted
     // Final message fetch may also carry official usage — reconcile once more
-    // (monotonic; a no-op when the SSE stream already delivered it).
+    // (monotonic; a no-op when the SSE stream already delivered it). It may
+    // also carry the structured error when SSE missed it (bug #2).
     try {
       const finalTokenMsg = await this.requestJson(
         "GET",
@@ -1893,6 +2005,8 @@ export class OpenCodeSessionDriver implements SessionDriver {
       if (finalTokenMsg) {
         const finalData = asRecord(finalTokenMsg.json).data
         const firstFinal = Array.isArray(finalData) ? asRecord(finalData[0]) : asRecord(finalData)
+        captureError(firstFinal)
+        if (firstFinal.error && typeof firstFinal.error === "object") captureError(firstFinal.error as AnyRecord)
         const finalUsage = extractTokenUsage({ data: { info: firstFinal } })
         if (
           finalUsage.input !== undefined ||
@@ -1906,12 +2020,15 @@ export class OpenCodeSessionDriver implements SessionDriver {
     } catch {
       /* best effort */
     }
+    if (structuredError && (!terminalOutcome || terminalOutcome === "completed")) terminalOutcome = "failed"
+    if (structuredError && terminalOutcome === "crashed") terminalOutcome = "failed"
     const finalTokens = tokenMeter.snapshot()
+    const finalOutcome = terminalOutcome ?? "completed"
     return {
       sessionId,
       session_id: sessionId,
-      outcome: terminalOutcome ?? "completed",
-      status: terminalOutcome ?? "completed",
+      outcome: finalOutcome,
+      status: finalOutcome,
       matched: submitted,
       submitted,
       attempts: toolCalls,
@@ -1922,6 +2039,7 @@ export class OpenCodeSessionDriver implements SessionDriver {
       total_tokens: finalTokens.total_tokens,
       tokens_per_sec: finalTokens.tokens_per_sec,
       ...(timedOut ? { reason: "session_timeout" } : {}),
+      ...(structuredError ? { error: structuredError } : {}),
     }
   }
 
@@ -2202,19 +2320,22 @@ export class AesirHybridPool {
     this.mcpServerName =
       pickString(flat, "mcpServerName", "serverName") ?? DEFAULT_MCP_SERVER_NAME
 
+    const driverOpts = (flat.sessionDriverOptions ?? {}) as AnyRecord
     this.sessionDriver =
       options.sessionDriver ??
       options.driver ??
       options.opencodeDriver ??
       new OpenCodeSessionDriver({
+        ...driverOpts,
         baseUrl:
+          pickString(driverOpts, "baseUrl", "url", "serverUrl") ??
           pickString(flat, "opencodeBaseUrl", "serverBaseUrl", "baseUrl") ??
           process.env.AESIR_OPENCODE_BASE_URL,
-        password: pickString(flat, "opencodePassword", "password"),
-        aesirApiKey: this.aesirApiKey || undefined,
+        password: pickString(driverOpts, "password") ?? pickString(flat, "opencodePassword", "password"),
+        aesirApiKey: this.aesirApiKey || (driverOpts.aesirApiKey as string | undefined) || undefined,
         mcpUrl: this.mcpUrl,
         mcpServerName: this.mcpServerName,
-        fetchImpl: options.fetchImpl,
+        fetchImpl: (driverOpts.fetchImpl as typeof fetch | undefined) ?? options.fetchImpl,
       })
 
     const onEvent = options.onEvent ?? options.listener
@@ -2468,6 +2589,7 @@ export class AesirHybridPool {
       graphSeries: [...this.series],
       agent_ids: agentIds,
       agentIds,
+      fatal: this.fatalError,
     }
   }
 
@@ -2675,6 +2797,15 @@ export class AesirHybridPool {
     } catch {
       /* ignore */
     }
+  }
+
+  /**
+   * Bug #2: fatal provider-auth stop. A rejected API key will never succeed
+   * for ANY unit, so the pool stops on the VERY FIRST auth failure (never
+   * the 59-unit giveup loop) with one clear red UI error.
+   */
+  private triggerPoolFatal(message: string): void {
+    this.reportFatal(message)
   }
 
   // -- claim release (exactly once per claim) -----------------------------------
@@ -3455,6 +3586,35 @@ export class AesirHybridPool {
       Number(claimed.candidate?.size ?? claimed.response.size ?? 0) ||
       (Number.isFinite(factsSize) && factsSize > 0 ? factsSize : 0)
 
+    // Bug #3: bundled-Python resolution. The prompt + bash allowlist must
+    // use the ACTUAL resolved interpreter (display quoted when it has
+    // spaces), never a bare hardcoded `python3` that does not exist on the
+    // Windows rig. Caller/host-injected python wins when supplied.
+    const injectedPython = (this.opts.pythonCommand ?? this.opts.python ?? this.opts.py) as
+      | { display?: string; argvPrefix?: string[] }
+      | string
+      | string[]
+      | undefined
+    const resolvedPython = resolvePythonCommand({
+      appDir: process.env.AESIR_APP_DIR ?? dirname(process.execPath),
+      exeDir: dirname(process.execPath),
+      cwd: this.workspace,
+    })
+    const pythonDisplay = ((): string => {
+      if (typeof injectedPython === "string" && injectedPython.trim()) return injectedPython.trim()
+      if (Array.isArray(injectedPython)) {
+        return injectedPython.map((p) => (/\s/.test(p) ? `"${p.replaceAll('"', "")}"` : p)).join(" ")
+      }
+      if (injectedPython && typeof injectedPython === "object") {
+        if (injectedPython.display) return injectedPython.display
+        if (Array.isArray(injectedPython.argvPrefix)) {
+          return injectedPython.argvPrefix
+            .map((p) => (/\s/.test(p) ? `"${p.replaceAll('"', "")}"` : p))
+            .join(" ")
+        }
+      }
+      return resolvedPython?.display ?? ""
+    })()
     const promptInput: UnitSolvePromptInput = {
       binary,
       unit,
@@ -3483,6 +3643,9 @@ export class AesirHybridPool {
       claim: claimed.response,
       candidate: claimed.candidate,
       maxAttemptsPerUnit: this.maxAttemptsPerUnit,
+      python: pythonDisplay,
+      pythonCmd: pythonDisplay,
+      pythonDisplay,
     }
     const promptOut = await this.resolvePrompt(promptInput)
     const permissions = await this.resolvePermissions({
@@ -3491,7 +3654,7 @@ export class AesirHybridPool {
       agentId,
       workspace: this.workspace,
       workspaceDir: this.workspace,
-      cwd: workDir,
+      cwd: this.workspace,
       packDir,
       workDir,
       unitDir: workDir,
@@ -3500,6 +3663,9 @@ export class AesirHybridPool {
       sourcePath,
       mcpServerName: this.mcpServerName,
       mcpServer: this.mcpServerName,
+      python: pythonDisplay,
+      pythonCmd: pythonDisplay,
+      pythonDisplay,
     })
 
     const mcpHeaders: Record<string, string> = this.aesirApiKey
@@ -3726,7 +3892,9 @@ export class AesirHybridPool {
       fn_name: fnName || undefined,
       size: unitSize || undefined,
       workspace: this.workspace,
-      cwd: workDir,
+      // Bug #3: the session cwd is the WORKSPACE so relative
+      // `scripts/nwn2check.py` / `scripts/nwn2lint.py` resolve.
+      cwd: this.workspace,
       packDir,
       pack_dir: packDir,
       workDir,
@@ -3930,6 +4098,25 @@ export class AesirHybridPool {
             : result.reason && /^[a-z0-9_]+$/i.test(result.reason)
               ? result.reason
               : "unit_not_submitted"
+      // Bug #2: fatal auth failure — stop the WHOLE pool on the first
+      // rejection instead of giveup-looping unit after unit.
+      const authError = result.error
+      const authStatus = authError?.status
+      const authType = authError?.type ?? ""
+      const authMessage = authError?.message ?? ""
+      const authBody = typeof authError?.response?.body === "string" ? authError.response.body : ""
+      const isAuthFailure =
+        result.outcome === "failed" &&
+        (authType === "provider.auth" ||
+          authStatus === 401 ||
+          authStatus === 402 ||
+          authStatus === 403 ||
+          /invalid_api_key|Unauthorized|authentication_error/i.test(`${authMessage} ${authBody}`))
+      if (isAuthFailure && !matched) {
+        this.triggerPoolFatal(
+          "Provider rejected your API key (401 Unauthorized) — check your key and provider selection.",
+        )
+      }
       if (assistsDelta > 0) {
         this.emit({
           kind: "assist",

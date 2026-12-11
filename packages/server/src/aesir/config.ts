@@ -80,6 +80,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function asRecord(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {};
+}
+
 function stringRecord(value: unknown): Record<string, string> {
   if (!isRecord(value)) return {};
   const out: Record<string, string> = {};
@@ -333,7 +337,12 @@ export async function syncToOpenCodeAuth(
   };
   await atomicWriteJson(configPath, nextConfig);
 
-  // auth.json: only place the raw key is written (0600).
+  // auth.json: only place the raw key is written by the file path (0600).
+  // NOTE (live bug #1): the v2.5.1 runtime does NOT read legacy auth.json
+  // provider keys after DB init — it resolves secrets from the SQLite
+  // credential store (`POST /api/credential`). This write is kept ONLY as a
+  // legacy fallback/compat shim; the live credential sync happens in
+  // `syncCredentialToOpenCode` and is wired by the controller.
   let wroteAuth = false;
   if (apiKey) {
     const existingAuth = (await readJsonObject(authPath)) ?? {};
@@ -363,6 +372,193 @@ export async function syncToOpenCodeAuth(
     authPath,
     wroteAuth,
     providerConfig: { ...safeProviderConfig, auth: {} },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Live credential sync (live bug #1)
+//
+// The v2.5.1 runtime resolves provider secrets from the SQLite credential
+// store via `POST /api/credential` — the legacy `auth.json` `{type:"api",key}`
+// file written above is ignored after DB init, so workers launched with
+// only that file got `401 invalid_api_key` while `/providers/test` (which
+// probes the endpoint directly with the saved key) returned 200.
+//
+// This helper pushes the ACTIVE provider's key into the live server:
+//   GET  /api/credential                          -> find identical ACTIVE key
+//   POST /api/credential {integrationID, value:{type:"key",key}, label:"aesir"}
+//                                                  (auto-activates on create)
+//   POST /api/credential/:id/activate             (only if an identical but
+//                                                  inactive entry exists)
+// Authentication is the stock server Basic credential `opencode:<password>`.
+// Returns a secret-free summary (never the key itself).
+// ---------------------------------------------------------------------------
+
+export interface SyncToLiveCredentialOptions {
+  /** Live OpenCode base URL (the same server the pool will drive). */
+  baseUrl: string;
+  /** Stock server password; sent as `Basic opencode:<password>`. */
+  password?: string;
+  /** Injectable fetch (tests); defaults to global fetch. */
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+}
+
+export interface SyncToLiveCredentialResult {
+  providerId: string;
+  opencodeProviderId: string;
+  model: string;
+  integrationID: string;
+  /** "existing" = identical active credential already present; "created" = new. */
+  action: "existing" | "created" | "activated";
+  credentialID?: string;
+}
+
+/**
+ * Push the selected provider's API key into the live OpenCode credential
+ * store. The provider definition itself (baseURL/npm/model) is written to
+ * the watched global config file by `syncToOpenCodeAuth` and picked up by
+ * core's config watcher (~100 ms debounce) — `PATCH /api/experimental/config`
+ * cannot set providers/model (its Patch schema is {shell, agents, experimental}).
+ */
+export async function syncToLiveCredential(
+  input: SyncInput & Partial<AesirConfig>,
+  options: SyncToLiveCredentialOptions,
+): Promise<SyncToLiveCredentialResult> {
+  const baseUrl = options.baseUrl.replace(/\/+$/, "");
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (options.password) {
+    headers.Authorization = `Basic ${Buffer.from(`opencode:${options.password}`, "utf8").toString("base64")}`;
+  }
+
+  // Resolve preset + key exactly like syncToOpenCodeAuth does.
+  const config = normalizeConfig(input);
+  const providerId = input.providerId ?? input.provider_id ?? config.providerId;
+  if (!providerId) {
+    throw new Error("No provider selected — choose an AI provider before syncing to OpenCode.");
+  }
+  const preset = getAesirProvider(providerId);
+  const explicitModel = input.model ?? input.model_id;
+  const rememberedModel = input.modelByProvider?.[providerId];
+  const model =
+    explicitModel ??
+    rememberedModel ??
+    (input.modelByProvider ? (config.modelByProvider[providerId] ?? preset?.defaultModel ?? config.model) : (preset?.defaultModel ?? config.model));
+  const apiKey =
+    input.apiKey ??
+    input.api_key ??
+    config.apiKeyByProvider[providerId] ??
+    (preset ? config.apiKeyByProvider[preset.id] : undefined) ??
+    config.aesirApiKey ??
+    undefined;
+  if (!apiKey) {
+    throw new Error(`No API key saved for provider "${providerId}" — save a key before starting workers.`);
+  }
+  // The custom provider's preset baseURL is empty by design: without the
+  // saved custom base URL threaded through, resolveProviderSelection would
+  // validate "" and throw — which would silently skip the live POST and
+  // leave the runtime keyless (401). Mirror syncToOpenCodeAuth's selection.
+  const selection: ProviderSelection = {
+    providerId,
+    model,
+    customBaseUrl: input.customBaseUrl ?? input.customBaseURL ?? config.customBaseUrl,
+    ...(apiKey ? { apiKey } : {}),
+  };
+  const providerConfig = buildOpenCodeProviderConfig(selection);
+  const integrationID = providerConfig.opencodeProviderId;
+
+  const readJson = async (res: Response): Promise<unknown> => {
+    const text = typeof res.text === "function" ? await res.text().catch(() => "") : "";
+    try {
+      return text ? JSON.parse(text) : {};
+    } catch {
+      return { raw: text };
+    }
+  };
+
+  // 1. Is the identical ACTIVE key already synced?
+  const listRes = await fetchImpl(`${baseUrl}/api/credential`, {
+    method: "GET",
+    headers,
+    signal: options.signal,
+  });
+  if (listRes.ok || (listRes.status >= 200 && listRes.status < 300)) {
+    const parsed = asRecord(await readJson(listRes));
+    const entries = Array.isArray(parsed.data) ? (parsed.data as Array<Record<string, unknown>>) : [];
+    const sameIntegration = entries.filter((e) => e.integrationID === integrationID);
+    const identicalActive = sameIntegration.find(
+      (e) =>
+        e.active === true &&
+        isRecord(e.value) &&
+        e.value.type === "key" &&
+        (e.value as Record<string, unknown>).key === apiKey,
+    );
+    if (identicalActive) {
+      return {
+        providerId: providerConfig.providerId,
+        opencodeProviderId: integrationID,
+        model: providerConfig.model,
+        integrationID,
+        action: "existing",
+        credentialID: typeof identicalActive.id === "string" ? identicalActive.id : undefined,
+      };
+    }
+    // Identical key exists but is INACTIVE: re-activate it instead of
+    // creating a duplicate row.
+    const identicalInactive = sameIntegration.find(
+      (e) =>
+        isRecord(e.value) &&
+        e.value.type === "key" &&
+        (e.value as Record<string, unknown>).key === apiKey,
+    );
+    if (identicalInactive && typeof identicalInactive.id === "string" && identicalInactive.id) {
+      const act = await fetchImpl(
+        `${baseUrl}/api/credential/${encodeURIComponent(identicalInactive.id)}/activate`,
+        { method: "POST", headers, signal: options.signal },
+      ).catch(() => undefined);
+      if (act && (act.ok || (act.status >= 200 && act.status < 300))) {
+        return {
+          providerId: providerConfig.providerId,
+          opencodeProviderId: integrationID,
+          model: providerConfig.model,
+          integrationID,
+          action: "activated",
+          credentialID: identicalInactive.id,
+        };
+      }
+    }
+  } else {
+    throw new Error(`Live credential list failed (HTTP ${listRes.status})`);
+  }
+
+  // 2. Create + activate. A plain create auto-activates (activate defaults
+  // to true and deactivates every other credential for the integration).
+  const createRes = await fetchImpl(`${baseUrl}/api/credential`, {
+    method: "POST",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      integrationID,
+      value: { type: "key", key: apiKey },
+      label: "aesir",
+    }),
+    signal: options.signal,
+  });
+  if (!(createRes.ok || (createRes.status >= 200 && createRes.status < 300))) {
+    const detail = asRecord(await readJson(createRes));
+    throw new Error(
+      `Live credential sync failed (HTTP ${createRes.status}${typeof detail.message === "string" ? `: ${detail.message}` : ""})`,
+    );
+  }
+  const created = (await readJson(createRes)) as Record<string, unknown>;
+  const data = asRecord(created.data);
+  return {
+    providerId: providerConfig.providerId,
+    opencodeProviderId: integrationID,
+    model: providerConfig.model,
+    integrationID,
+    action: "created",
+    credentialID: typeof data.id === "string" ? data.id : undefined,
   };
 }
 
@@ -485,6 +681,23 @@ export class AesirConfigStore {
   ): Promise<SyncToOpenCodeAuthResult> {
     const effective = config ?? (await this.load());
     return syncToOpenCodeAuth(effective, options);
+  }
+
+  /**
+   * Live half of the provider sync (bug #1): push the active provider's key
+   * into the running server's credential store via `POST /api/credential`.
+   * Pair with `syncToOpenCodeAuth` (provider definition file write) so BOTH
+   * halves land before workers start.
+   */
+  async syncToLiveCredential(
+    config?: AesirConfig,
+    options?: SyncToLiveCredentialOptions,
+  ): Promise<SyncToLiveCredentialResult> {
+    if (!options?.baseUrl) {
+      throw new Error("syncToLiveCredential requires options.baseUrl (the live OpenCode server URL).");
+    }
+    const effective = config ?? (await this.load());
+    return syncToLiveCredential(effective, options);
   }
 }
 

@@ -366,6 +366,36 @@ details.mini-details > *:not(summary) { margin-top: 0.5rem; }
 .start-text p { margin: 0; }
 .start-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 0.55rem; }
 
+/* Promoted Helpers (1–12) selector — sits beside Start Helping so nobody has
+   to hunt inside a collapsed drawer to discover they can run more helpers. */
+.start-controls { display: flex; align-items: flex-end; gap: 0.7rem; flex-wrap: wrap; justify-content: flex-end; }
+.helpers-control { display: grid; gap: 0.18rem; justify-items: end; text-align: right; }
+.helpers-label { margin-top: 0; }
+.helpers-input { width: 6.5rem; text-align: center; font-size: 1rem; font-weight: 700; padding: 0.45rem 0.5rem; }
+.helpers-hint { max-width: 15rem; line-height: 1.35; }
+.helpers-input:disabled { opacity: 0.55; cursor: not-allowed; }
+
+/* Loud fatal error banner (auth/provider failure) — high contrast on purpose. */
+.fatal-banner {
+  display: flex; align-items: flex-start; gap: 0.7rem;
+  border: 2px solid var(--err); border-left-width: 8px; border-radius: var(--radius);
+  background: linear-gradient(90deg, rgba(239, 100, 97, 0.32), rgba(239, 100, 97, 0.14));
+  color: #ffd9d7; padding: 0.95rem 1.1rem; margin-bottom: 1.1rem;
+  box-shadow: 0 0 24px rgba(239, 100, 97, 0.35);
+  animation: fatalPulse 2.4s ease-in-out infinite;
+}
+.fatal-banner[hidden] { display: none !important; }
+.fatal-icon { font-size: 1.45rem; line-height: 1.25; flex: 0 0 auto; }
+.fatal-body { display: grid; gap: 0.15rem; min-width: 0; flex: 1 1 auto; }
+.fatal-banner strong { color: #fff; font-size: 1.02rem; letter-spacing: 0.01em; }
+.fatal-message { color: #ffe3e1; font-weight: 600; overflow-wrap: anywhere; }
+.fatal-hint { color: #ffb3b0; font-size: 0.88rem; }
+.fatal-dismiss { flex: 0 0 auto; white-space: nowrap; }
+@keyframes fatalPulse {
+  0%, 100% { box-shadow: 0 0 18px rgba(239, 100, 97, 0.28); }
+  50% { box-shadow: 0 0 30px rgba(239, 100, 97, 0.5); }
+}
+
 /* KPI tiles */
 .kpi-grid {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.9rem;
@@ -657,6 +687,7 @@ details.mini-details > *:not(summary) { margin-top: 0.5rem; }
   .live-status.is-pausing .live-dot { animation: none; }
   .activity-feed li, .helper-card { animation: none; }
   .quip-bubble, .token-meter.vel-warp .token-gauge-fill { animation: none; }
+  .fatal-banner { animation: none; }
 }
 
 @media (max-width: 760px) {
@@ -664,5 +695,8 @@ details.mini-details > *:not(summary) { margin-top: 0.5rem; }
   .brand-tag { display: none; }
   .container { padding: 1.5rem 1rem 2rem; }
   .start-actions { align-items: stretch; width: 100%; }
+  .start-controls { justify-content: stretch; }
+  .helpers-control { justify-items: start; text-align: left; }
+  .fatal-banner { flex-wrap: wrap; }
   .btn-xl { width: 100%; }
 }

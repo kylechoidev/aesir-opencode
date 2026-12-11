@@ -253,13 +253,23 @@ function bundledCandidates(appDir: string): string[] {
   ]
 }
 
+/** Shell-display quoting: a path containing whitespace (e.g. `C:\Program Files\...`) must be quoted. */
+function quoteForDisplay(part: string): string {
+  return part.length > 0 && !/\s/.test(part) && !part.includes('"') ? part : `"${part.replaceAll('"', "")}"`
+}
+
+/** `argvPrefix` -> display string, quoting any element that contains whitespace. */
+function displayFor(argvPrefix: string[]): string {
+  return argvPrefix.map(quoteForDisplay).join(" ")
+}
+
 function tryPythonCandidate(exe: string, kind: PythonCommand["kind"], prefixArgs: string[] = []): PythonCommand | null {
   const probe = prefixArgs.length > 0 ? probePython(exe, prefixArgs) : probePython(exe)
   if (!probeAcceptable(probe)) return null
   const argvPrefix = [exe, ...prefixArgs, "-I"]
   return {
     argvPrefix,
-    display: argvPrefix.join(" "),
+    display: displayFor(argvPrefix),
     kind,
     command: exe,
     executable: exe,
@@ -315,7 +325,7 @@ export function resolvePythonCommand(
       if (probeAcceptable(probe)) {
         return {
           argvPrefix: [envPython, "-I"],
-          display: `${envPython} -I`,
+          display: displayFor([envPython, "-I"]),
           kind: "bundled",
           command: envPython,
           executable: envPython,
@@ -391,7 +401,7 @@ function normalizePythonCommand(input: PythonInput): { argvPrefix: string[]; dis
   const hasIsolated = argv.includes("-I")
   const hasFrozenExec = argv.includes("--aesir-exec")
   if (!hasIsolated && !hasFrozenExec) argv = [argv[0] as string, "-I", ...argv.slice(1)]
-  return { argvPrefix: argv, display: argv.join(" ") }
+  return { argvPrefix: argv, display: displayFor(argv) }
 }
 
 // ---------------------------------------------------------------------------

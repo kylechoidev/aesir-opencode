@@ -219,9 +219,21 @@ const els = {
   testProvider: $("test-provider"),
   providerMsg: $("provider-msg"),
 
+  // Promoted Helpers (1–12) selector in the Start Helping bar is the visible
+  // control; workerCount (hidden, inside the drawer) is the canonical mirror.
+  // Both stay synced via syncWorkerCountInputs() — one workerCount value.
+  helpersCount: $("helpers-count"),
+  helpersHint: $("helpers-hint"),
   workerCount: $("worker-count"),
   capApiCalls: $("cap-api-calls"),
   capMatches: $("cap-matches"),
+
+  // Loud fatal error banner inside the Start Helping card (above the graph).
+  fatalBanner: $("fatal-banner"),
+  fatalTitle: $("fatal-title"),
+  fatalMessage: $("fatal-message"),
+  fatalHint: $("fatal-hint"),
+  fatalDismiss: $("fatal-dismiss"),
 
   startStop: $("start-stop"),
   poolBadge: $("pool-badge"),
@@ -306,6 +318,8 @@ const state = globalThis.__aesirTokenMeterState || {
   quipUntil: 0,                // bubble stays prominent until this timestamp
   quipSig: "",                 // last rendered quip signature
   quipTimer: 0,
+  fatalText: "",               // message currently in the fatal banner (if any)
+  fatalDismissedText: "",      // message the user dismissed (don't resurrect it)
 };
 try { globalThis.__aesirTokenMeterState = state; } catch { /* non-fatal */ }
 
@@ -381,6 +395,55 @@ function addActivity(message, kind = "") {
   // Always-visible compact feed: keep only the latest 8 lines on screen
   // (the raw Technical Log below keeps the full history for debugging).
   while (els.activityFeed.children.length > 8) els.activityFeed.lastElementChild.remove();
+}
+
+/* --------------------------------------------------- fatal error banner */
+
+/**
+ * Show the loud, dismissible banner when the pool dies from a fatal auth /
+ * provider error (SSE `error` event, or `pool.fatal` in status/snapshot).
+ * Rendered via textContent only, and scrubbed like every other server string.
+ */
+function showFatalBanner(message, { title = "Helpers stopped — action needed" } = {}) {
+  const text = scrub(String(message ?? "")).trim();
+  if (!text || !els.fatalBanner) return;
+  // Don't resurrect the exact error the user just dismissed (snapshots repeat
+  // pool.fatal); a NEW fatal message still breaks through immediately.
+  if (text === state.fatalDismissedText && els.fatalBanner.hidden) return;
+  state.fatalText = text;
+  state.fatalDismissedText = "";
+  if (els.fatalTitle) els.fatalTitle.textContent = title;
+  if (els.fatalMessage) els.fatalMessage.textContent = text;
+  // Auth-flavoured failures get the key-specific recovery hint; anything else
+  // keeps the generic one already in the markup.
+  const isAuth = /401|invalid_api_key|provider\.auth|unauthori[sz]ed|auth failed|rejected your api key/i.test(text);
+  if (els.fatalHint) {
+    els.fatalHint.textContent = isAuth
+      ? "Your API key was rejected — re-check the key and provider above, press Test Connection, then Start Helping again."
+      : "Helpers have stopped. Check the setup above, then press Start Helping again.";
+  }
+  els.fatalBanner.hidden = false;
+  els.fatalBanner.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+  logTech("error", `Fatal error banner: ${text}`);
+}
+
+function hideFatalBanner() {
+  if (state.fatalText) state.fatalDismissedText = state.fatalText;
+  state.fatalText = "";
+  if (els.fatalBanner) els.fatalBanner.hidden = true;
+}
+
+/** True when an SSE error event is pool-wide/fatal rather than per-worker noise. */
+function isFatalErrorEvent(ev, message) {
+  const blob = `${message} ${String(ev?.code ?? "")} ${String(ev?.error_code ?? "")} ${String(ev?.fatal ?? "")}`;
+  if (/401|invalid_api_key|provider\.auth|unauthori[sz]ed|auth failed|rejected your api key|account_paused|agent_model|coordinator auth failed/i.test(blob)) {
+    return true;
+  }
+  // Server contract: pool-wide fatals carry NO worker index (see
+  // hybrid_pool.ts reportFatal → emitError(message) with no worker), while
+  // per-worker hiccups always include one. With no message to show there is
+  // nothing useful to banner-ify.
+  return !(typeof ev?.worker === "number") && Boolean(message);
 }
 
 function updateTiles() {
@@ -674,7 +737,7 @@ function renderHelperCards() {
 function updateLiveStatus() {
   const pausing = state.phase === "pausing";
   const runningNow = state.running && !pausing;
-  const n = state.workerSlots.length || (state.running ? parseCount(els.workerCount, 1, 1, 12) : 0);
+  const n = state.workerSlots.length || (state.running ? readWorkerCount() : 0);
   const text = pausing
     ? "Pausing — handing work back cleanly…"
     : runningNow
@@ -693,6 +756,39 @@ function updateLiveStatus() {
     }
   }
   // The canvas-drawn overlay note (graph.js) covers running && bytes === 0.
+}
+
+/* ------------------------------------------------- workers (Helpers 1–12) */
+
+/** Clamp any raw workers value into the supported 1–12 range. */
+function clampWorkerCount(value, fallback = 1) {
+  const n = Math.trunc(Number(value));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(12, n));
+}
+
+/** The one workers value every reader (start body, slots, live pill) uses. */
+function readWorkerCount() {
+  const visible = els.helpersCount && els.helpersCount.value !== "" ? els.helpersCount.value : undefined;
+  const hidden = els.workerCount && els.workerCount.value !== "" ? els.workerCount.value : undefined;
+  return clampWorkerCount(visible ?? hidden ?? 1, 1);
+}
+
+/** Keep the visible Start-bar selector and the hidden drawer mirror in sync. */
+function syncWorkerCountInputs(sourceEl) {
+  const value = clampWorkerCount(
+    sourceEl && sourceEl.value !== "" ? sourceEl.value : readWorkerCount(),
+    1,
+  );
+  const text = String(value);
+  if (els.helpersCount && els.helpersCount.value !== text) els.helpersCount.value = text;
+  if (els.workerCount && els.workerCount.value !== text) els.workerCount.value = text;
+  // Disabled while running (the server fixes the count at start): reflect
+  // that on BOTH inputs so the visible one can never be edited mid-session.
+  const disabled = Boolean(state.running || state.phase === "pausing" || state.pendingStart);
+  if (els.helpersCount) els.helpersCount.disabled = disabled;
+  if (els.workerCount) els.workerCount.disabled = disabled;
+  return value;
 }
 
 /** 1-second ticker: session clock + per-helper timers, no full re-render. */
@@ -750,6 +846,7 @@ function beginSessionUI(workers) {
   pushGraph();
   updateLiveStatus();
   renderHelperCards();
+  syncWorkerCountInputs();
 }
 
 /* ------------------------------------------------------------ token meter */
@@ -955,9 +1052,34 @@ function showQuip(raw, { appendFeed = false, modelHint = "" } = {}) {
  * Ingest token/phase/quip fields from any pool-shaped source (status.pool,
  * SSE snapshot pool, progress / quip events). Both snake_case wire names and
  * camelCase spellings are accepted; totals never shrink within a session.
+ *
+ * Server wire contract (hybrid_pool.ts / types.ts WorkerPoolState):
+ *   total_tokens, tokens_input, tokens_output, tokens_reasoning,
+ *   tokens_per_sec — aggregated pool-wide, present on status.pool, SSE
+ *   `snapshot` (status.pool) and SSE `progress`/`quip` events.
+ *   latest_quip — { text, model, worker, … } on status.pool / snapshot pool /
+ *   quip events (also nested as `quip` / `last_quip` on slots & events).
+ * Every source is funnelled through here so the meter + quip bubble behave
+ * identically no matter which transport delivered the numbers.
  */
 function ingestTokens(src, { phaseHint = "" } = {}) {
   if (!src || typeof src !== "object") return;
+  // Some transports nest the pool one level deeper (snapshot.status.pool,
+  // event.pool). Descend so those shapes feed the meter too — but only when
+  // the outer object itself carries no token fields of its own.
+  const hasOwnTokenFields =
+    src.total_tokens !== undefined || src.totalTokens !== undefined ||
+    src.tokens_input !== undefined || src.tokens_output !== undefined ||
+    src.tokens_reasoning !== undefined || src.tokens_per_sec !== undefined ||
+    src.tokensPerSec !== undefined;
+  const pool = !hasOwnTokenFields && src.pool && typeof src.pool === "object" ? src.pool : null;
+  const status = !hasOwnTokenFields && src.status && typeof src.status === "object" ? src.status : null;
+  const nested =
+    (pool && pool.total_tokens !== undefined ? pool : null) ||
+    (status && status.pool && typeof status.pool === "object" ? status.pool : null) ||
+    pool ||
+    status;
+  if (nested && nested !== src) ingestTokens(nested, { phaseHint });
   const now = Date.now();
 
   const total = meterNum(src.total_tokens, src.totalTokens, src.tokens_total, src.total);
@@ -987,6 +1109,15 @@ function ingestTokens(src, { phaseHint = "" } = {}) {
     state.tokensRate = Math.max(0, rate);
     state.tokensLastAt = now;
     touched = true;
+  }
+  // Latest quip, wherever this transport put it: pool.latest_quip (status /
+  // snapshot), event.latest_quip / event.quip (SSE quip + progress), or a
+  // slot-shaped last_quip. Only a genuinely NEW quip (different text, or one
+  // arriving after the bubble expired) re-shows the bubble + feed line.
+  const quipRaw = src.latest_quip ?? src.latestQuip ?? src.last_quip ?? src.lastQuip ?? src.quip;
+  const quipObj = normaliseQuip(quipRaw);
+  if (quipObj && (quipObj.text !== (state.quip && state.quip.text) || Date.now() > state.quipUntil)) {
+    showQuip(quipObj, { appendFeed: false, modelHint: quipObj.model });
   }
   if (phaseHint) {
     const ph = String(phaseHint).toLowerCase();
@@ -1888,6 +2019,9 @@ async function testConnection() {
       if (typeof d.models_seen === "number") bits.push(`${d.models_seen} models seen`);
       if (d.probe_used) bits.push(`via ${d.probe_used}`);
       setMsg(els.providerMsg, `Connected ✓${bits.length ? ` (${bits.join(" · ")})` : ""} — you're all set.`, "ok");
+      // A passing test means the (possibly replaced) key works — the fatal
+      // banner from an earlier rejection no longer applies.
+      hideFatalBanner();
       logTech("info", `Connection test OK for ${pid}${bits.length ? ` (${bits.join(", ")})` : ""}`);
       // Auto-refresh the full list (no-op quietly if the endpoint is down).
       void refreshLiveModels({ quiet: true });
@@ -1969,11 +2103,13 @@ function renderPool(pool, identity) {
     state.apiCallsTotal = Math.max(state.apiCallsTotal, p.api_calls);
   }
   // Token meter + latest quip (status.pool / SSE snapshot contract).
+  // ingestTokens also unwraps nested pool/status shapes and surfaces
+  // latest_quip from status.pool, SSE snapshot and SSE progress/quip alike.
   ingestTokens(p);
-  const poolQuip = normaliseQuip(p.latest_quip ?? p.latestQuip ?? null);
-  if (poolQuip && (poolQuip.text !== (state.quip && state.quip.text) || Date.now() > state.quipUntil)) {
-    showQuip(poolQuip, { appendFeed: false, modelHint: poolQuip.model });
-  }
+  // Pool-wide fatal (e.g. rejected API key) rides along on the pool in
+  // status/snapshot too — surface it in the loud banner, not just zeros.
+  const poolFatal = typeof p.fatal === "string" ? p.fatal : "";
+  if (poolFatal.trim()) showFatalBanner(poolFatal);
   // "Just matched / just assisted" flashes for the velocity commentary.
   if (typeof p.matches === "number") {
     if (p.matches > state.lastMatchCount) state.matchFlashUntil = Date.now() + 8000;
@@ -1996,10 +2132,13 @@ function renderPool(pool, identity) {
   }
   if (running && state.workerSlots.length === 0) {
     state.workerSlots = Array.from(
-      { length: parseCount(els.workerCount, 1, 1, 12) },
+      { length: readWorkerCount() },
       (_, i) => emptySlot(i + 1),
     );
   }
+  // Keep the promoted Helpers selector disabled while the pool runs (server
+  // fixes the count at start) and re-enable it the moment the pool stops.
+  syncWorkerCountInputs();
   updateTiles();
   renderTokenMeter();
   renderHelperCards();
@@ -2116,9 +2255,13 @@ function parseCount(input, fallback, min, max) {
 
 async function startHelping() {
   if (state.pendingStart) return;
+  // Pressing Start Helping is a fresh attempt — any fatal banner from a
+  // previous session is stale the moment the user retries.
+  hideFatalBanner();
   state.pendingStart = true;
   els.startStop.disabled = true;
   els.startStop.textContent = "Starting…";
+  syncWorkerCountInputs();
 
   // Neutral default: with no provider chosen there is nothing to start —
   // ask the user to pick one instead of silently assuming Meta Ember.
@@ -2134,7 +2277,7 @@ async function startHelping() {
   const provider = currentProvider();
   const pid = provider ? provider.id : els.providerSelect.value;
   const mid = currentModelId();
-  const workers = parseCount(els.workerCount, 1, 1, 12);
+  const workers = readWorkerCount();
   // Instantly alive: cards, pill, graph heartbeat and feed respond to the
   // click itself — before the server snapshot / first SSE event arrives.
   beginSessionUI(workers);
@@ -2191,6 +2334,7 @@ async function startHelping() {
   } finally {
     state.pendingStart = false;
     els.startStop.disabled = false;
+    syncWorkerCountInputs();
     if (!state.running) {
       els.startStop.textContent = "▶ Start Helping";
       els.startStop.className = "btn btn-primary btn-xl";
@@ -2440,6 +2584,14 @@ function routeEvent(ev, eventType = "") {
       break;
     }
     case "error": {
+      // Pool-wide fatal (e.g. 401 invalid_api_key / provider.auth): the
+      // server reports these ONCE with no worker index and stops the pool —
+      // show the loud banner inside the Start Helping card so the user sees
+      // WHY helpers stopped instead of staring at zeros. Per-worker errors
+      // keep their quieter slot/feed treatment.
+      if (isFatalErrorEvent(ev, message)) {
+        showFatalBanner(message || "Helpers stopped because of a provider error.");
+      }
       const errSlot = slotForWorker(ev.worker, { create: false });
       if (errSlot && message) {
         setSlotAction(errSlot, `Hit a snag: ${message.slice(0, 120)}`, "error");
@@ -2624,6 +2776,45 @@ function wireEvents() {
     }
   });
 
+  // Promoted Helpers (1–12) selector: visible in the Start Helping bar and
+  // mirrored onto the hidden drawer input — one shared workerCount value.
+  // Debounced save so arrow-key spam doesn't churn the config endpoint.
+  for (const input of [els.helpersCount, els.workerCount]) {
+    if (!input) continue;
+    const onWorkerInput = () => {
+      syncWorkerCountInputs(input);
+      if (!input.value) return; // mid-typing empty: keep last synced value
+      clearTimeout(state.persistTimer);
+      state.persistTimer = setTimeout(async () => {
+        if (state.running) return; // server fixes the count at start
+        try {
+          await api("/aesir/config", {
+            method: "POST",
+            body: { workers: readWorkerCount() },
+            timeoutMs: 15000,
+          });
+        } catch (e) {
+          logTech("info", `Saving helper count for next time: ${e.message}`);
+        }
+      }, 500);
+    };
+    input.addEventListener("input", onWorkerInput);
+    input.addEventListener("change", () => {
+      // The SOURCE input is authoritative while the user is interacting with
+      // it (readWorkerCount prefers the visible one); syncWorkerCountInputs
+      // reads the source value and mirrors the clamped result over.
+      syncWorkerCountInputs(input);
+      if (input.value) input.value = String(clampWorkerCount(input.value, 1));
+    });
+    input.addEventListener("blur", () => syncWorkerCountInputs(input));
+  }
+
+  // Dismissing the fatal banner only hides it — the underlying error is
+  // still in the feed + Technical Log, and a fresh fatal event re-shows it.
+  if (els.fatalDismiss) {
+    els.fatalDismiss.addEventListener("click", hideFatalBanner);
+  }
+
   els.startStop.addEventListener("click", onStartStop);
   els.clearTech.addEventListener("click", () => {
     els.techLog.replaceChildren();
@@ -2644,6 +2835,8 @@ async function init() {
   }
 
   wireEvents();
+  syncWorkerCountInputs();
+  hideFatalBanner();
   updateTiles();
   renderTokenMeter();
   setPill(els.gameBadge, "Checking…", "");
@@ -2667,6 +2860,9 @@ async function init() {
   setInterval(() => { loadProgress().catch(() => {}); }, 30000);
   updateLiveStatus();
   renderHelperCards();
+  // Re-sync after the first status snapshot: the pool may already be running
+  // (selector must be disabled) or a saved workers value may have landed.
+  syncWorkerCountInputs();
   // Every second while helping: session clock, per-helper timers, and a
   // fresh graph point so time visibly advances (never a dead flat line).
   setInterval(() => {

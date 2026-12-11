@@ -156,7 +156,14 @@
       <details id="caps-drawer" class="mini-details">
         <summary>Helpers &amp; session limits</summary>
         <div class="caps-grid">
-          <div>
+          <!-- The Workers (1–12) count lives in the Start Helping bar below
+               (promoted out of this collapsed drawer so people can actually
+               find it — "So 1 helper is the max?" — the drawer keeps only the
+               session caps). Keep this hidden input as the single canonical
+               mirror: one workerCount field, synced both ways. See app.js
+               syncWorkerCountInputs(). Defaults aligned with config.ts /
+               hybrid_pool.ts (F-04): workers 1, API calls 200, matches 50. -->
+          <div hidden>
             <label class="field-label" for="worker-count">Workers</label>
             <input type="number" id="worker-count" class="full-width" min="1" max="12" step="1" value="1">
           </div>
@@ -168,9 +175,8 @@
             <label class="field-label" for="cap-matches">Max matches / session</label>
             <input type="number" id="cap-matches" class="full-width" min="1" step="1" value="50">
           </div>
-          <!-- Defaults aligned with config.ts / hybrid_pool.ts (F-04): workers 1, API calls 200, matches 50. Saved values round-trip via /aesir/config + /aesir/status pool.caps. -->
         </div>
-        <p class="small muted">Not sure? Leave the defaults — they&rsquo;re a friendly place to start.</p>
+        <p class="small muted">The number of parallel helpers (1–12) is chosen right next to <strong>Start Helping</strong> below. Not sure? Leave these session limits at their defaults — they&rsquo;re a friendly place to start.</p>
       </details>
     </article>
   </section>
@@ -189,8 +195,30 @@
           <span id="live-elapsed" class="live-elapsed mono" hidden>00:00</span>
         </span>
         <span id="pool-badge" class="pill">Idle</span>
-        <button type="button" id="start-stop" class="btn btn-primary btn-xl">▶ Start Helping</button>
+        <div class="start-controls">
+          <div class="helpers-control">
+            <label class="field-label helpers-label" for="helpers-count">Helpers (1–12)</label>
+            <input type="number" id="helpers-count" class="helpers-input" min="1" max="12" step="1" value="1" inputmode="numeric" autocomplete="off">
+            <span id="helpers-hint" class="small muted helpers-hint">Parallel helpers (1–12, up to your account tier cap)</span>
+          </div>
+          <button type="button" id="start-stop" class="btn btn-primary btn-xl">▶ Start Helping</button>
+        </div>
       </div>
+    </div>
+
+    <!-- Loud fatal error banner: an SSE `error` event (e.g. 401 invalid_api_key /
+         provider.auth) lands here, right inside the Start Helping card above the
+         graph, so a stopped session is never mistaken for "nothing happened".
+         Dismissible; auto-cleared when Start Helping is pressed or Test Connection
+         succeeds. See showFatalBanner()/hideFatalBanner() in app.js. -->
+    <div id="fatal-banner" class="fatal-banner" role="alert" aria-live="assertive" hidden>
+      <span class="fatal-icon" aria-hidden="true">⛔</span>
+      <span class="fatal-body">
+        <strong id="fatal-title">Helpers stopped — action needed</strong>
+        <span id="fatal-message" class="fatal-message"></span>
+        <span id="fatal-hint" class="fatal-hint">Check your API key and provider selection above, then press Test Connection and Start Helping again.</span>
+      </span>
+      <button type="button" id="fatal-dismiss" class="btn btn-sm fatal-dismiss" aria-label="Dismiss this error">Dismiss ✕</button>
     </div>
 
     <div class="kpi-grid tiles" aria-label="Your session impact">

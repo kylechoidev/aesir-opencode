@@ -251,6 +251,7 @@ export function buildAesirSessionPermissions(
   for (const action of ["read", "glob", "grep"] as const) {
     add(action, "*", "allow")
     add(action, "/*", "deny")
+    add(action, "?:/*", "deny")
     add(action, "*..*", "deny")
   }
 
@@ -285,6 +286,7 @@ export function buildAesirSessionPermissions(
       add(action, `${py} ${script}`, "allow")
       add(action, `${py} ${script} *`, "allow")
     }
+    add(action, "*>*", "deny")
   }
 
   // No network, no outside-workspace access, no human prompts, no sub-agents,

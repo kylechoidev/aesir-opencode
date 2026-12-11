@@ -79,6 +79,16 @@ export interface AesirRouterOptions {
   readonly poolFactory?: HybridPoolFactory
   /** Test seam: extra `OpenCodeSessionDriver` options. */
   readonly sessionDriverOptions?: OpenCodeSessionDriverOptions
+  /** Test seam: extra pool options forwarded to the default real-pool factory. */
+  readonly hybridPoolOptions?: Record<string, unknown>
+  /** Test seam: coordinator client override (fake coordinator in live tests). */
+  readonly coordClient?: unknown
+  /** Test seam: workspace override for the controller/pool. */
+  readonly workspace?: string
+  /** Test seam: setup-runner override (skips real kit/toolchain install). */
+  readonly runSetupFn?: (gameDir: string | undefined, onProgress: (info: never) => void) => Promise<void>
+  /** Test seam: game verification override. */
+  readonly verifyFn?: (folder: string) => Promise<never>
 }
 
 type App = Effect.Effect<
@@ -314,8 +324,18 @@ export function createAesirRouter(options: AesirRouterOptions = {}) {
         // so it agrees with this router's authorized() decision (token ??
         // password ?? env). Empty when nothing is configured → fail closed.
         launcherToken: secretsOf(options)[0],
+        coordClient: options.coordClient as never,
+        workspace: options.workspace,
+        runSetupFn: options.runSetupFn as never,
+        verifyFn: options.verifyFn as never,
         hybridPoolOptions: {
-          sessionDriverOptions: options.sessionDriverOptions,
+          ...(options.hybridPoolOptions ?? {}),
+          // Top-level `sessionDriverOptions` wins only when actually set;
+          // otherwise preserve a nested one from `hybridPoolOptions`
+          // (an explicit `undefined` here would clobber it).
+          ...(options.sessionDriverOptions !== undefined
+            ? { sessionDriverOptions: options.sessionDriverOptions }
+            : {}),
           opencodePassword: nonEmpty(options.password),
           opencodeBaseUrl: options.opencodeBaseUrl,
         },

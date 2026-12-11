@@ -16,7 +16,19 @@ files directly (or embed them cleanly). Visual language matches
 
 ## Experience contract (strict SETI@home mode)
 
-- **One prominent button:** `▶ Start Helping` / `■ Stop Helping`. Everything else is setup.
+- **One prominent button:** `▶ Start Helping` / `■ Stop Helping`, with the
+  **Helpers (1–12)** selector right beside it ("Parallel helpers (1–12, up to your
+  account tier cap)") — so nobody has to dig into a collapsed drawer to discover
+  they can run more than one helper. Both inputs share one synced `workerCount`
+  value (persisted via `POST /aesir/config {workers}`) and are disabled while
+  running. Everything else is setup.
+- **Loud fatal error banner:** a pool-wide SSE `error` (e.g. `401 invalid_api_key`
+  / `provider.auth`) or `pool.fatal` in a status/snapshot immediately shows a
+  high-contrast red, dismissible banner inside the Start Helping card (above the
+  graph) explaining why helpers stopped. It clears automatically when the user
+  presses Start Helping or Test Connection succeeds; dismissing it hides only
+  that exact message (the Technical Log keeps the detail, and a new fatal still
+  breaks through).
 - **3 clean setup cards, in order:**
   1. **GoG NWN2 1.23 folder** — auto-detected status badge + verified-files count,
      Browse (native picker), manual path + Verify, "Find it for me" auto-detect.
@@ -26,8 +38,9 @@ files directly (or embed them cleanly). Visual language matches
      GitHub" → shows user code + approval link that opens in the system browser),
      provider dropdown, model selector + custom-model input, masked API-key field
      with a `Saved ✓` badge (the raw key is **never echoed back**), Test Connection,
-     optional Custom Base URL (only for the custom provider), and a
-     helpers/session-caps drawer (workers, max API calls, max matches).
+     optional Custom Base URL (only for the custom provider), and a session-limits
+     drawer (max API calls, max matches). The **Helpers (1–12)** count lives next
+     to **Start Helping** (see below), not inside this collapsed drawer.
 - **Neutral provider default:** no provider is pre-selected for fresh users —
   the dropdown starts on a "Choose an AI provider…" placeholder and the user
   picks freely (OpenRouter, OpenCode Go, Google Gemini, Anthropic Claude,
@@ -74,8 +87,11 @@ path is always the first one listed.
 ### SSE events handled
 
 `setup_progress`, `setup_done`, `pair_code`, `pair_done`, `status`, `info`, `tech`,
-`error`, `progress`, `match`, `assist`, `account`, `snapshot` — routed by `kind`
+`error`, `progress`, `match`, `assist`, `account`, `snapshot`, `quip` — routed by `kind`
 (named SSE events and plain `message` events both work; duplicate `id`s are ignored).
+Token-meter fields (`total_tokens`, `tokens_input`, `tokens_output`,
+`tokens_reasoning`, `tokens_per_sec`) and `latest_quip` are ingested from
+`status.pool`, SSE `snapshot` (pool), and SSE `progress`/`quip` events alike.
 
 ### Launcher integration (WebView2)
 

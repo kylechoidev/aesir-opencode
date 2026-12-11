@@ -338,6 +338,8 @@ export interface WorkerPoolState {
   tokens_per_sec?: number
   /** Most recent quip from any worker (null until the first). */
   latest_quip?: AesirQuip | null
+  /** Pool-wide fatal error (e.g. rejected API key); null/undefined while healthy. */
+  fatal?: string | null
 }
 
 // ---------------------------------------------------------------------------

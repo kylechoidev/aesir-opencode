@@ -1137,7 +1137,41 @@ export class AesirController {
       await this.configStore.setApiKeyForProvider(preset?.id ?? effectiveProviderId, apiKey)
     }
 
+    // Bug #1: when a live server is wired, ALSO push the saved key into the
+    // running server's credential store immediately (the file-only
+    // auth.json write is ignored by the v2.5.1 runtime). Best-effort: a
+    // sync failure must never break the config save itself.
+    if (apiKey && this.opts.opencodeBaseUrl) {
+      try {
+        await this.syncLiveCredential()
+      } catch (err) {
+        this.hub.publish({
+          kind: "error",
+          message: `Live credential sync to OpenCode failed: ${scrub(errorMessageOf(err))}`,
+        })
+      }
+    }
+
     return this.configStore.load(true)
+  }
+
+  /**
+   * Bug #1 live sync: push the ACTIVE provider's saved key into the running
+   * server via `POST /api/credential` (`Basic opencode:<opencodePassword>`).
+   * The provider definition half (`opencode.json` file write) is done by
+   * `syncLiveProviderConfig` / `syncToOpenCodeAuth`.
+   */
+  private async syncLiveCredential(): Promise<void> {
+    if (!this.opts.opencodeBaseUrl) return
+    await this.configStore.syncToLiveCredential(undefined, {
+      baseUrl: this.opts.opencodeBaseUrl,
+      password: this.opts.opencodePassword,
+    })
+  }
+
+  /** Provider-definition half of the live sync: file write the watched config picks up. */
+  private async syncLiveProviderConfig(): Promise<void> {
+    await this.configStore.syncToOpenCodeAuth(undefined, { configDir: this.opts.openCodeConfigDir })
   }
 
   // -- providers -----------------------------------------------------------
@@ -1830,7 +1864,12 @@ export class AesirController {
       const gameDir = this.setup.game?.folder ?? cfg.gameDir ?? undefined
       try {
         if (this.opts.syncProviderToOpenCode ?? this.opts.opencodeBaseUrl !== undefined) {
-          await this.configStore.syncToOpenCodeAuth(undefined, { configDir: this.opts.openCodeConfigDir })
+          // Bug #1: BOTH halves of the live sync, in order:
+          //  (a) provider definition (baseURL/npm/model) -> watched config file
+          //  (b) active API key -> live credential store (POST /api/credential)
+          // The legacy file-only sync alone left the runtime keyless (401).
+          await this.syncLiveProviderConfig()
+          if (this.opts.opencodeBaseUrl) await this.syncLiveCredential()
         } else if (this.opts.openCodeConfigDir) {
           await this.configStore.syncToOpenCodeAuth(undefined, { configDir: this.opts.openCodeConfigDir })
         }
