@@ -526,6 +526,10 @@ export async function syncToOpenCodeAuth(
     ...(Object.keys(prunedLegacyProviders).length > 0 ? { provider: prunedLegacyProviders } : {}),
     providers: { ...prunedProviders, ...nextProviderBlocks },
     model: providerConfig.opencodeConfig.model,
+    // Avoid premature background compaction / 50 KiB inline tool-output truncation
+    // on large x86 disassembly & diff turns unless explicitly configured by the user.
+    ...(rest.compaction === undefined ? { compaction: { auto: true, background: false, buffer: "5%" } } : {}),
+    ...(rest.tool_output === undefined ? { tool_output: { max_lines: 20_000, max_bytes: 524_288 } } : {}),
   };
   await atomicWriteJson(configPath, nextConfig);
 

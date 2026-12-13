@@ -212,6 +212,7 @@ describe("reasoning_effort configuration across providers", () => {
     })
     expect(customCfg.providers.custom!.models["muse-ember-1.1"]).toEqual({
       name: "muse-ember-1.1",
+      limit: { context: 1_048_576, output: 524_288 },
       settings: { reasoningEffort: "high" },
     })
 
@@ -249,7 +250,20 @@ describe("reasoning_effort configuration across providers", () => {
       model: "muse-ember-1.1",
       customBaseUrl: "https://genmagic.co/api/v1",
     })
-    expect(defaultCfg.providers.custom!.models["muse-ember-1.1"]).toEqual({ name: "muse-ember-1.1" })
+    expect(defaultCfg.providers.custom!.models["muse-ember-1.1"]).toEqual({
+      name: "muse-ember-1.1",
+      limit: { context: 1_048_576, output: 524_288 },
+    })
+
+    const subqCfg = buildOpenCodeProviderConfig({
+      providerId: "custom",
+      model: "subquadratic/subq-savant-1.4",
+      customBaseUrl: "https://example.invalid/v1",
+    })
+    expect(subqCfg.providers.custom!.models["subquadratic/subq-savant-1.4"]).toEqual({
+      name: "subquadratic/subq-savant-1.4",
+      limit: { context: 4_194_304, output: 4_194_304 },
+    })
 
     process.env.AESIR_REASONING_EFFORT = "high"
     const envCfg = buildOpenCodeProviderConfig({

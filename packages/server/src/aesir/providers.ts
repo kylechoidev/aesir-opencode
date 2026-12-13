@@ -487,8 +487,35 @@ export const OPENAI_COMPATIBLE_NPM = "@ai-sdk/openai-compatible";
  * only and silently drops `package`/`canonical` — the native shape carries
  * the exact runtime package and canonical identity through normalization.
  */
+export interface OpenCodeModelLimit {
+  context?: number;
+  input?: number;
+  output?: number;
+}
+
+/**
+ * Infer real context/output token limits for well-known long-context models
+ * configured through non-catalog `custom` OpenAI-compatible gateways (e.g.
+ * Kilo, GenMagic, FreeAI, CheaperInference). Without an explicit `limit`,
+ * OpenCode core falls back to `Model.Info.default` (`context: 200_000,
+ * output: 32_000`), prematurely compacting sessions and truncating high-effort
+ * reasoning turns on 1M/4M-context models.
+ */
+export function inferKnownModelLimit(modelId: string): OpenCodeModelLimit | undefined {
+  const m = modelId.trim().toLowerCase();
+  if (!m) return undefined;
+  if (/(?:^|\/)muse-ember(?:[-:]|$)/.test(m)) {
+    return { context: 1_048_576, output: 524_288 };
+  }
+  if (/(?:^|\/)subq-savant(?:[-:]|$)/.test(m)) {
+    return { context: 4_194_304, output: 4_194_304 };
+  }
+  return undefined;
+}
+
 export interface OpenCodeNativeModelBlock {
   name: string;
+  limit?: OpenCodeModelLimit;
   settings?: Record<string, unknown>;
 }
 
@@ -552,6 +579,9 @@ export function buildOpenCodeProviderConfig(selection: ProviderSelection = {}): 
     models: {
       [resolved.model]: {
         name: preset.modelNames[resolved.model] ?? resolved.model,
+        ...(preset.customBaseUrlEditable && inferKnownModelLimit(resolved.model)
+          ? { limit: inferKnownModelLimit(resolved.model) }
+          : {}),
         ...(resolved.reasoningEffort
           ? { settings: buildReasoningEffortSettings(preset.package, resolved.reasoningEffort) }
           : {}),
