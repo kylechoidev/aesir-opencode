@@ -310,6 +310,7 @@ export function buildAesirSessionPermissions(
     )
   }
   const unitResource = resourceForPath(unitDirRaw, workspaceDir)
+  const workspaceResource = workspaceDir ? resourceForPath(workspaceDir).replace(/\/+$/, "") : undefined
   const sourceResource = opts.sourcePath ? resourceForPath(opts.sourcePath, workspaceDir) : undefined
   const py = pythonPrefix(opts.python)
   const checkScript = toSlashes((opts.checkScript ?? "scripts/nwn2check.py").trim())
@@ -330,6 +331,7 @@ export function buildAesirSessionPermissions(
     add(action, "*", "allow")
     add(action, "/*", "deny")
     add(action, "?:/*", "deny")
+    if (workspaceResource) add(action, `${workspaceResource}/*`, "allow")
     add(action, "*..*", "deny")
   }
 

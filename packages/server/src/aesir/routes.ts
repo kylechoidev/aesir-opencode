@@ -409,6 +409,7 @@ export function createHybridPool(opts: HybridPoolFactoryOptions): WorkerPoolLike
   return {
     async start(next: WorkerStartOptions) {
       const myGen = ++gen
+      await pool?.stop().catch(() => undefined)
       pool = build(next, (ev) => {
         if (myGen === gen) opts.onEvent(ev)
       })
@@ -2191,6 +2192,7 @@ export class AesirController {
         this.hub.publish({ kind: "error", message: `Provider sync to OpenCode failed: ${scrub(errorMessageOf(err))}` })
         throw new HttpProblem(500, "provider_sync_failed", scrub(errorMessageOf(err)))
       }
+      await this.pool?.stop().catch(() => undefined)
       this.pool = await this.buildRealPool({ providerId: resolvedId, modelId, baseUrl, gameDir })
     }
 

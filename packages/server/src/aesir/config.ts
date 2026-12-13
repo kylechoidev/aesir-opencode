@@ -412,6 +412,26 @@ function resolveSyncApiKeys(
   return providerApiKeysOf(config, providerId, presetId);
 }
 
+/** Slot index for a `<base>_k<N>` (N>=2) provider id, else undefined. */
+function staleSlotIndex(id: string, baseOpId: string): number | undefined {
+  const prefix = `${baseOpId}_k`;
+  if (!id.startsWith(prefix)) return undefined;
+  const suffix = id.slice(prefix.length);
+  if (!/^\d+$/.test(suffix)) return undefined;
+  const n = Number.parseInt(suffix, 10);
+  return Number.isFinite(n) && n >= 2 ? n - 1 : undefined;
+}
+
+/** Drop `<base>_k<N>` entries whose slot index is >= slotCount (key list shrank). */
+function pruneStaleSlotEntries<T>(record: Record<string, T>, baseOpId: string, slotCount: number): Record<string, T> {
+  const out = { ...record };
+  for (const id of Object.keys(out)) {
+    const idx = staleSlotIndex(id, baseOpId);
+    if (idx !== undefined && idx >= slotCount) delete out[id];
+  }
+  return out;
+}
+
 /**
  * Write/update OpenCode's config (`opencode.json`: provider block + default
  * model, secret-free) and auth (`auth.json`: `{type:"api",key}`, 0600) so a
@@ -499,10 +519,12 @@ export async function syncToOpenCodeAuth(
     ? existingConfig.provider
     : {};
   const { provider: _legacyProviderMap, ...rest } = existingConfig;
+  const prunedLegacyProviders = pruneStaleSlotEntries(legacyProviders, opId, slotCount);
+  const prunedProviders = pruneStaleSlotEntries(existingProviders, opId, slotCount);
   const nextConfig: Record<string, unknown> = {
     ...rest,
-    ...(Object.keys(legacyProviders).length > 0 ? { provider: legacyProviders } : {}),
-    providers: { ...existingProviders, ...nextProviderBlocks },
+    ...(Object.keys(prunedLegacyProviders).length > 0 ? { provider: prunedLegacyProviders } : {}),
+    providers: { ...prunedProviders, ...nextProviderBlocks },
     model: providerConfig.opencodeConfig.model,
   };
   await atomicWriteJson(configPath, nextConfig);
@@ -521,14 +543,14 @@ export async function syncToOpenCodeAuth(
       authPatch[slotOpencodeProviderId(opId, i)] = { type: "api", key: apiKeys[i]! };
     }
     await atomicWriteJson(authPath, {
-      ...existingAuth,
+      ...pruneStaleSlotEntries(existingAuth, opId, apiKeys.length),
       ...authPatch,
     });
     wroteAuth = true;
   } else {
     const existingAuth = await readJsonObject(authPath);
-    if (existingAuth && opId in existingAuth) {
-      const next = { ...existingAuth };
+    if (existingAuth && (opId in existingAuth || Object.keys(existingAuth).some((id) => staleSlotIndex(id, opId) !== undefined))) {
+      const next = pruneStaleSlotEntries(existingAuth, opId, 0);
       delete next[opId];
       await atomicWriteJson(authPath, next);
       wroteAuth = true;
@@ -698,17 +720,25 @@ export async function syncToLiveCredential(
         (e.value as Record<string, unknown>).key === slotKey,
     );
     if (identicalInactive && typeof identicalInactive.id === "string" && identicalInactive.id) {
-      const act = await fetchImpl(
-        `${baseUrl}/api/credential/${encodeURIComponent(identicalInactive.id)}/activate`,
-        { method: "POST", headers, signal: options.signal },
-      ).catch(() => undefined);
-      if (act && (act.ok || (act.status >= 200 && act.status < 300))) {
-        if (i === 0) {
-          primaryAction = "activated";
-          primaryCredentialID = identicalInactive.id;
-        }
-        continue;
+      let act: Response | undefined;
+      try {
+        act = await fetchImpl(
+          `${baseUrl}/api/credential/${encodeURIComponent(identicalInactive.id)}/activate`,
+          { method: "POST", headers, signal: credSignal },
+        );
+      } catch {
+        act = undefined;
       }
+      if (!act || !(act.ok || (act.status >= 200 && act.status < 300))) {
+        throw new Error(
+          act ? `Live credential activate failed (HTTP ${act.status})` : "Live credential activate failed (network error)",
+        );
+      }
+      if (i === 0) {
+        primaryAction = "activated";
+        primaryCredentialID = identicalInactive.id;
+      }
+      continue;
     }
 
     const createRes = await fetchImpl(`${baseUrl}/api/credential`, {
@@ -732,6 +762,24 @@ export async function syncToLiveCredential(
     if (i === 0) {
       primaryAction = "created";
       primaryCredentialID = typeof data.id === "string" ? data.id : undefined;
+    }
+  }
+
+  // Prune stale live slot credentials when the key list shrank (best-effort).
+  for (const entry of entries) {
+    const eid = typeof entry.integrationID === "string" ? entry.integrationID : "";
+    const slotIdx = staleSlotIndex(eid, baseIntegrationID);
+    if (slotIdx === undefined || slotIdx < apiKeys.length) continue;
+    const credId = typeof entry.id === "string" ? entry.id : "";
+    if (!credId) continue;
+    try {
+      await fetchImpl(`${baseUrl}/api/credential/${encodeURIComponent(credId)}`, {
+        method: "DELETE",
+        headers,
+        signal: credSignal,
+      });
+    } catch {
+      /* best-effort prune: stale entries are simply unused */
     }
   }
 
