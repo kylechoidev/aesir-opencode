@@ -2708,6 +2708,8 @@ export interface AesirHybridPoolOptions {
   opencodeProviderIds?: string[]
   /** 24/7 continuous headless resilience mode (defaults to AESIR_CONTINUOUS=1). */
   continuous?: boolean
+  /** Optional band selection strategy: "drain" (desktop default) or "spread" (weighted across all unlocked binaries & size bands; default in continuous/Colab mode). */
+  bandStrategy?: "drain" | "spread"
   /** Optional priority override for binary picking (defaults to AESIR_PREFERRED_BINARIES). */
   preferredBinaries?: string[]
   /** Optional priority override for size bands (defaults to AESIR_PREFERRED_BANDS). */
@@ -2842,6 +2844,7 @@ export class AesirHybridPool {
   private readonly instanceId: string | null | undefined
   private readonly opencodeProviderIds: string[]
   private readonly continuous: boolean
+  private readonly bandStrategy: "drain" | "spread"
   private readonly preferredBinariesOverride: string[] | undefined
   private readonly preferredBandsOverride: string[] | undefined
   private readonly maxMatches: number
@@ -2990,6 +2993,15 @@ export class AesirHybridPool {
       }
       return undefined
     }
+    const rawStrategy = (options.bandStrategy ?? process.env.AESIR_BAND_STRATEGY ?? "").trim().toLowerCase()
+    this.bandStrategy =
+      rawStrategy === "spread"
+        ? "spread"
+        : rawStrategy === "drain"
+          ? "drain"
+          : this.continuous
+            ? "spread"
+            : "drain"
     this.preferredBinariesOverride = parseCsv(options.preferredBinaries ?? process.env.AESIR_PREFERRED_BINARIES)
     this.preferredBandsOverride = parseCsv(options.preferredBands ?? process.env.AESIR_PREFERRED_BANDS)
     // Normalised via worker-1 identity (cheap, deterministic).
@@ -4026,9 +4038,45 @@ export class AesirHybridPool {
       return true
     })
     if (open.length === 0) return null
+    const stripBinExt = (name: string) => name.toLowerCase().replace(/\.(exe|dll|flt|m3d|asi)$/i, "")
+    if (this.bandStrategy === "spread") {
+      // Spread helpers across ALL unlocked binaries (core + middleware) and ALL
+      // unlocked size bands proportionally to open function count (with a mild
+      // 1.5x boost on nwn2main for cross-binary fanout), avoiding single-band
+      // dogpiling. If AESIR_PREFERRED_BINARIES / AESIR_PREFERRED_BANDS are set
+      // as narrow subsets, treat them as a 3x preference weight rather than a
+      // single-slot lock.
+      const prefBinSet = this.preferredBinariesOverride
+        ? new Set(this.preferredBinariesOverride.map((x) => stripBinExt(x)))
+        : null
+      const prefBandSet = this.preferredBandsOverride ? new Set(this.preferredBandsOverride) : null
+      const weights = open.map((b) => {
+        const stem = stripBinExt(this.bandBinary(b))
+        const bkey = this.bandKey(b)
+        const base = Math.max(1, Math.sqrt(Math.max(1, Number(b.open_funcs ?? 1))))
+        let mult = 1.0
+        if (stem === "nwn2main") mult *= 1.5
+        if (prefBinSet && prefBinSet.size < 10 && prefBinSet.has(stem)) mult *= 3.0
+        if (prefBandSet && prefBandSet.size < 5 && prefBandSet.has(bkey)) mult *= 2.5
+        return base * mult
+      })
+      const total = weights.reduce((acc, w) => acc + w, 0)
+      let r = Math.random() * total
+      let picked = open[open.length - 1]!
+      for (let i = 0; i < open.length; i++) {
+        r -= weights[i]!
+        if (r <= 0) {
+          picked = open[i]!
+          break
+        }
+      }
+      if (picked && !picked.binary) {
+        return { ...picked, binary: this.bandBinary(picked) }
+      }
+      return picked
+    }
     const bandOrder: readonly string[] = this.preferredBandsOverride ?? PREFERRED_BANDS
     const binaryOrder: readonly string[] = this.preferredBinariesOverride ?? PREFERRED_BINARIES
-    const stripBinExt = (name: string) => name.toLowerCase().replace(/\.(exe|dll|flt|m3d|asi)$/i, "")
     const bandRank = (b: CoordBand): number => {
       const idx = bandOrder.indexOf(this.bandKey(b))
       return idx >= 0 ? idx : bandOrder.length
