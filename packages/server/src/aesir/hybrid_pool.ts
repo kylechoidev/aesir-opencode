@@ -33,6 +33,7 @@ import {
   matchesMachinePrefix,
   type AgentIdentity,
 } from "./agent_id"
+import { resolveAesirMaxWorkers } from "./config"
 import {
   CLIENT_FEATURES,
   POLICY_BOUNDS,
@@ -806,7 +807,7 @@ async function assertNoSymlinkParents(base: string, target: string): Promise<boo
 export function autoWorkerCount(
   tierMaxClaims?: number | null | { tierMaxClaims?: number | null; cpuCount?: number; hardCap?: number },
   cpuCount?: number,
-  hardCap = 12,
+  hardCap?: number,
 ): number {
   let tier: number | null | undefined
   let cores = cpuCount
@@ -818,13 +819,15 @@ export function autoWorkerCount(
   } else {
     tier = tierMaxClaims
   }
+  const defaultHardCap = resolveAesirMaxWorkers()
+  const effectiveCap = cap ?? defaultHardCap
   const coreCount =
     cores && Number.isFinite(cores) && cores > 0 ? Math.trunc(cores) : Math.max(1, cpus().length || 1)
   const tierCap =
     tier !== null && tier !== undefined && Number.isFinite(tier) && (tier as number) >= 0
       ? Math.trunc(tier as number)
-      : cap
-  const hard = Number.isFinite(cap) && cap > 0 ? Math.trunc(cap) : 12
+      : effectiveCap
+  const hard = Number.isFinite(effectiveCap) && effectiveCap > 0 ? Math.trunc(effectiveCap) : defaultHardCap
   return Math.max(1, Math.min(coreCount, tierCap, hard))
 }
 
@@ -2694,6 +2697,22 @@ export interface AesirHybridPoolOptions {
   modelID?: string
   hostname?: string
   hostName?: string
+  /** Per-instance discriminator for agent_id salting (defaults to AESIR_INSTANCE_ID). */
+  instanceId?: string | null
+  instance_id?: string | null
+  machineId?: string | null
+  machine_id?: string | null
+  agentIdPrefix?: string | null
+  agent_id_prefix?: string | null
+  /** Optional list of OpenCode provider IDs for in-process multi-key round-robin & failover. */
+  opencodeProviderIds?: string[]
+  /** 24/7 continuous headless resilience mode (defaults to AESIR_CONTINUOUS=1). */
+  continuous?: boolean
+  /** Optional priority override for binary picking (defaults to AESIR_PREFERRED_BINARIES). */
+  preferredBinaries?: string[]
+  /** Optional priority override for size bands (defaults to AESIR_PREFERRED_BANDS). */
+  preferredBands?: string[]
+  customBaseUrl?: string
   workerCount?: number
   workers?: number
   tierMaxClaims?: number
@@ -2820,6 +2839,11 @@ export class AesirHybridPool {
   private readonly coordClient: CoordClientLike
   private readonly sessionDriver: SessionDriver
   private readonly hostName: string | undefined
+  private readonly instanceId: string | null | undefined
+  private readonly opencodeProviderIds: string[]
+  private readonly continuous: boolean
+  private readonly preferredBinariesOverride: string[] | undefined
+  private readonly preferredBandsOverride: string[] | undefined
   private readonly maxMatches: number
   private readonly maxApiCallsCap: number
   private readonly maxAttemptsPerUnit: number
@@ -2876,11 +2900,17 @@ export class AesirHybridPool {
   private kitRefreshPromise: Promise<void> | null = null
   private kitRefreshTried = new Set<string>()
   private kitGeneration = 0
-  // -- Provider failure & rate-limit guards (anti-churn) --
+  // -- Provider failure & rate-limit guards (anti-churn + 24/7 continuous + multi-key) --
   private rateLimitStreak = 0
   private rateLimitUntil = 0
+  private transientStreak = 0
+  private transientUntil = 0
   private consecutiveInstantFailures = 0
   private instantFailureUntil = 0
+  private workerKeySlot = new Map<number, number>()
+  private keyRateLimitUntil = new Map<number, number>()
+  private keyRateLimitStreak = new Map<number, number>()
+  private deadKeySlots = new Set<number>()
 
   constructor(options: AesirHybridPoolOptions = {}) {
     this.opts = options
@@ -2904,10 +2934,14 @@ export class AesirHybridPool {
     let resolvedProviderId = rawProviderId.trim().toLowerCase()
     let resolvedModel = rawModel ?? ""
     let opencodeProviderId = rawProviderId.trim().toLowerCase()
+    const customBaseUrl =
+      pickString(flat, "customBaseUrl", "customBaseURL", "custom_base_url") ??
+      pickString(cfg as AnyRecord, "customBaseUrl", "customBaseURL")
     try {
       const resolved = resolveProviderSelection({
         providerId: rawProviderId,
         ...(rawModel ? { model: rawModel } : {}),
+        ...(customBaseUrl ? { customBaseUrl } : {}),
       })
       resolvedProviderId = resolved.providerId
       resolvedModel = resolved.model
@@ -2920,12 +2954,51 @@ export class AesirHybridPool {
     this.providerId = resolvedProviderId
     this.opencodeProviderId = opencodeProviderId
     this.model = resolvedModel
+    const rawInstanceId =
+      flat.instanceId !== undefined
+        ? (flat.instanceId as string | null)
+        : flat.instance_id !== undefined
+          ? (flat.instance_id as string | null)
+          : flat.machineId !== undefined
+            ? (flat.machineId as string | null)
+            : flat.machine_id !== undefined
+              ? (flat.machine_id as string | null)
+              : flat.agentIdPrefix !== undefined
+                ? (flat.agentIdPrefix as string | null)
+                : flat.agent_id_prefix !== undefined
+                  ? (flat.agent_id_prefix as string | null)
+                  : pickString(cfg as AnyRecord, "instanceId", "instance_id", "machineId", "machine_id", "agentIdPrefix")
+    this.instanceId = rawInstanceId
+    const explicitProviderIds = Array.isArray(options.opencodeProviderIds)
+      ? options.opencodeProviderIds.map((s) => String(s ?? "").trim()).filter(Boolean)
+      : []
+    this.opencodeProviderIds =
+      explicitProviderIds.length > 0 ? Array.from(new Set(explicitProviderIds)) : [opencodeProviderId]
+    const envContinuous = process.env.AESIR_CONTINUOUS?.trim().toLowerCase()
+    this.continuous =
+      typeof options.continuous === "boolean"
+        ? options.continuous
+        : envContinuous === "1" || envContinuous === "true"
+    const parseCsv = (raw: string | string[] | undefined): string[] | undefined => {
+      if (Array.isArray(raw)) {
+        const cleaned = raw.map((s) => String(s ?? "").trim()).filter(Boolean)
+        return cleaned.length > 0 ? cleaned : undefined
+      }
+      if (typeof raw === "string" && raw.trim()) {
+        const cleaned = raw.split(",").map((s) => s.trim()).filter(Boolean)
+        return cleaned.length > 0 ? cleaned : undefined
+      }
+      return undefined
+    }
+    this.preferredBinariesOverride = parseCsv(options.preferredBinaries ?? process.env.AESIR_PREFERRED_BINARIES)
+    this.preferredBandsOverride = parseCsv(options.preferredBands ?? process.env.AESIR_PREFERRED_BANDS)
     // Normalised via worker-1 identity (cheap, deterministic).
     this.normalizedModel = deriveWorkerAgentId({
       providerId: this.providerId,
       modelId: this.model,
       workerIndex: 1,
       hostName: pickString(flat, "hostName", "hostname"),
+      instanceId: this.instanceId,
     }).normalizedModel
 
     this.hostName = pickString(flat, "hostName", "hostname")
@@ -2972,13 +3045,15 @@ export class AesirHybridPool {
     this.rateLimitBackoffMaxMs =
       pickNumber(flat, "rateLimitBackoffMaxMs", "rate_limit_backoff_max_ms") ??
       Math.max(this.rateLimitBackoffMs * 8, this.rateLimitBackoffMs)
-    this.maxConsecutiveInstantFailures = Math.max(
-      1,
-      Math.trunc(
-        pickNumber(flat, "maxConsecutiveInstantFailures", "max_consecutive_instant_failures") ??
-          DEFAULT_MAX_CONSECUTIVE_INSTANT_FAILURES,
-      ),
+    const rawMaxInstant = pickNumber(
+      flat,
+      "maxConsecutiveInstantFailures",
+      "max_consecutive_instant_failures",
     )
+    this.maxConsecutiveInstantFailures =
+      rawMaxInstant !== undefined
+        ? Math.max(0, Math.trunc(rawMaxInstant))
+        : DEFAULT_MAX_CONSECUTIVE_INSTANT_FAILURES
     this.instantFailureBackoffMs = Math.max(
       0,
       pickNumber(flat, "instantFailureBackoffMs", "instant_failure_backoff_ms") ??
@@ -3027,6 +3102,7 @@ export class AesirHybridPool {
       modelId: this.model,
       workerIndex: Math.max(0, Math.trunc(workerIndex0) || 0) + 1,
       hostName: this.hostName,
+      instanceId: this.instanceId,
     })
     this.identitiesCache.set(workerIndex0, identity)
     return identity
@@ -3300,8 +3376,14 @@ export class AesirHybridPool {
     this.fatalError = null
     this.rateLimitStreak = 0
     this.rateLimitUntil = 0
+    this.transientStreak = 0
+    this.transientUntil = 0
     this.consecutiveInstantFailures = 0
     this.instantFailureUntil = 0
+    this.workerKeySlot.clear()
+    this.keyRateLimitUntil.clear()
+    this.keyRateLimitStreak.clear()
+    this.deadKeySlots.clear()
     this.abortController = new AbortController()
     const signal = this.abortController.signal
 
@@ -3331,7 +3413,7 @@ export class AesirHybridPool {
       count = autoWorkerCount(
         tierMaxClaims,
         pickNumber(this.opts as AnyRecord, "cpuCount"),
-        pickNumber(this.opts as AnyRecord, "hardCap") ?? 12,
+        pickNumber(this.opts as AnyRecord, "hardCap") ?? resolveAesirMaxWorkers(),
       )
     }
     count = Math.max(1, count)
@@ -3944,28 +4026,87 @@ export class AesirHybridPool {
       return true
     })
     if (open.length === 0) return null
+    const bandOrder: readonly string[] = this.preferredBandsOverride ?? PREFERRED_BANDS
+    const binaryOrder: readonly string[] = this.preferredBinariesOverride ?? PREFERRED_BINARIES
+    const stripBinExt = (name: string) => name.toLowerCase().replace(/\.(exe|dll|flt|m3d|asi)$/i, "")
     const bandRank = (b: CoordBand): number => {
-      const idx = (PREFERRED_BANDS as readonly string[]).indexOf(this.bandKey(b))
-      return idx >= 0 ? idx : PREFERRED_BANDS.length
+      const idx = bandOrder.indexOf(this.bandKey(b))
+      return idx >= 0 ? idx : bandOrder.length
     }
     const binRank = (b: CoordBand): number => {
       const lower = this.bandBinary(b).toLowerCase()
-      const idx = (PREFERRED_BINARIES as readonly string[]).findIndex(
-        (p) => p.toLowerCase() === lower,
-      )
-      return idx >= 0 ? idx : PREFERRED_BINARIES.length
+      const stem = stripBinExt(lower)
+      const idx = binaryOrder.findIndex((p) => {
+        const pl = p.toLowerCase()
+        return pl === lower || (this.preferredBinariesOverride !== undefined && stripBinExt(pl) === stem)
+      })
+      return idx >= 0 ? idx : binaryOrder.length
     }
-    open.sort(
-      (a, b) =>
-        bandRank(a) - bandRank(b) ||
-        binRank(a) - binRank(b) ||
-        (b.open_funcs ?? 0) - (a.open_funcs ?? 0),
+    // When AESIR_PREFERRED_BINARIES / preferredBinaries is explicitly set (e.g.
+    // a Colab instance prioritizing middleware binaries), rank preferred
+    // binaries FIRST before size bands; otherwise keep desktop band-first order.
+    const binaryFirst = this.preferredBinariesOverride !== undefined
+    open.sort((a, b) =>
+      binaryFirst
+        ? binRank(a) - binRank(b) || bandRank(a) - bandRank(b) || (b.open_funcs ?? 0) - (a.open_funcs ?? 0)
+        : bandRank(a) - bandRank(b) || binRank(a) - binRank(b) || (b.open_funcs ?? 0) - (a.open_funcs ?? 0),
     )
     const picked = open[0] ?? null
     if (picked && !picked.binary) {
       picked.binary = this.bandBinary(picked)
     }
     return picked
+  }
+
+  /**
+   * Select an active OpenCode provider ID (key slot) for `workerIndex`.
+   * Single-key pools always return slot 0; multi-key pools assign round-robin
+   * and automatically fail over past cooling (429) or dead (401/402/403) keys.
+   */
+  private selectKeySlot(
+    workerIndex: number,
+    now: number = Date.now(),
+  ): { slotIdx: number; opencodeProviderId: string; waitMs: number; allDead: boolean } {
+    const count = this.opencodeProviderIds.length
+    if (count <= 1) {
+      return {
+        slotIdx: 0,
+        opencodeProviderId: this.opencodeProviderIds[0] ?? this.opencodeProviderId,
+        waitMs: Math.max(0, this.rateLimitUntil - now),
+        allDead: this.deadKeySlots.has(0),
+      }
+    }
+    const preferred = this.workerKeySlot.get(workerIndex) ?? workerIndex % count
+    let soonestSlot = -1
+    let soonestUntil = Number.POSITIVE_INFINITY
+    for (let offset = 0; offset < count; offset++) {
+      const idx = (preferred + offset) % count
+      if (this.deadKeySlots.has(idx)) continue
+      const until = this.keyRateLimitUntil.get(idx) ?? 0
+      if (until <= now) {
+        this.workerKeySlot.set(workerIndex, idx)
+        return { slotIdx: idx, opencodeProviderId: this.opencodeProviderIds[idx]!, waitMs: 0, allDead: false }
+      }
+      if (until < soonestUntil) {
+        soonestUntil = until
+        soonestSlot = idx
+      }
+    }
+    if (soonestSlot < 0) {
+      return {
+        slotIdx: preferred,
+        opencodeProviderId: this.opencodeProviderIds[preferred] ?? this.opencodeProviderId,
+        waitMs: 0,
+        allDead: true,
+      }
+    }
+    this.workerKeySlot.set(workerIndex, soonestSlot)
+    return {
+      slotIdx: soonestSlot,
+      opencodeProviderId: this.opencodeProviderIds[soonestSlot]!,
+      waitMs: Math.max(0, soonestUntil - now),
+      allDead: false,
+    }
   }
 
   private markTried(binary: string, unit: string): void {
@@ -4064,6 +4205,13 @@ export class AesirHybridPool {
             this.reportFatal(e.message)
             return false
           }
+          if (this.continuous && isTransientCoordError(e) && !signal.aborted) {
+            this.emitTech(
+              `worker ${workerIndex} transient start_here error (retrying in continuous mode): ${errorMessageOf(e)}`,
+              workerIndex,
+            )
+            return false
+          }
           if (slot) {
             slot.state = "error"
             slot.phase = "error"
@@ -4073,7 +4221,19 @@ export class AesirHybridPool {
           return false
         }
       }
-      if (!(await attest())) return
+      if (this.continuous) {
+        let attestAttempts = 0
+        while (!signal.aborted) {
+          if (await attest()) break
+          if (signal.aborted || this.fatalReported) return
+          attestAttempts++
+          const waitMs = Math.min(60_000, Math.max(1_000, this.pollDelayMs * Math.pow(2, Math.min(attestAttempts, 6))))
+          await sleepAbortable(waitMs, signal)
+        }
+        if (signal.aborted || this.fatalReported) return
+      } else {
+        if (!(await attest())) return
+      }
       // What the coordinator verified lives on the RESPONSE (`session_caps`);
       // the request only carries `detected_*`.
       const rawTc = attested?.session_caps?.verified_toolchains ?? attested?.verified_toolchains
@@ -4136,13 +4296,24 @@ export class AesirHybridPool {
       while (!signal.aborted && !this.capsHit()) {
         if (this.kitRefreshPromise) await this.kitRefreshPromise
         if (signal.aborted) break
-        const rateLimitWaitMs = this.rateLimitUntil - Date.now()
+        const keyChoice = this.selectKeySlot(workerIndex)
+        if (keyChoice.allDead) break
+        const rateLimitWaitMs = keyChoice.waitMs
         if (rateLimitWaitMs > 0) {
           slot.state = "idle"
           slot.phase = "idle"
           const waitSec = Math.max(1, Math.ceil(rateLimitWaitMs / 1000))
           slot.current_action = `Provider rate-limited — waiting ${waitSec}s before resuming…`
           await sleepAbortable(rateLimitWaitMs, signal)
+          if (signal.aborted) break
+        }
+        const transientWaitMs = this.transientUntil - Date.now()
+        if (transientWaitMs > 0) {
+          slot.state = "idle"
+          slot.phase = "idle"
+          const waitSec = Math.max(1, Math.ceil(transientWaitMs / 1000))
+          slot.current_action = `Transient provider outage — waiting ${waitSec}s before resuming…`
+          await sleepAbortable(transientWaitMs, signal)
           if (signal.aborted) break
         }
         const instantWaitMs = this.instantFailureUntil - Date.now()
@@ -4633,6 +4804,9 @@ export class AesirHybridPool {
       now: Date.now(),
     })
 
+    const activeKeySlot = this.selectKeySlot(workerIndex)
+    const sessionOpencodeProviderId = activeKeySlot.opencodeProviderId
+
     const promptInput: UnitSolvePromptInput = {
       binary,
       unit,
@@ -4644,8 +4818,8 @@ export class AesirHybridPool {
       agentId,
       agent_id: agentId,
       providerId: this.providerId,
-      providerID: this.opencodeProviderId,
-      opencodeProviderId: this.opencodeProviderId,
+      providerID: sessionOpencodeProviderId,
+      opencodeProviderId: sessionOpencodeProviderId,
       model: this.model,
       modelId: this.model,
       modelID: this.model,
@@ -4944,8 +5118,8 @@ export class AesirHybridPool {
       agent_id: agentId,
       title: `aesir:${binary}:${unit}`,
       providerId: this.providerId,
-      providerID: this.opencodeProviderId,
-      opencodeProviderId: this.opencodeProviderId,
+      providerID: sessionOpencodeProviderId,
+      opencodeProviderId: sessionOpencodeProviderId,
       model: this.model,
       modelId: this.model,
       modelID: this.model,
@@ -5101,6 +5275,10 @@ export class AesirHybridPool {
     if (matched) {
       this.rateLimitStreak = 0
       this.rateLimitUntil = 0
+      this.keyRateLimitStreak.delete(activeKeySlot.slotIdx)
+      this.keyRateLimitUntil.delete(activeKeySlot.slotIdx)
+      this.transientStreak = 0
+      this.transientUntil = 0
       this.consecutiveInstantFailures = 0
       this.instantFailureUntil = 0
       this.matches++
@@ -5278,10 +5456,25 @@ export class AesirHybridPool {
             `${providerType} ${providerMessage} ${providerBody}`,
           ))
 
+      const isTransientProviderFailure =
+        (this.continuous || this.maxConsecutiveInstantFailures === 0) &&
+        !isAuthFailure &&
+        !isRateLimitFailure &&
+        !isConfigOrModelFailure &&
+        !signal.aborted &&
+        !isTimeout &&
+        hasExplicitFailure &&
+        ((providerStatus !== undefined &&
+          (providerStatus === 408 || (providerStatus >= 500 && providerStatus <= 599))) ||
+          /50[0234]|52[0-9]|bad gateway|service unavailable|gateway timeout|overloaded|internal server error|temporarily unavailable|econnreset|etimedout|econnrefused|epipe|socket hang up|stream.*(stall|closed|reset|aborted)|network error|fetch failed/i.test(
+            errorBlob,
+          ))
+
       const isInstantFailure =
         !isAuthFailure &&
         !isRateLimitFailure &&
         !isConfigOrModelFailure &&
+        !isTransientProviderFailure &&
         !signal.aborted &&
         !isTimeout &&
         hasExplicitFailure &&
@@ -5294,10 +5487,24 @@ export class AesirHybridPool {
             : providerStatus === 403
               ? "Provider denied access (HTTP 403 Forbidden) — check your key permissions and model access."
               : "Provider rejected your API key (401 Unauthorized) — check your key and provider selection."
-        this.triggerPoolFatal(fatalMsg)
+        this.deadKeySlots.add(activeKeySlot.slotIdx)
+        if (this.opencodeProviderIds.length > 1 && this.deadKeySlots.size < this.opencodeProviderIds.length) {
+          this.emitError(
+            `Key slot #${activeKeySlot.slotIdx + 1} (${sessionOpencodeProviderId}) failed auth — failing over to remaining ${this.opencodeProviderIds.length - this.deadKeySlots.size} key(s): ${fatalMsg}`,
+            workerIndex,
+          )
+          // Advance this worker to the next live key immediately.
+          this.workerKeySlot.set(workerIndex, (activeKeySlot.slotIdx + 1) % this.opencodeProviderIds.length)
+        } else {
+          this.triggerPoolFatal(fatalMsg)
+        }
       } else if (isRateLimitFailure && !matched) {
-        const streakIndex = this.rateLimitStreak
-        this.rateLimitStreak++
+        const multiKey = this.opencodeProviderIds.length > 1
+        const streakIndex = multiKey
+          ? (this.keyRateLimitStreak.get(activeKeySlot.slotIdx) ?? 0)
+          : this.rateLimitStreak
+        if (multiKey) this.keyRateLimitStreak.set(activeKeySlot.slotIdx, streakIndex + 1)
+        else this.rateLimitStreak++
         const expDelay = Math.min(
           this.rateLimitBackoffMaxMs,
           Math.max(0, this.rateLimitBackoffMs) * Math.pow(2, Math.min(streakIndex, 10)),
@@ -5313,11 +5520,20 @@ export class AesirHybridPool {
             ? Math.min(this.rateLimitBackoffMaxMs, Math.max(expDelay, retryAfterMs))
             : expDelay
         const until = Date.now() + backoffMs
-        if (until > this.rateLimitUntil) this.rateLimitUntil = until
+        if (multiKey) {
+          const prevUntil = this.keyRateLimitUntil.get(activeKeySlot.slotIdx) ?? 0
+          if (until > prevUntil) this.keyRateLimitUntil.set(activeKeySlot.slotIdx, until)
+          // Rotate worker to the next key slot immediately if another key is free.
+          this.workerKeySlot.set(workerIndex, (activeKeySlot.slotIdx + 1) % this.opencodeProviderIds.length)
+        } else if (until > this.rateLimitUntil) {
+          this.rateLimitUntil = until
+        }
         const waitLabel = backoffMs >= 1000 ? `${Math.round(backoffMs / 1000)}s` : `${Math.round(backoffMs)}ms`
         const detail = scrubSecrets(providerMessage || providerBody || driverErrorMessage || "HTTP 429").slice(0, 180)
         this.emitInfo(
-          `Provider rate-limited / quota reached (${detail}) — pausing ${waitLabel} before claiming another function.`,
+          multiKey
+            ? `Key slot #${activeKeySlot.slotIdx + 1} (${sessionOpencodeProviderId}) rate-limited (${detail}) — cooling ${waitLabel} and rotating to another key.`
+            : `Provider rate-limited / quota reached (${detail}) — pausing ${waitLabel} before claiming another function.`,
           workerIndex,
         )
       } else if (isConfigOrModelFailure && !matched) {
@@ -5326,9 +5542,29 @@ export class AesirHybridPool {
         this.triggerPoolFatal(
           `Provider rejected model "${this.model}" / request (${statusTag}: ${detail}) — pick another model or re-test your provider key.`,
         )
+      } else if (isTransientProviderFailure && !matched) {
+        const streakIndex = this.transientStreak
+        this.transientStreak++
+        const baseDelay = Math.max(250, Math.min(this.rateLimitBackoffMs, 5_000))
+        const backoffMs = Math.min(
+          this.rateLimitBackoffMaxMs,
+          baseDelay * Math.pow(2, Math.min(streakIndex, 8)),
+        )
+        const until = Date.now() + backoffMs
+        if (until > this.transientUntil) this.transientUntil = until
+        const waitLabel = backoffMs >= 1000 ? `${Math.round(backoffMs / 1000)}s` : `${Math.round(backoffMs)}ms`
+        const statusTag = providerStatus !== undefined ? `HTTP ${providerStatus}` : "network/stream"
+        const detail = scrubSecrets(providerMessage || providerBody || driverErrorMessage || statusTag).slice(0, 180)
+        this.emitInfo(
+          `Transient provider error (${statusTag}: ${detail}) — backing off ${waitLabel} before retrying (continuous mode).`,
+          workerIndex,
+        )
       } else if (isInstantFailure && !matched) {
         this.consecutiveInstantFailures++
-        if (this.consecutiveInstantFailures >= this.maxConsecutiveInstantFailures) {
+        if (
+          this.maxConsecutiveInstantFailures > 0 &&
+          this.consecutiveInstantFailures >= this.maxConsecutiveInstantFailures
+        ) {
           const statusTag = providerStatus !== undefined ? ` (HTTP ${providerStatus})` : ""
           const detail = scrubSecrets(
             providerMessage || providerBody || driverErrorMessage || providerType || `session ${result.outcome}`,
@@ -5336,15 +5572,24 @@ export class AesirHybridPool {
           this.triggerPoolFatal(
             `Stopped after ${this.consecutiveInstantFailures} consecutive instant provider/session failures${statusTag}: ${detail}`,
           )
-        } else if (this.instantFailureBackoffMs > 0) {
-          const pauseMs = Math.min(5_000, this.instantFailureBackoffMs * this.consecutiveInstantFailures)
-          const until = Date.now() + pauseMs
-          if (until > this.instantFailureUntil) this.instantFailureUntil = until
+        } else {
+          const pauseMs =
+            this.instantFailureBackoffMs > 0
+              ? Math.min(30_000, this.instantFailureBackoffMs * this.consecutiveInstantFailures)
+              : 0
+          if (pauseMs > 0) {
+            const until = Date.now() + pauseMs
+            if (until > this.instantFailureUntil) this.instantFailureUntil = until
+          }
         }
       } else {
         if (madeToolProgress) {
           this.rateLimitStreak = 0
           this.rateLimitUntil = 0
+          this.keyRateLimitStreak.delete(activeKeySlot.slotIdx)
+          this.keyRateLimitUntil.delete(activeKeySlot.slotIdx)
+          this.transientStreak = 0
+          this.transientUntil = 0
         }
         if (!signal.aborted && !isTimeout) {
           this.consecutiveInstantFailures = 0

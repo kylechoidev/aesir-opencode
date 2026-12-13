@@ -283,6 +283,9 @@ export interface ProviderSelection {
   base_url?: string;
   apiKey?: string;
   api_key?: string;
+  /** Optional reasoning effort level (e.g. "low" | "medium" | "high" | "max"). */
+  reasoningEffort?: string | null;
+  reasoning_effort?: string | null;
   [key: string]: unknown;
 }
 
@@ -293,6 +296,49 @@ export interface ResolvedSelection {
   model: string;
   baseURL: string;
   apiKey?: string;
+  reasoningEffort?: string;
+}
+
+const REASONING_EFFORT_PATTERN = /^[a-z0-9_-]{1,24}$/;
+
+/**
+ * Resolve optional reasoning effort from selection or `AESIR_REASONING_EFFORT`.
+ * Explicit `null` or `""` disables the env fallback.
+ */
+export function resolveReasoningEffort(
+  selection: ProviderSelection = {},
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const hasExplicit = "reasoningEffort" in selection || "reasoning_effort" in selection;
+  const raw = hasExplicit
+    ? (selection.reasoningEffort ?? selection.reasoning_effort)
+    : env.AESIR_REASONING_EFFORT;
+  if (typeof raw !== "string") return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized || !REASONING_EFFORT_PATTERN.test(normalized)) return undefined;
+  return normalized;
+}
+
+/**
+ * Protocol-appropriate model settings overlay for `reasoningEffort` in OpenCode's
+ * native v2 provider config (`providers.<id>.models.<model>.settings`).
+ */
+export function buildReasoningEffortSettings(
+  pkg: string,
+  reasoningEffort: string,
+): Record<string, unknown> {
+  if (pkg === "@opencode/ai/providers/openrouter") {
+    return { reasoning: { effort: reasoningEffort } };
+  }
+  if (pkg === "@opencode/ai/providers/google") {
+    return { thinkingLevel: reasoningEffort };
+  }
+  if (pkg === "@opencode/ai/providers/anthropic") {
+    return { effort: reasoningEffort };
+  }
+  // OpenAI-compatible (custom, opencode_go, freeai, cheaperinference, genmagic,
+  // kilo), meta/chat, openai, deepseek -> OpenAIChat lowers to `reasoning_effort`.
+  return { reasoningEffort };
 }
 
 const PROVIDER_ID_PATTERN = /^[^\/#:]+$/;
@@ -376,6 +422,7 @@ export function resolveProviderSelection(selection: ProviderSelection = {}): Res
     }
     const baseURLO = validateBaseURL(customBaseURL, customPreset.id);
     const apiKeyO = str(selection.apiKey) ?? str(selection.api_key);
+    const reasoningEffortO = resolveReasoningEffort(selection);
     return {
       preset: customPreset,
       providerId: customPreset.id,
@@ -383,6 +430,7 @@ export function resolveProviderSelection(selection: ProviderSelection = {}): Res
       model,
       baseURL: baseURLO,
       ...(apiKeyO ? { apiKey: apiKeyO } : {}),
+      ...(reasoningEffortO ? { reasoningEffort: reasoningEffortO } : {}),
     };
   }
   if (!PROVIDER_ID_PATTERN.test(rawProviderId)) {
@@ -413,6 +461,7 @@ export function resolveProviderSelection(selection: ProviderSelection = {}): Res
 
   const baseURL = validateBaseURL(customBaseURL ?? preset.baseURL, preset.id);
   const apiKey = str(selection.apiKey) ?? str(selection.api_key);
+  const reasoningEffort = resolveReasoningEffort(selection);
 
   return {
     preset,
@@ -421,6 +470,7 @@ export function resolveProviderSelection(selection: ProviderSelection = {}): Res
     model,
     baseURL,
     ...(apiKey ? { apiKey } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
   };
 }
 
@@ -437,6 +487,11 @@ export const OPENAI_COMPATIBLE_NPM = "@ai-sdk/openai-compatible";
  * only and silently drops `package`/`canonical` — the native shape carries
  * the exact runtime package and canonical identity through normalization.
  */
+export interface OpenCodeNativeModelBlock {
+  name: string;
+  settings?: Record<string, unknown>;
+}
+
 export interface OpenCodeNativeProviderBlock {
   name: string;
   /** Exact native runtime package, e.g. `@opencode/ai/providers/meta/chat`. */
@@ -445,7 +500,7 @@ export interface OpenCodeNativeProviderBlock {
   canonical?: string;
   env?: string[];
   settings: { baseURL: string; provider?: string };
-  models: Record<string, { name: string }>;
+  models: Record<string, OpenCodeNativeModelBlock>;
 }
 
 export interface OpenCodeProviderConfig {
@@ -495,7 +550,12 @@ export function buildOpenCodeProviderConfig(selection: ProviderSelection = {}): 
       ...(preset.package === OPENAI_COMPATIBLE_PACKAGE ? { provider: resolved.opencodeProviderId } : {}),
     },
     models: {
-      [resolved.model]: { name: preset.modelNames[resolved.model] ?? resolved.model },
+      [resolved.model]: {
+        name: preset.modelNames[resolved.model] ?? resolved.model,
+        ...(resolved.reasoningEffort
+          ? { settings: buildReasoningEffortSettings(preset.package, resolved.reasoningEffort) }
+          : {}),
+      },
     },
   };
 

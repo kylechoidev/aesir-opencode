@@ -45,7 +45,15 @@ import { Hono } from "hono"
 import { streamSSE } from "hono/streaming"
 import type { Context, MiddlewareHandler } from "hono"
 import { deriveWorkerAgentId } from "./agent_id"
-import { AesirConfigStore, resolveAesirDataDir, type AesirConfig } from "./config"
+import {
+  AesirConfigStore,
+  normalizeApiKeyList,
+  providerApiKeysOf,
+  resolveAesirDataDir,
+  resolveAesirMaxWorkers,
+  slotOpencodeProviderId,
+  type AesirConfig,
+} from "./config"
 import { CoordClient, CoordError, type CoordClientOptions } from "./coord_client"
 import {
   autoDetectGameFolder,
@@ -250,6 +258,11 @@ export interface WorkerStartOptions {
   providerId: string
   modelId: string
   baseUrl?: string
+  instanceId?: string
+  continuous?: boolean
+  opencodeProviderIds?: string[]
+  preferredBinaries?: string[]
+  preferredBands?: string[]
 }
 
 export interface PoolIdentity {
@@ -291,6 +304,7 @@ export function createStubPool(): WorkerPoolLike {
           modelId: opts.modelId,
           workerIndex: i,
           hostName: hostname(),
+          ...(opts.instanceId ? { instanceId: opts.instanceId } : {}),
         })
         workers.push({
           index: i,
@@ -381,6 +395,14 @@ export function createHybridPool(opts: HybridPoolFactoryOptions): WorkerPoolLike
             workerCount: startOpts.workers,
             maxMatches: startOpts.maxMatchesSession,
             maxApiCalls: startOpts.maxApiCallsSession,
+            ...(startOpts.instanceId ? { instanceId: startOpts.instanceId } : {}),
+            ...(typeof startOpts.continuous === "boolean" ? { continuous: startOpts.continuous } : {}),
+            ...(startOpts.opencodeProviderIds && startOpts.opencodeProviderIds.length > 0
+              ? { opencodeProviderIds: startOpts.opencodeProviderIds }
+              : {}),
+            ...(startOpts.preferredBinaries ? { preferredBinaries: startOpts.preferredBinaries } : {}),
+            ...(startOpts.preferredBands ? { preferredBands: startOpts.preferredBands } : {}),
+            ...(startOpts.baseUrl ? { customBaseUrl: startOpts.baseUrl } : {}),
           }
         : {}),
     })
@@ -1158,12 +1180,20 @@ export class AesirController {
       model: cfg.model,
       modelByProvider: { ...cfg.modelByProvider },
       customBaseUrl: cfg.customBaseUrl,
+      reasoningEffort: cfg.reasoningEffort ?? "",
+      reasoning_effort: cfg.reasoningEffort || null,
+      instanceId: cfg.instanceId ?? "",
+      instance_id: cfg.instanceId || null,
+      maxWorkers: resolveAesirMaxWorkers(),
+      max_workers: resolveAesirMaxWorkers(),
       maxApiCalls: cfg.maxApiCalls,
       maxMatches: cfg.maxMatches,
       workerCount: cfg.workerCount,
       hasKey: redacted.hasKey,
       apiKeyHint: redacted.apiKeyHint,
       has_api_key: redacted.hasKey,
+      activeKeyCount: redacted.activeKeyCount,
+      active_key_count: redacted.activeKeyCount,
       hasAesirApiKey: redacted.hasAesirApiKey,
       has_aesir_key: redacted.hasAesirApiKey,
       aesirApiKeyHint: redacted.aesirApiKeyHint,
@@ -1171,13 +1201,27 @@ export class AesirController {
       apiKeyByProvider: Object.fromEntries(
         Object.entries(redacted.apiKeyByProvider).map(([k, v]) => [
           k,
-          { hasKey: v.hasKey, has_api_key: v.hasKey, configured: v.hasKey, hint: v.hint, key_hint: v.hint },
+          {
+            hasKey: v.hasKey,
+            has_api_key: v.hasKey,
+            configured: v.hasKey,
+            hint: v.hint,
+            key_hint: v.hint,
+            ...(v.keyCount !== undefined ? { keyCount: v.keyCount, key_count: v.keyCount, hints: v.hints } : {}),
+          },
         ]),
       ),
       apiKeys: Object.fromEntries(
         Object.entries(redacted.apiKeys).map(([k, v]) => [
           k,
-          { hasKey: v.hasKey, has_api_key: v.hasKey, configured: v.hasKey, hint: v.hint, key_hint: v.hint },
+          {
+            hasKey: v.hasKey,
+            has_api_key: v.hasKey,
+            configured: v.hasKey,
+            hint: v.hint,
+            key_hint: v.hint,
+            ...(v.keyCount !== undefined ? { keyCount: v.keyCount, key_count: v.keyCount, hints: v.hints } : {}),
+          },
         ]),
       ),
     }
@@ -1189,14 +1233,23 @@ export class AesirController {
 
     // -- Selection: default_model {provider_id, model_id, variant} --
     const defaultModel = asRecord(body.default_model)
-    const selProvider = str(defaultModel.provider_id) ?? str(body.provider_id) ?? str(body.providerId)
+    const providerString = typeof body.provider === "string" ? str(body.provider) : undefined
+    const selProvider =
+      str(defaultModel.provider_id) ?? str(body.provider_id) ?? str(body.providerId) ?? providerString
     const selModel = str(defaultModel.model_id) ?? str(body.model_id) ?? str(body.modelId) ?? str(body.model)
 
     // -- Inline provider definition (custom base URL / free-text model) --
     const providerBlock = asRecord(body.provider)
     const blockId = str(providerBlock.id) ?? selProvider
     const blockBaseUrl =
-      str(providerBlock.base_url) ?? str(providerBlock.baseURL) ?? str(providerBlock.customBaseUrl) ?? str(body.base_url)
+      str(providerBlock.base_url) ??
+      str(providerBlock.baseURL) ??
+      str(providerBlock.customBaseUrl) ??
+      str(body.customBaseUrl) ??
+      str(body.customBaseURL) ??
+      str(body.custom_base_url) ??
+      str(body.base_url) ??
+      str(body.baseURL)
     const blockModels = isRecord(providerBlock.models) ? providerBlock.models : null
     let blockModel: string | undefined
     if (blockModels) {
@@ -1220,34 +1273,69 @@ export class AesirController {
       patch.customBaseUrl = blockBaseUrl
     }
 
-    // -- Game folder --
+    // -- Game folder & coordinator key (write-only) --
     const gameDir = str(body.game_dir) ?? str(body.gameDir)
     if (gameDir !== undefined) patch.gameDir = gameDir
+    const aesirApiKey = str(body.aesirApiKey) ?? str(body.aesir_api_key)
+    if (aesirApiKey !== undefined) patch.aesirApiKey = aesirApiKey
 
-    // -- Caps / workers --
-    if (body.workers !== undefined) patch.workerCount = intInRange(body.workers, 1, 12, current.workerCount)
-    if (body.workerCount !== undefined) patch.workerCount = intInRange(body.workerCount, 1, 12, current.workerCount)
+    // -- Optional reasoningEffort & multi-instance discriminator --
+    if (body.reasoningEffort !== undefined || body.reasoning_effort !== undefined) {
+      const rawEffort = body.reasoningEffort ?? body.reasoning_effort
+      patch.reasoningEffort = typeof rawEffort === "string" ? rawEffort.trim().toLowerCase() : ""
+    }
+    const rawInstanceId =
+      body.instanceId ??
+      body.instance_id ??
+      body.machineId ??
+      body.machine_id ??
+      body.agentIdPrefix ??
+      body.agent_id_prefix
+    if (rawInstanceId !== undefined) {
+      patch.instanceId = typeof rawInstanceId === "string" ? rawInstanceId.trim() : ""
+    }
+
+    // -- Caps / workers (0 or null = unlimited for 24/7 headless operation) --
+    const maxWorkers = resolveAesirMaxWorkers()
+    if (body.workers !== undefined) patch.workerCount = intInRange(body.workers, 1, maxWorkers, current.workerCount)
+    if (body.workerCount !== undefined) patch.workerCount = intInRange(body.workerCount, 1, maxWorkers, current.workerCount)
+    const parseCap = (v: unknown, fallback: number) =>
+      v === null || v === 0 || v === "0" ? 0 : intInRange(v, 0, 1_000_000, fallback)
+    if (body.unlimited === true) {
+      patch.maxApiCalls = 0
+      patch.maxMatches = 0
+    }
     if (body.max_api_calls_session !== undefined)
-      patch.maxApiCalls = intInRange(body.max_api_calls_session, 1, 100_000, current.maxApiCalls)
-    if (body.maxApiCalls !== undefined) patch.maxApiCalls = intInRange(body.maxApiCalls, 1, 100_000, current.maxApiCalls)
+      patch.maxApiCalls = parseCap(body.max_api_calls_session, current.maxApiCalls)
+    if (body.maxApiCalls !== undefined) patch.maxApiCalls = parseCap(body.maxApiCalls, current.maxApiCalls)
     if (body.max_matches_session !== undefined)
-      patch.maxMatches = intInRange(body.max_matches_session, 1, 100_000, current.maxMatches)
-    if (body.maxMatches !== undefined) patch.maxMatches = intInRange(body.maxMatches, 1, 100_000, current.maxMatches)
+      patch.maxMatches = parseCap(body.max_matches_session, current.maxMatches)
+    if (body.maxMatches !== undefined) patch.maxMatches = parseCap(body.maxMatches, current.maxMatches)
 
     if (Object.keys(patch).length > 0) await this.configStore.save(patch)
 
-    // -- API key (write-only): stored per provider, never echoed --
+    // -- API key(s) (write-only): stored per provider, never echoed --
+    const keyTargetProvider = effectiveProviderId ?? current.providerId
+    const multiKeysRaw = body.apiKeys ?? body.api_keys
+    const multiKeys = multiKeysRaw !== undefined ? normalizeApiKeyList(multiKeysRaw) : []
     const apiKey = str(body.api_key) ?? str(body.apiKey)
-    if (apiKey && effectiveProviderId) {
-      const preset = getAesirProvider(effectiveProviderId)
-      await this.configStore.setApiKeyForProvider(preset?.id ?? effectiveProviderId, apiKey)
+    let savedProviderKeys = false
+    if (multiKeys.length > 0 && keyTargetProvider) {
+      const preset = getAesirProvider(keyTargetProvider)
+      const combined = apiKey && !multiKeys.includes(apiKey) ? [apiKey, ...multiKeys] : multiKeys
+      await this.configStore.setApiKeysForProvider(preset?.id ?? keyTargetProvider, combined)
+      savedProviderKeys = true
+    } else if (apiKey && keyTargetProvider) {
+      const preset = getAesirProvider(keyTargetProvider)
+      await this.configStore.setApiKeyForProvider(preset?.id ?? keyTargetProvider, apiKey)
+      savedProviderKeys = true
     }
 
-    // Bug #1: when a live server is wired, ALSO push the saved key into the
+    // Bug #1: when a live server is wired, ALSO push the saved key(s) into the
     // running server's credential store immediately (the file-only
     // auth.json write is ignored by the v2.5.1 runtime). Best-effort: a
     // sync failure must never break the config save itself.
-    if (apiKey && this.opts.opencodeBaseUrl) {
+    if (savedProviderKeys && this.opts.opencodeBaseUrl) {
       try {
         await this.syncLiveCredential()
       } catch (err) {
@@ -1267,17 +1355,17 @@ export class AesirController {
    * The provider definition half (`opencode.json` file write) is done by
    * `syncLiveProviderConfig` / `syncToOpenCodeAuth`.
    */
-  private async syncLiveCredential(): Promise<void> {
-    if (!this.opts.opencodeBaseUrl) return
-    await this.configStore.syncToLiveCredential(undefined, {
+  private async syncLiveCredential() {
+    if (!this.opts.opencodeBaseUrl) return undefined
+    return this.configStore.syncToLiveCredential(undefined, {
       baseUrl: this.opts.opencodeBaseUrl,
       password: this.opts.opencodePassword,
     })
   }
 
   /** Provider-definition half of the live sync: file write the watched config picks up. */
-  private async syncLiveProviderConfig(): Promise<void> {
-    await this.configStore.syncToOpenCodeAuth(undefined, { configDir: this.opts.openCodeConfigDir })
+  private async syncLiveProviderConfig() {
+    return this.configStore.syncToOpenCodeAuth(undefined, { configDir: this.opts.openCodeConfigDir })
   }
 
   // -- providers -----------------------------------------------------------
@@ -1985,10 +2073,46 @@ export class AesirController {
     const baseUrl =
       str(body.base_url) ??
       str(body.baseURL) ??
-      (preset?.customBaseUrlEditable ? cfg.customBaseUrl || undefined : undefined)
-    const workers = intInRange(body.workers ?? body.workerCount, 1, 12, cfg.workerCount)
-    const maxApiCalls = intInRange(body.max_api_calls_session ?? body.maxApiCalls, 1, 100_000, Math.max(1, cfg.maxApiCalls))
-    const maxMatches = intInRange(body.max_matches_session ?? body.maxMatches, 1, 100_000, Math.max(1, cfg.maxMatches))
+      str(body.customBaseUrl) ??
+      str(body.custom_base_url) ??
+      (!preset || preset.customBaseUrlEditable ? cfg.customBaseUrl || undefined : undefined)
+    const maxWorkers = resolveAesirMaxWorkers()
+    const workers = intInRange(body.workers ?? body.workerCount, 1, maxWorkers, cfg.workerCount)
+    const parseStartCap = (rawVal: unknown, fallback: number): number => {
+      if (body.unlimited === true) return 0
+      if (rawVal === null || rawVal === 0 || rawVal === "0") return 0
+      if (rawVal === undefined) return fallback
+      return intInRange(rawVal, 0, 1_000_000, fallback)
+    }
+    const maxApiCalls = parseStartCap(body.max_api_calls_session ?? body.maxApiCalls, cfg.maxApiCalls)
+    const maxMatches = parseStartCap(body.max_matches_session ?? body.maxMatches, cfg.maxMatches)
+    const reasoningEffort =
+      body.reasoningEffort !== undefined || body.reasoning_effort !== undefined
+        ? String(body.reasoningEffort ?? body.reasoning_effort ?? "").trim().toLowerCase()
+        : undefined
+    const instanceId =
+      str(body.instanceId) ??
+      str(body.instance_id) ??
+      str(body.machineId) ??
+      str(body.machine_id) ??
+      str(body.agentIdPrefix) ??
+      str(body.agent_id_prefix) ??
+      (cfg.instanceId || undefined)
+    const continuous =
+      typeof body.continuous === "boolean" ? body.continuous : undefined
+    const parseCsvOpt = (raw: unknown): string[] | undefined => {
+      if (Array.isArray(raw)) {
+        const cleaned = raw.map((s) => String(s ?? "").trim()).filter(Boolean)
+        return cleaned.length > 0 ? cleaned : undefined
+      }
+      if (typeof raw === "string" && raw.trim()) {
+        const cleaned = raw.split(",").map((s) => s.trim()).filter(Boolean)
+        return cleaned.length > 0 ? cleaned : undefined
+      }
+      return undefined
+    }
+    const preferredBinaries = parseCsvOpt(body.preferredBinaries ?? body.preferred_binaries)
+    const preferredBands = parseCsvOpt(body.preferredBands ?? body.preferred_bands)
 
     // Setup gating (strict AND): done + toolchain verified + game verified.
     // A verified game folder alone no longer opens the gate.
@@ -2010,6 +2134,7 @@ export class AesirController {
     }
 
     // Remember caps + selection for next time (keys untouched here).
+    const aesirApiKey = str(body.aesirApiKey) ?? str(body.aesir_api_key)
     await this.configStore.save({
       providerId: resolvedId,
       model: modelId,
@@ -2018,26 +2143,49 @@ export class AesirController {
       maxApiCalls,
       maxMatches,
       ...(baseUrl ? { customBaseUrl: baseUrl } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      ...(instanceId !== undefined ? { instanceId } : {}),
+      ...(aesirApiKey ? { aesirApiKey } : {}),
     })
+    const multiKeysRaw = body.apiKeys ?? body.api_keys
+    const multiKeys = multiKeysRaw !== undefined ? normalizeApiKeyList(multiKeysRaw) : []
     const apiKey = str(body.api_key) ?? str(body.apiKey)
-    if (apiKey) await this.configStore.setApiKeyForProvider(resolvedId, apiKey)
+    if (multiKeys.length > 0) {
+      const combined = apiKey && !multiKeys.includes(apiKey) ? [apiKey, ...multiKeys] : multiKeys
+      await this.configStore.setApiKeysForProvider(resolvedId, combined)
+    } else if (apiKey) {
+      await this.configStore.setApiKeyForProvider(resolvedId, apiKey)
+    }
 
     // No pool was injected by the host: build the REAL hybrid pool for this
     // selection (coordinator keyed with the saved Aesir key + provider sync
     // into OpenCode auth where the host wired a live server). An injected
     // pool (tests) is used as-is.
+    let opencodeProviderIds: string[] | undefined
     if (!this.poolIsInjected) {
       const gameDir = this.setup.game?.folder ?? cfg.gameDir ?? undefined
       try {
         if (this.opts.syncProviderToOpenCode ?? this.opts.opencodeBaseUrl !== undefined) {
           // Bug #1: BOTH halves of the live sync, in order:
           //  (a) provider definition (baseURL/npm/model) -> watched config file
-          //  (b) active API key -> live credential store (POST /api/credential)
+          //  (b) active API key(s) -> live credential store (POST /api/credential)
           // The legacy file-only sync alone left the runtime keyless (401).
-          await this.syncLiveProviderConfig()
-          if (this.opts.opencodeBaseUrl) await this.syncLiveCredential()
+          const authSync = await this.syncLiveProviderConfig()
+          opencodeProviderIds = authSync?.opencodeProviderIds
+          if (this.opts.opencodeBaseUrl) {
+            const credSync = await this.syncLiveCredential()
+            if (credSync?.opencodeProviderIds?.length) opencodeProviderIds = credSync.opencodeProviderIds
+          }
         } else if (this.opts.openCodeConfigDir) {
-          await this.configStore.syncToOpenCodeAuth(undefined, { configDir: this.opts.openCodeConfigDir })
+          const authSync = await this.configStore.syncToOpenCodeAuth(undefined, { configDir: this.opts.openCodeConfigDir })
+          opencodeProviderIds = authSync.opencodeProviderIds
+        } else {
+          const freshCfg = await this.configStore.load()
+          const keys = providerApiKeysOf(freshCfg, resolvedId, preset?.id)
+          if (keys.length > 1) {
+            const baseOpId = preset?.opencodeProviderId ?? resolvedId
+            opencodeProviderIds = keys.map((_, i) => slotOpencodeProviderId(baseOpId, i))
+          }
         }
       } catch (err) {
         this.hub.publish({ kind: "error", message: `Provider sync to OpenCode failed: ${scrub(errorMessageOf(err))}` })
@@ -2053,6 +2201,11 @@ export class AesirController {
       providerId: resolvedId,
       modelId,
       baseUrl,
+      ...(instanceId ? { instanceId } : {}),
+      ...(continuous !== undefined ? { continuous } : {}),
+      ...(opencodeProviderIds && opencodeProviderIds.length > 0 ? { opencodeProviderIds } : {}),
+      ...(preferredBinaries ? { preferredBinaries } : {}),
+      ...(preferredBands ? { preferredBands } : {}),
     })
     this.identity = {
       provider_id: resolvedId,
@@ -2524,7 +2677,7 @@ export function createAesirRouter(controller: AesirController): Hono {
     return c.json(view)
   })
 
-  app.post("/config", async (c) => {
+  const configWriteHandler = async (c: Context) => {
     const body = await readJsonBody(c)
     // Block provider/model switches while the pool is running (409).
     const wantsSwitch =
@@ -2540,7 +2693,9 @@ export function createAesirRouter(controller: AesirController): Hono {
       if (err instanceof HttpProblem) return jsonError(c, err.status, err.code, err.message)
       return jsonError(c, 500, "config_failed", scrub(errorMessageOf(err)))
     }
-  })
+  }
+  app.post("/config", configWriteHandler)
+  app.patch("/config", configWriteHandler)
 
   app.get("/providers", async (c) => {
     const { providers, selected } = await controller.listProviders()

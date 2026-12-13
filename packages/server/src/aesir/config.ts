@@ -10,8 +10,54 @@
 import { chmod, copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
-import { buildOpenCodeProviderConfig, getAesirProvider, maskSecretHint } from "./providers";
-import type { ProviderSelection } from "./providers";
+import {
+  buildOpenCodeProviderConfig,
+  getAesirProvider,
+  maskSecretHint,
+  OPENAI_COMPATIBLE_PACKAGE,
+} from "./providers";
+import type { OpenCodeNativeProviderBlock, ProviderSelection } from "./providers";
+
+export const DEFAULT_MAX_WORKERS = 12;
+export const MIN_MAX_WORKERS = 1;
+export const MAX_MAX_WORKERS = 64;
+
+/**
+ * Resolve the active worker ceiling from `AESIR_MAX_WORKERS` (default 12 when
+ * unset or invalid, clamped to 1..64). Keeps desktop behavior identical when
+ * the env var is unset while allowing high-RAM Linux / Colab hosts to scale.
+ */
+export function resolveAesirMaxWorkers(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.AESIR_MAX_WORKERS?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return DEFAULT_MAX_WORKERS;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < MIN_MAX_WORKERS) return DEFAULT_MAX_WORKERS;
+  return Math.min(MAX_MAX_WORKERS, parsed);
+}
+
+/** OpenCode provider/integration ID for key slot `slotIndex` (0 = primary). */
+export function slotOpencodeProviderId(baseOpId: string, slotIndex: number): string {
+  return slotIndex <= 0 ? baseOpId : `${baseOpId}_k${slotIndex + 1}`;
+}
+
+/** Normalize a list of API keys (array or comma/newline-delimited string). */
+export function normalizeApiKeyList(raw: unknown): string[] {
+  const items = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+      ? raw.split(/[\r\n,]+/)
+      : [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
 
 export interface AesirConfig {
   gameDir: string;
@@ -21,7 +67,13 @@ export interface AesirConfig {
   model: string;
   modelByProvider: Record<string, string>;
   apiKeyByProvider: Record<string, string>;
+  /** Optional per-provider multi-key pool (write-only; redacted in every view). */
+  apiKeysByProvider?: Record<string, string[]>;
   customBaseUrl: string;
+  /** Optional reasoning effort override (e.g. "low" | "medium" | "high" | "max"). */
+  reasoningEffort?: string;
+  /** Optional per-instance discriminator for agent_id salting on shared hosts. */
+  instanceId?: string;
   maxApiCalls: number;
   maxMatches: number;
   workerCount: number;
@@ -43,7 +95,10 @@ export const DEFAULT_CONFIG: AesirConfig = {
   model: "",
   modelByProvider: {},
   apiKeyByProvider: {},
+  apiKeysByProvider: {},
   customBaseUrl: "",
+  reasoningEffort: "",
+  instanceId: "",
   // Single source of truth for caps defaults (F-04): pool (hybrid_pool.ts)
   // and the UI (app.js / index.html) use these same values.
   maxApiCalls: 200,
@@ -56,6 +111,7 @@ export function createDefaultConfig(): AesirConfig {
     ...DEFAULT_CONFIG,
     modelByProvider: { ...DEFAULT_CONFIG.modelByProvider },
     apiKeyByProvider: {},
+    apiKeysByProvider: {},
   };
 }
 
@@ -93,6 +149,34 @@ function stringRecord(value: unknown): Record<string, string> {
   return out;
 }
 
+function stringListRecord(value: unknown): Record<string, string[]> {
+  if (!isRecord(value)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(value)) {
+    const keys = normalizeApiKeyList(v);
+    if (keys.length > 0) out[k] = keys;
+  }
+  return out;
+}
+
+/** All saved API keys for a provider (deduplicated; primary key first). */
+export function providerApiKeysOf(config: AesirConfig, providerId: string, presetId?: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (k: string | undefined) => {
+    const trimmed = k?.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  const ids = presetId && presetId !== providerId ? [providerId, presetId] : [providerId];
+  for (const id of ids) add(config.apiKeyByProvider[id]);
+  for (const id of ids) {
+    for (const k of config.apiKeysByProvider?.[id] ?? []) add(k);
+  }
+  return out;
+}
+
 function nonNegativeInt(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
 }
@@ -100,6 +184,13 @@ function nonNegativeInt(value: unknown, fallback: number): number {
 function normalizeConfig(raw: unknown): AesirConfig {
   const base = createDefaultConfig();
   if (!isRecord(raw)) return base;
+  const maxWorkers = resolveAesirMaxWorkers();
+  const apiKeyByProvider = stringRecord(raw.apiKeyByProvider);
+  const apiKeysByProvider = stringListRecord(raw.apiKeysByProvider);
+  // Keep primary key in sync if apiKeysByProvider has keys without apiKeyByProvider.
+  for (const [k, list] of Object.entries(apiKeysByProvider)) {
+    if (!apiKeyByProvider[k] && list[0]) apiKeyByProvider[k] = list[0];
+  }
   const merged: AesirConfig = {
     gameDir: typeof raw.gameDir === "string" ? raw.gameDir : base.gameDir,
     aesirApiKey: typeof raw.aesirApiKey === "string" ? raw.aesirApiKey : base.aesirApiKey,
@@ -110,14 +201,17 @@ function normalizeConfig(raw: unknown): AesirConfig {
     providerId: typeof raw.providerId === "string" ? raw.providerId : base.providerId,
     model: typeof raw.model === "string" ? raw.model : base.model,
     modelByProvider: { ...base.modelByProvider, ...stringRecord(raw.modelByProvider) },
-    apiKeyByProvider: stringRecord(raw.apiKeyByProvider),
+    apiKeyByProvider,
+    apiKeysByProvider,
     customBaseUrl: typeof raw.customBaseUrl === "string" ? raw.customBaseUrl : base.customBaseUrl,
+    reasoningEffort: typeof raw.reasoningEffort === "string" ? raw.reasoningEffort.trim().toLowerCase() : base.reasoningEffort,
+    instanceId: typeof raw.instanceId === "string" ? raw.instanceId.trim() : base.instanceId,
     maxApiCalls: nonNegativeInt(raw.maxApiCalls, base.maxApiCalls),
     maxMatches: nonNegativeInt(raw.maxMatches, base.maxMatches),
     // Clamped (AGENT-01d): a hand-edited config cannot spawn unbounded workers.
     workerCount:
       typeof raw.workerCount === "number" && Number.isFinite(raw.workerCount) && raw.workerCount >= 1
-        ? Math.min(12, Math.floor(raw.workerCount))
+        ? Math.min(maxWorkers, Math.floor(raw.workerCount))
         : base.workerCount,
   };
   // Keep modelByProvider in sync with the active selection.
@@ -167,6 +261,8 @@ async function readJsonObject(filePath: string): Promise<Record<string, unknown>
 export interface RedactedApiKeyInfo {
   hasKey: boolean;
   hint: string | null;
+  keyCount?: number;
+  hints?: string[];
 }
 
 export interface RedactedAesirConfig {
@@ -176,12 +272,15 @@ export interface RedactedAesirConfig {
   model: string;
   modelByProvider: Record<string, string>;
   customBaseUrl: string;
+  reasoningEffort: string;
+  instanceId: string;
   maxApiCalls: number;
   maxMatches: number;
   workerCount: number;
   /** Active provider has a saved key. */
   hasKey: boolean;
   apiKeyHint: string | null;
+  activeKeyCount: number;
   hasAesirApiKey: boolean;
   aesirApiKeyHint: string | null;
   /** Per-provider redacted key state; values are NEVER raw keys. */
@@ -192,10 +291,22 @@ export interface RedactedAesirConfig {
 /** Pure redaction: NEVER returns raw API keys (only hasKey + last-4 hint). */
 export function redactConfig(config: AesirConfig): RedactedAesirConfig {
   const apiKeyByProvider: Record<string, RedactedApiKeyInfo> = {};
-  for (const [providerId, key] of Object.entries(config.apiKeyByProvider)) {
-    apiKeyByProvider[providerId] = { hasKey: true, hint: maskSecretHint(key) };
+  const allProviderIds = new Set([
+    ...Object.keys(config.apiKeyByProvider),
+    ...Object.keys(config.apiKeysByProvider ?? {}),
+  ]);
+  for (const providerId of allProviderIds) {
+    const keys = providerApiKeysOf(config, providerId);
+    if (keys.length === 0) continue;
+    const hints = keys.map((k) => maskSecretHint(k)).filter((h): h is string => h !== null);
+    apiKeyByProvider[providerId] = {
+      hasKey: true,
+      hint: hints[0] ?? null,
+      ...(keys.length > 1 ? { keyCount: keys.length, hints } : {}),
+    };
   }
-  const activeKey = config.apiKeyByProvider[config.providerId] ?? "";
+  const activeKeys = config.providerId ? providerApiKeysOf(config, config.providerId) : [];
+  const activeKey = activeKeys[0] ?? "";
   return {
     gameDir: config.gameDir,
     githubHandle: config.githubHandle,
@@ -203,11 +314,14 @@ export function redactConfig(config: AesirConfig): RedactedAesirConfig {
     model: config.model,
     modelByProvider: { ...config.modelByProvider },
     customBaseUrl: config.customBaseUrl,
+    reasoningEffort: config.reasoningEffort ?? "",
+    instanceId: config.instanceId ?? "",
     maxApiCalls: config.maxApiCalls,
     maxMatches: config.maxMatches,
     workerCount: config.workerCount,
     hasKey: activeKey !== "",
     apiKeyHint: maskSecretHint(activeKey),
+    activeKeyCount: activeKeys.length,
     hasAesirApiKey: config.aesirApiKey !== "",
     aesirApiKeyHint: maskSecretHint(config.aesirApiKey),
     apiKeyByProvider,
@@ -236,6 +350,8 @@ export interface SyncToOpenCodeAuthOptions {
 export interface SyncToOpenCodeAuthResult {
   providerId: string;
   opencodeProviderId: string;
+  /** All OpenCode provider IDs written (length > 1 when multi-key is configured). */
+  opencodeProviderIds: string[];
   model: string;
   modelRef: string;
   configDir: string;
@@ -268,10 +384,33 @@ export function resolveOpenCodeConfigDir(
 type SyncInput = Partial<AesirConfig> & {
   apiKey?: string;
   api_key?: string;
+  apiKeys?: string[] | string;
+  api_keys?: string[] | string;
   provider_id?: string;
   model_id?: string;
   customBaseURL?: string;
+  reasoning_effort?: string;
 };
+
+function resolveSyncApiKeys(
+  input: SyncInput,
+  config: AesirConfig,
+  providerId: string,
+  presetId?: string,
+): string[] {
+  const explicitList =
+    input.apiKeys !== undefined || input.api_keys !== undefined
+      ? normalizeApiKeyList(input.apiKeys ?? input.api_keys)
+      : [];
+  const explicitSingle = (input.apiKey ?? input.api_key)?.trim();
+  if (explicitList.length > 0) {
+    return explicitSingle && !explicitList.includes(explicitSingle)
+      ? [explicitSingle, ...explicitList]
+      : explicitList;
+  }
+  if (explicitSingle) return [explicitSingle];
+  return providerApiKeysOf(config, providerId, presetId);
+}
 
 /**
  * Write/update OpenCode's config (`opencode.json`: provider block + default
@@ -300,23 +439,45 @@ export async function syncToOpenCodeAuth(
   const customBaseUrl =
     input.customBaseUrl ??
     input.customBaseURL ??
-    (preset?.customBaseUrlEditable ? config.customBaseUrl : undefined);
+    (!preset || preset.customBaseUrlEditable ? config.customBaseUrl : undefined);
   // Never fall back to config.aesirApiKey (the coordinator ak_ key is NOT an AI provider key).
-  const apiKey =
-    input.apiKey ??
-    input.api_key ??
-    config.apiKeyByProvider[providerId] ??
-    (preset ? config.apiKeyByProvider[preset.id] : undefined) ??
-    undefined;
+  const apiKeys = resolveSyncApiKeys(input, config, providerId, preset?.id);
+  const apiKey = apiKeys[0];
+  const explicitReasoning = input.reasoningEffort ?? input.reasoning_effort ?? (config.reasoningEffort || undefined);
 
   const selection: ProviderSelection = {
     providerId,
     model,
     ...(customBaseUrl ? { customBaseUrl } : {}),
     ...(apiKey ? { apiKey } : {}),
+    ...(explicitReasoning ? { reasoningEffort: explicitReasoning } : {}),
   };
   const providerConfig = buildOpenCodeProviderConfig(selection);
   const opId = providerConfig.opencodeProviderId;
+  const baseBlock = providerConfig.providers[opId]!;
+  const slotCount = Math.max(1, apiKeys.length);
+  const opencodeProviderIds: string[] = [];
+  const nextProviderBlocks: Record<string, OpenCodeNativeProviderBlock> = {};
+  for (let i = 0; i < slotCount; i++) {
+    const slotOpId = slotOpencodeProviderId(opId, i);
+    opencodeProviderIds.push(slotOpId);
+    if (i === 0) {
+      nextProviderBlocks[slotOpId] = baseBlock;
+    } else {
+      nextProviderBlocks[slotOpId] = {
+        ...baseBlock,
+        ...(baseBlock.canonical
+          ? { canonical: baseBlock.canonical }
+          : preset && preset.id !== "custom"
+            ? { canonical: opId }
+            : {}),
+        settings: {
+          ...baseBlock.settings,
+          ...(baseBlock.package === OPENAI_COMPATIBLE_PACKAGE ? { provider: slotOpId } : {}),
+        },
+      };
+    }
+  }
 
   const configDir = options.configDir
     ? path.resolve(options.configDir)
@@ -341,7 +502,7 @@ export async function syncToOpenCodeAuth(
   const nextConfig: Record<string, unknown> = {
     ...rest,
     ...(Object.keys(legacyProviders).length > 0 ? { provider: legacyProviders } : {}),
-    providers: { ...existingProviders, [opId]: providerConfig.providers[opId] },
+    providers: { ...existingProviders, ...nextProviderBlocks },
     model: providerConfig.opencodeConfig.model,
   };
   await atomicWriteJson(configPath, nextConfig);
@@ -353,11 +514,15 @@ export async function syncToOpenCodeAuth(
   // legacy fallback/compat shim; the live credential sync happens in
   // `syncCredentialToOpenCode` and is wired by the controller.
   let wroteAuth = false;
-  if (apiKey) {
+  if (apiKeys.length > 0) {
     const existingAuth = (await readJsonObject(authPath)) ?? {};
+    const authPatch: Record<string, { type: "api"; key: string }> = {};
+    for (let i = 0; i < apiKeys.length; i++) {
+      authPatch[slotOpencodeProviderId(opId, i)] = { type: "api", key: apiKeys[i]! };
+    }
     await atomicWriteJson(authPath, {
       ...existingAuth,
-      [opId]: { type: "api", key: apiKey },
+      ...authPatch,
     });
     wroteAuth = true;
   } else {
@@ -374,6 +539,7 @@ export async function syncToOpenCodeAuth(
   return {
     providerId: providerConfig.providerId,
     opencodeProviderId: opId,
+    opencodeProviderIds,
     model: providerConfig.model,
     modelRef: providerConfig.modelRef,
     configDir: path.dirname(configPath),
@@ -416,6 +582,8 @@ export interface SyncToLiveCredentialOptions {
 export interface SyncToLiveCredentialResult {
   providerId: string;
   opencodeProviderId: string;
+  /** All OpenCode integration/provider IDs synced (length > 1 for multi-key). */
+  opencodeProviderIds: string[];
   model: string;
   integrationID: string;
   /** "existing" = identical active credential already present; "created" = new. */
@@ -424,7 +592,7 @@ export interface SyncToLiveCredentialResult {
 }
 
 /**
- * Push the selected provider's API key into the live OpenCode credential
+ * Push the selected provider's API key(s) into the live OpenCode credential
  * store. The provider definition itself (baseURL/npm/model) is written to
  * the watched global config file by `syncToOpenCodeAuth` and picked up by
  * core's config watcher (~100 ms debounce) — `PATCH /api/experimental/config`
@@ -441,7 +609,7 @@ export async function syncToLiveCredential(
     headers.Authorization = `Basic ${Buffer.from(`opencode:${options.password}`, "utf8").toString("base64")}`;
   }
 
-  // Resolve preset + key exactly like syncToOpenCodeAuth does.
+  // Resolve preset + key(s) exactly like syncToOpenCodeAuth does.
   const config = normalizeConfig(input);
   const providerId = input.providerId ?? input.provider_id ?? config.providerId;
   if (!providerId) {
@@ -455,27 +623,25 @@ export async function syncToLiveCredential(
     rememberedModel ??
     (input.modelByProvider ? (config.modelByProvider[providerId] ?? preset?.defaultModel ?? config.model) : (preset?.defaultModel ?? config.model));
   // Never fall back to config.aesirApiKey (coordinator ak_ key must never go to an AI provider).
-  const apiKey =
-    input.apiKey ??
-    input.api_key ??
-    config.apiKeyByProvider[providerId] ??
-    (preset ? config.apiKeyByProvider[preset.id] : undefined) ??
-    undefined;
+  const apiKeys = resolveSyncApiKeys(input, config, providerId, preset?.id);
+  const apiKey = apiKeys[0];
   if (!apiKey) {
     throw new Error(`No API key saved for provider "${providerId}" — save a key before starting workers.`);
   }
   const customBaseUrl =
     input.customBaseUrl ??
     input.customBaseURL ??
-    (preset?.customBaseUrlEditable ? config.customBaseUrl : undefined);
+    (!preset || preset.customBaseUrlEditable ? config.customBaseUrl : undefined);
+  const explicitReasoning = input.reasoningEffort ?? input.reasoning_effort ?? (config.reasoningEffort || undefined);
   const selection: ProviderSelection = {
     providerId,
     model,
     ...(customBaseUrl ? { customBaseUrl } : {}),
     ...(apiKey ? { apiKey } : {}),
+    ...(explicitReasoning ? { reasoningEffort: explicitReasoning } : {}),
   };
   const providerConfig = buildOpenCodeProviderConfig(selection);
-  const integrationID = providerConfig.opencodeProviderId;
+  const baseIntegrationID = providerConfig.opencodeProviderId;
 
   const readJson = async (res: Response): Promise<unknown> => {
     const text = typeof res.text === "function" ? await res.text().catch(() => "") : "";
@@ -490,40 +656,46 @@ export async function syncToLiveCredential(
     ? AbortSignal.any([options.signal, AbortSignal.timeout(15_000)])
     : AbortSignal.timeout(15_000);
 
-  // 1. Is the identical ACTIVE key already synced?
+  // 1. Fetch current credential list once; check/create each key slot.
   const listRes = await fetchImpl(`${baseUrl}/api/credential`, {
     method: "GET",
     headers,
     signal: credSignal,
   });
-  if (listRes.ok || (listRes.status >= 200 && listRes.status < 300)) {
-    const parsed = asRecord(await readJson(listRes));
-    const entries = Array.isArray(parsed.data) ? (parsed.data as Array<Record<string, unknown>>) : [];
+  if (!(listRes.ok || (listRes.status >= 200 && listRes.status < 300))) {
+    throw new Error(`Live credential list failed (HTTP ${listRes.status})`);
+  }
+  const parsed = asRecord(await readJson(listRes));
+  const entries = Array.isArray(parsed.data) ? (parsed.data as Array<Record<string, unknown>>) : [];
+
+  const opencodeProviderIds: string[] = [];
+  let primaryAction: "existing" | "created" | "activated" = "created";
+  let primaryCredentialID: string | undefined;
+
+  for (let i = 0; i < apiKeys.length; i++) {
+    const slotKey = apiKeys[i]!;
+    const integrationID = slotOpencodeProviderId(baseIntegrationID, i);
+    opencodeProviderIds.push(integrationID);
     const sameIntegration = entries.filter((e) => e.integrationID === integrationID);
     const identicalActive = sameIntegration.find(
       (e) =>
         e.active === true &&
         isRecord(e.value) &&
         e.value.type === "key" &&
-        (e.value as Record<string, unknown>).key === apiKey,
+        (e.value as Record<string, unknown>).key === slotKey,
     );
     if (identicalActive) {
-      return {
-        providerId: providerConfig.providerId,
-        opencodeProviderId: integrationID,
-        model: providerConfig.model,
-        integrationID,
-        action: "existing",
-        credentialID: typeof identicalActive.id === "string" ? identicalActive.id : undefined,
-      };
+      if (i === 0) {
+        primaryAction = "existing";
+        primaryCredentialID = typeof identicalActive.id === "string" ? identicalActive.id : undefined;
+      }
+      continue;
     }
-    // Identical key exists but is INACTIVE: re-activate it instead of
-    // creating a duplicate row.
     const identicalInactive = sameIntegration.find(
       (e) =>
         isRecord(e.value) &&
         e.value.type === "key" &&
-        (e.value as Record<string, unknown>).key === apiKey,
+        (e.value as Record<string, unknown>).key === slotKey,
     );
     if (identicalInactive && typeof identicalInactive.id === "string" && identicalInactive.id) {
       const act = await fetchImpl(
@@ -531,47 +703,46 @@ export async function syncToLiveCredential(
         { method: "POST", headers, signal: options.signal },
       ).catch(() => undefined);
       if (act && (act.ok || (act.status >= 200 && act.status < 300))) {
-        return {
-          providerId: providerConfig.providerId,
-          opencodeProviderId: integrationID,
-          model: providerConfig.model,
-          integrationID,
-          action: "activated",
-          credentialID: identicalInactive.id,
-        };
+        if (i === 0) {
+          primaryAction = "activated";
+          primaryCredentialID = identicalInactive.id;
+        }
+        continue;
       }
     }
-  } else {
-    throw new Error(`Live credential list failed (HTTP ${listRes.status})`);
+
+    const createRes = await fetchImpl(`${baseUrl}/api/credential`, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        integrationID,
+        value: { type: "key", key: slotKey },
+        label: i === 0 ? "aesir" : `aesir-k${i + 1}`,
+      }),
+      signal: credSignal,
+    });
+    if (!(createRes.ok || (createRes.status >= 200 && createRes.status < 300))) {
+      const detail = asRecord(await readJson(createRes));
+      throw new Error(
+        `Live credential sync failed (HTTP ${createRes.status}${typeof detail.message === "string" ? `: ${detail.message}` : ""})`,
+      );
+    }
+    const created = (await readJson(createRes)) as Record<string, unknown>;
+    const data = asRecord(created.data);
+    if (i === 0) {
+      primaryAction = "created";
+      primaryCredentialID = typeof data.id === "string" ? data.id : undefined;
+    }
   }
 
-  // 2. Create + activate. A plain create auto-activates (activate defaults
-  // to true and deactivates every other credential for the integration).
-  const createRes = await fetchImpl(`${baseUrl}/api/credential`, {
-    method: "POST",
-    headers: { ...headers, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      integrationID,
-      value: { type: "key", key: apiKey },
-      label: "aesir",
-    }),
-    signal: credSignal,
-  });
-  if (!(createRes.ok || (createRes.status >= 200 && createRes.status < 300))) {
-    const detail = asRecord(await readJson(createRes));
-    throw new Error(
-      `Live credential sync failed (HTTP ${createRes.status}${typeof detail.message === "string" ? `: ${detail.message}` : ""})`,
-    );
-  }
-  const created = (await readJson(createRes)) as Record<string, unknown>;
-  const data = asRecord(created.data);
   return {
     providerId: providerConfig.providerId,
-    opencodeProviderId: integrationID,
+    opencodeProviderId: baseIntegrationID,
+    opencodeProviderIds,
     model: providerConfig.model,
-    integrationID,
-    action: "created",
-    credentialID: typeof data.id === "string" ? data.id : undefined,
+    integrationID: baseIntegrationID,
+    action: primaryAction,
+    credentialID: primaryCredentialID,
   };
 }
 
@@ -638,11 +809,24 @@ export class AesirConfigStore {
       }
       return out;
     };
+    const mergeListRecord = (
+      base: Record<string, string[]> | undefined,
+      patchRec?: Record<string, string[]>,
+    ) => {
+      const out: Record<string, string[]> = { ...(base ?? {}) };
+      for (const [k, v] of Object.entries(patchRec ?? {})) {
+        const cleaned = normalizeApiKeyList(v);
+        if (cleaned.length > 0) out[k] = cleaned;
+        else delete out[k];
+      }
+      return out;
+    };
     const next = normalizeConfig({
       ...current,
       ...patch,
       modelByProvider: mergeRecord(current.modelByProvider, patch.modelByProvider),
       apiKeyByProvider: mergeRecord(current.apiKeyByProvider, patch.apiKeyByProvider),
+      apiKeysByProvider: mergeListRecord(current.apiKeysByProvider, patch.apiKeysByProvider),
     });
     await atomicWriteJson(this.filePath, next);
     this.cached = next;
@@ -657,7 +841,20 @@ export class AesirConfigStore {
   async setApiKeyForProvider(providerId: string, apiKey: string): Promise<AesirConfig> {
     // Pass the value (or "" to clear) through save()'s record merge so the
     // deletion actually lands; other providers' keys are untouched.
-    return this.save({ apiKeyByProvider: { [providerId]: apiKey } });
+    const trimmed = apiKey.trim();
+    return this.save({
+      apiKeyByProvider: { [providerId]: trimmed },
+      apiKeysByProvider: { [providerId]: trimmed ? [trimmed] : [] },
+    });
+  }
+
+  /** Remember (or clear, with []) multiple API keys for one provider (round-robin/failover). */
+  async setApiKeysForProvider(providerId: string, apiKeys: string[] | string): Promise<AesirConfig> {
+    const cleaned = normalizeApiKeyList(apiKeys);
+    return this.save({
+      apiKeyByProvider: { [providerId]: cleaned[0] ?? "" },
+      apiKeysByProvider: { [providerId]: cleaned },
+    });
   }
 
   /** Remember the chosen model for exactly one provider. */

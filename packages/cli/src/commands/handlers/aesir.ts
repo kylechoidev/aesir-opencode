@@ -115,6 +115,7 @@ export default Runtime.handler(
             version: OPENCODE_VERSION,
             dataDir: launch.dataDir,
             uiDir: launch.uiDir,
+            openCodeConfigDir: process.env.OPENCODE_CONFIG_DIR?.trim() || undefined,
             // Start Helping runs the real hybrid pool by default: process.ts
             // fills opencodeBaseUrl (this server's bound address) + the
             // OpenCode config dir, and the router builds the pool with
@@ -143,13 +144,23 @@ export default Runtime.handler(
             if (!openBrowser(openUrl)) console.error("aesir: could not open the system browser")
           }
         })
-        // Shutdown latch (POST /aesir/shutdown), stdin EOF (launcher lease),
+        // Shutdown latch (POST /aesir/shutdown), stdin EOF (launcher lease when
+        // AESIR_LAUNCHER=1 and not disabled by AESIR_NO_STDIN_EXIT/AESIR_HEADLESS),
         // or fiber interruption (SIGINT/SIGTERM via runMain) — whichever first.
+        // Headless Linux/Colab callers often spawn with stdin=/dev/null; do not
+        // exit immediately on EOF unless the launcher lease is explicitly active.
         // PROC-02: stdin EOF and interruption must ALSO run claim giveup
         // (via the router's shutdown path) before the scope closes; racing
         // straight to scope-close would exit mid-giveup. The POST path
         // already ran controller.shutdown(), which is idempotent.
-        return yield* Effect.raceFirst(bound.shutdown, waitForStdinClose()).pipe(
+        const watchStdin =
+          truthy(process.env.AESIR_LAUNCHER) &&
+          !truthy(process.env.AESIR_NO_STDIN_EXIT) &&
+          !truthy(process.env.AESIR_HEADLESS)
+        const lifecycleWait = watchStdin
+          ? Effect.raceFirst(bound.shutdown, waitForStdinClose())
+          : bound.shutdown
+        return yield* lifecycleWait.pipe(
           Effect.tap(() =>
             // Effect 4.1 has no timeoutTo: timeoutOrElse with a void fallback.
             Effect.promise(async () => {

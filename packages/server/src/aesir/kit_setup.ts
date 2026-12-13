@@ -426,7 +426,7 @@ interface RunCommandOptions {
  * `GH_*`, `LLM_*`, `AESIR_*` credentials) is dropped even under an allowlisted
  * name, and `opts.env` extras go through the same rejection in runCommand.
  */
-const KIT_ENV_ALLOWLIST = [
+export const KIT_ENV_ALLOWLIST = [
   "PATH",
   "Pathext",
   "SystemRoot",
@@ -441,6 +441,29 @@ const KIT_ENV_ALLOWLIST = [
   "LC_ALL",
   "TZ",
   "COMSPEC",
+  // Linux / Wine / Colab runtime paths (strictly non-secret).
+  "WINEPREFIX",
+  "WINEARCH",
+  "WINEDEBUG",
+  "WINEDLLOVERRIDES",
+  "WINEESYNC",
+  "WINEFSYNC",
+  "WINELOADER",
+  "WINESERVER",
+  "AESIR_WINE_POOL_DIR",
+  "AESIR_WINE_SLOTS",
+  "AESIR_WINE_SLOT",
+  "AESIR_WINE_RUN",
+  "WINE",
+  "AESIR_VC8_DIR",
+  "AESIR_DXSDK_DIR",
+  "AESIR_TOOLS_DIR",
+  "XDG_RUNTIME_DIR",
+  "XDG_CACHE_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "DISPLAY",
+  "LD_LIBRARY_PATH",
 ] as const
 
 function isSecretEnvName(name: string): boolean {
@@ -457,7 +480,7 @@ function isSecretEnvName(name: string): boolean {
   )
 }
 
-function scrubbedKitEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+export function scrubbedKitEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const out: Record<string, string> = {}
   for (const name of KIT_ENV_ALLOWLIST) {
     const value = source[name]

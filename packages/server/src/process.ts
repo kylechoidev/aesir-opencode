@@ -105,7 +105,11 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
             const host = a._tag === "InetAddressV6" ? `[${a.address}]` : a.address
             return `http://${host}:${a.port}`
           })(),
-        openCodeConfigDir: options.aesir.openCodeConfigDir ?? Global.Path.config,
+        openCodeConfigDir:
+          options.aesir.openCodeConfigDir ??
+          options.config?.directory ??
+          process.env.OPENCODE_CONFIG_DIR?.trim() ??
+          Global.Path.config,
       })(base)
     : base
   // Request fibers may continue inbound trace context, but must not inherit the server startup parent.

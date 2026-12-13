@@ -82,6 +82,23 @@ export interface DeriveAgentIdOptions {
   workerIndex: number
   /** Injectable for tests; defaults to `os.hostname()`. */
   hostName?: string
+  /**
+   * Optional per-instance discriminator so multiple `opencode aesir` processes
+   * on the same host (even with the same provider/model) derive non-colliding
+   * `agent_id`s and disjoint stale-claim machine prefixes.
+   * Defaults to `process.env.AESIR_INSTANCE_ID`; pass `null` or `""` to omit.
+   */
+  instanceId?: string | null
+}
+
+function resolveInstanceId(explicit: string | null | undefined): string | undefined {
+  if (explicit === null || explicit === "") return undefined
+  if (typeof explicit === "string") {
+    const trimmed = explicit.trim()
+    return trimmed || undefined
+  }
+  const fromEnv = process.env.AESIR_INSTANCE_ID?.trim()
+  return fromEnv || undefined
 }
 
 function deriveIdentity(opts: DeriveAgentIdOptions): AgentIdentity {
@@ -97,8 +114,29 @@ function deriveIdentity(opts: DeriveAgentIdOptions): AgentIdentity {
   const suffix = `-w${w}`
 
   // Host budget: keep <= 16 chars, then shrink further so the total is <= 32.
-  let host = sanitizeHostSlug(opts.hostName ?? hostname()).slice(0, 16).replace(/[-._]+$/, "") || "host"
-  const maxHostLength = 32 - tag.length - 1 /* '-' */ - suffix.length
+  const maxHostLength = Math.min(16, 32 - tag.length - 1 /* '-' */ - suffix.length)
+  const rawHost = opts.hostName ?? hostname()
+  const baseHost = sanitizeHostSlug(rawHost)
+  const instanceId = resolveInstanceId(opts.instanceId)
+  let host: string
+  if (instanceId) {
+    const instSlug = sanitizeHostSlug(instanceId)
+    if (instSlug.length + 2 <= maxHostLength) {
+      const hostBudget = maxHostLength - 1 - instSlug.length
+      const hostPart = baseHost.slice(0, hostBudget).replace(/[-._]+$/, "") || "h"
+      host = `${hostPart}-${instSlug}`
+    } else {
+      const instHash = createHash("sha256")
+        .update(`${rawHost}\0${instanceId}`, "utf8")
+        .digest("hex")
+        .slice(0, 4)
+      const prefixBudget = Math.max(1, maxHostLength - 1 - instHash.length)
+      const prefix = instSlug.slice(0, prefixBudget).replace(/[-._]+$/, "") || "i"
+      host = `${prefix}-${instHash}`
+    }
+  } else {
+    host = baseHost.slice(0, maxHostLength).replace(/[-._]+$/, "") || "host"
+  }
   if (host.length > maxHostLength) {
     host = host.slice(0, Math.max(1, maxHostLength)).replace(/[-._]+$/, "") || "host"
     // Trailing trim can only shorten; if trimming emptied the slug (slug was
@@ -139,8 +177,9 @@ export function deriveModelAgentId(
   modelId: string,
   hostName?: string,
   workerIndex = 1,
+  instanceId?: string | null,
 ): { agentId: string; baseId: string; claimModel: string; normalizedModel: string } {
-  const identity = deriveIdentity({ providerId, modelId, workerIndex, hostName })
+  const identity = deriveIdentity({ providerId, modelId, workerIndex, hostName, instanceId })
   return {
     agentId: identity.agentId,
     baseId: identity.baseId,
