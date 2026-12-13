@@ -298,4 +298,14 @@ describe("live server wiring (process.ts -> router -> controller -> real OpenCod
     expect(startBody.error.message.toLowerCase()).toContain("setup")
     expect(seen.length).toBe(0)
   }).pipe(Effect.provide(NodeFileSystem.layer)))
+
+  test("createConfiguredHttpServer disables requestTimeout (0) while keeping 60s headersTimeout", () => {
+    const httpServer = ServerProcess.createConfiguredHttpServer()
+    try {
+      expect(httpServer.requestTimeout).toBe(0)
+      expect(httpServer.headersTimeout).toBe(60_000)
+    } finally {
+      httpServer.close()
+    }
+  })
 })

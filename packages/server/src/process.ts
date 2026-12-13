@@ -228,11 +228,23 @@ function listen(options: { readonly hostname: string; readonly port: Option.Opti
   return next(4096)
 }
 
+export function createConfiguredHttpServer() {
+  const server = createServer()
+  // Long-lived SSE streams (`GET /api/event`, `GET /aesir/events`) and
+  // blocking session waits (`POST /api/experimental/session/:id/wait`) stay
+  // open well past Node/Bun's default 5-minute `requestTimeout` (300_000 ms).
+  // Disable the whole-request timeout while keeping `headersTimeout` bounded
+  // so slowloris header stalls still time out cleanly.
+  server.requestTimeout = 0
+  server.headersTimeout = 60_000
+  return server
+}
+
 function bind(hostname: string, port: number) {
   return Effect.gen(function* () {
     const parentScope = yield* Scope.Scope
     const serverScope = yield* Scope.fork(parentScope)
-    const server = createServer()
+    const server = createConfiguredHttpServer()
     return yield* Effect.gen(function* () {
       const http = yield* NodeHttpServer.make(() => server, { port, host: hostname })
       yield* Effect.addFinalizer(() => Effect.sync(() => server.closeAllConnections()))

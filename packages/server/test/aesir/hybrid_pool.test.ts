@@ -832,4 +832,406 @@ describe("OpenCodeSessionDriver (mock fetch)", () => {
     expect(requests.some((r) => r.url.includes("/prompt"))).toBe(true)
     expect(requests.some((r) => r.url.includes("/wait"))).toBe(true)
   })
+
+  test("dropped/rejected /wait (ECONNRESET + 408) retries instead of exiting early and completes when session submits", async () => {
+    const requests: Array<{ method: string; url: string }> = []
+    let waitCalls = 0
+    let sseController: ReadableStreamDefaultController<Uint8Array> | null = null
+    const enc = new TextEncoder()
+
+    const fetchImpl = (async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? "GET"
+      const u = String(url)
+      requests.push({ method, url: u })
+      if (u.includes("/api/event")) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            sseController = controller
+            controller.enqueue(
+              enc.encode(`data: ${JSON.stringify({ id: "e1", type: "server.connected", created: 1, data: { stream: "s1" } })}\n\n`),
+            )
+          },
+        })
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } })
+      }
+      if (u.includes("/api/experimental/mcp/")) return Response.json({ ok: true })
+      if (u.includes("/api/mcp")) return Response.json({ data: [{ name: "nwn2", status: { status: "connected" } }] })
+      if (u.includes("/api/model")) return Response.json({ data: [{ providerID: "meta_ember", id: "muse-ember-1.1" }] })
+      if (u.endsWith("/api/session")) return Response.json({ data: { id: "ses_resilient" } })
+      if (u.includes("/prompt")) return Response.json({ data: { queued: true } })
+      if (u.includes("/wait")) {
+        waitCalls++
+        if (waitCalls === 1) {
+          const err = new Error("socket hang up") as Error & { code?: string }
+          err.code = "ECONNRESET"
+          throw err
+        }
+        if (waitCalls === 2) {
+          return Response.json({ error: "request timeout" }, { status: 408 })
+        }
+        // 3rd /wait: emit nwn2_submit + session.execution.succeeded on SSE, then return 200.
+        sseController?.enqueue(
+          enc.encode(
+            `data: ${JSON.stringify({ id: "e2", type: "session.tool.input.started", created: 2, data: { sessionID: "ses_resilient", assistantMessageID: "msg_1", id: "call_sub", name: "nwn2_submit" } })}\n\n`,
+          ),
+        )
+        sseController?.enqueue(
+          enc.encode(
+            `data: ${JSON.stringify({ id: "e3", type: "session.tool.called", created: 3, data: { sessionID: "ses_resilient", assistantMessageID: "msg_1", id: "call_sub", input: {}, executed: false } })}\n\n`,
+          ),
+        )
+        sseController?.enqueue(
+          enc.encode(
+            `data: ${JSON.stringify({ id: "e4", type: "session.tool.success", created: 4, data: { sessionID: "ses_resilient", assistantMessageID: "msg_1", id: "call_sub", content: [{ type: "text", text: '{"ok":true}' }], executed: true } })}\n\n`,
+          ),
+        )
+        sseController?.enqueue(
+          enc.encode(
+            `data: ${JSON.stringify({ id: "e5", type: "session.execution.succeeded", created: 5, data: { sessionID: "ses_resilient" } })}\n\n`,
+          ),
+        )
+        sseController?.close()
+        return Response.json({ data: {} })
+      }
+      if (u.includes("/interrupt")) return Response.json({ ok: true })
+      if (u.includes("/message")) return Response.json({ data: [{ text: "MATCH-BYTES submitted" }] })
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const driver = new OpenCodeSessionDriver({
+      baseUrl: "http://127.0.0.1:40999",
+      password: "testpw",
+      fetchImpl,
+      pollIntervalMs: 5,
+      waitRetryDelayMs: 10,
+    })
+    const result = await driver.run({
+      workerIndex: 0,
+      workerNumber: 1,
+      worker: 0,
+      agentId: "testbox-99-abcd1234-w1",
+      agent_id: "testbox-99-abcd1234-w1",
+      title: "aesir:nwn2main.exe:0x00010000",
+      providerId: "meta_ember",
+      providerID: "meta_ember",
+      opencodeProviderId: "meta_ember",
+      model: "muse-ember-1.1",
+      modelId: "muse-ember-1.1",
+      modelID: "muse-ember-1.1",
+      normalizedModel: "muse-ember-1.1",
+      claimModel: "meta_ember:muse-ember-1.1",
+      binary: "nwn2main.exe",
+      unit: "0x00010000",
+      workspace: "/tmp/aesir-drv-resilient",
+      cwd: "/tmp/aesir-drv-resilient/work",
+      packDir: "/tmp/aesir-drv-resilient/packs",
+      pack_dir: "/tmp/aesir-drv-resilient/packs",
+      workDir: "/tmp/aesir-drv-resilient/work",
+      outputDir: "/tmp/aesir-drv-resilient/work",
+      work_dir: "/tmp/aesir-drv-resilient/work",
+      sourcePath: "/tmp/aesir-drv-resilient/work/x.cpp",
+      source_path: "/tmp/aesir-drv-resilient/work/x.cpp",
+      prompt: "solve the unit",
+      permissions: [{ action: "shell", resource: "*", effect: "deny" }],
+      permission: [{ action: "shell", resource: "*", effect: "deny" }],
+      mcp: {
+        serverName: "nwn2",
+        name: "nwn2",
+        type: "remote",
+        url: "https://nwn2.dnd35tools.top/mcp",
+        headers: { Authorization: "Bearer ak_secret_9999" },
+        oauth: false,
+        protocol: "auto",
+      },
+      mcpServer: {
+        serverName: "nwn2",
+        name: "nwn2",
+        type: "remote",
+        url: "https://nwn2.dnd35tools.top/mcp",
+        headers: { Authorization: "Bearer ak_secret_9999" },
+        oauth: false,
+        protocol: "auto",
+      },
+      mcpServers: ["nwn2"],
+      packFiles: [],
+      signal: new AbortController().signal,
+    })
+
+    expect(waitCalls).toBe(3)
+    expect(result.outcome).toBe("completed")
+    expect(result.submitted).toBe(true)
+    expect(result.matched).toBe(true)
+    // Session terminated cleanly with confirmed 2xx /wait + SSE terminal event:
+    // never interrupt a cleanly completed session.
+    expect(requests.some((r) => r.url.includes("/interrupt"))).toBe(false)
+  })
+
+  test("exiting without confirmed terminal SSE or 2xx /wait (e.g. 404) triggers /interrupt zombie guard", async () => {
+    const requests: Array<{ method: string; url: string }> = []
+    const fetchImpl = (async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? "GET"
+      const u = String(url)
+      requests.push({ method, url: u })
+      if (u.includes("/api/event")) {
+        // SSE stream opens and closes without delivering any terminal event.
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const enc = new TextEncoder()
+            controller.enqueue(
+              enc.encode(`data: ${JSON.stringify({ id: "e1", type: "server.connected", created: 1, data: {} })}\n\n`),
+            )
+            controller.close()
+          },
+        })
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } })
+      }
+      if (u.includes("/api/experimental/mcp/")) return Response.json({ ok: true })
+      if (u.includes("/api/mcp")) return Response.json({ data: [{ name: "nwn2", status: { status: "connected" } }] })
+      if (u.includes("/api/model")) return Response.json({ data: [{ providerID: "meta_ember", id: "muse-ember-1.1" }] })
+      if (u.endsWith("/api/session")) return Response.json({ data: { id: "ses_gone" } })
+      if (u.includes("/prompt")) return Response.json({ data: { queued: true } })
+      if (u.includes("/wait")) return Response.json({ error: "not_found" }, { status: 404 })
+      if (u.includes("/interrupt")) return Response.json({ ok: true })
+      if (u.includes("/message")) return Response.json({ data: [] })
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const driver = new OpenCodeSessionDriver({
+      baseUrl: "http://127.0.0.1:40999",
+      password: "testpw",
+      fetchImpl,
+      pollIntervalMs: 5,
+      waitRetryDelayMs: 5,
+    })
+    const result = await driver.run({
+      workerIndex: 0,
+      workerNumber: 1,
+      worker: 0,
+      agentId: "testbox-99-abcd1234-w1",
+      agent_id: "testbox-99-abcd1234-w1",
+      title: "aesir:nwn2main.exe:0x00010000",
+      providerId: "meta_ember",
+      providerID: "meta_ember",
+      opencodeProviderId: "meta_ember",
+      model: "muse-ember-1.1",
+      modelId: "muse-ember-1.1",
+      modelID: "muse-ember-1.1",
+      normalizedModel: "muse-ember-1.1",
+      claimModel: "meta_ember:muse-ember-1.1",
+      binary: "nwn2main.exe",
+      unit: "0x00010000",
+      workspace: "/tmp/aesir-drv-zombie",
+      cwd: "/tmp/aesir-drv-zombie/work",
+      packDir: "/tmp/aesir-drv-zombie/packs",
+      pack_dir: "/tmp/aesir-drv-zombie/packs",
+      workDir: "/tmp/aesir-drv-zombie/work",
+      outputDir: "/tmp/aesir-drv-zombie/work",
+      work_dir: "/tmp/aesir-drv-zombie/work",
+      sourcePath: "/tmp/aesir-drv-zombie/work/x.cpp",
+      source_path: "/tmp/aesir-drv-zombie/work/x.cpp",
+      prompt: "solve the unit",
+      permissions: [{ action: "shell", resource: "*", effect: "deny" }],
+      permission: [{ action: "shell", resource: "*", effect: "deny" }],
+      mcp: {
+        serverName: "nwn2",
+        name: "nwn2",
+        type: "remote",
+        url: "https://nwn2.dnd35tools.top/mcp",
+        headers: { Authorization: "Bearer ak_secret_9999" },
+        oauth: false,
+        protocol: "auto",
+      },
+      mcpServer: {
+        serverName: "nwn2",
+        name: "nwn2",
+        type: "remote",
+        url: "https://nwn2.dnd35tools.top/mcp",
+        headers: { Authorization: "Bearer ak_secret_9999" },
+        oauth: false,
+        protocol: "auto",
+      },
+      mcpServers: ["nwn2"],
+      packFiles: [],
+      signal: new AbortController().signal,
+    })
+
+    expect(result.outcome).toBe("failed")
+    expect(result.submitted).toBe(false)
+    // Unconfirmed terminal exit MUST invoke /interrupt before returning.
+    expect(requests.some((r) => r.method === "POST" && r.url.includes("/api/session/ses_gone/interrupt"))).toBe(true)
+  })
+})
+
+describe("AesirHybridPool anti-churn provider failure guards", () => {
+  function manyUnits(count: number): Record<string, unknown>[] {
+    return Array.from({ length: count }, (_, i) => ({
+      unit: `0x${(0x10000 + i * 0x100).toString(16).padStart(8, "0")}`,
+      binary: "nwn2main.exe",
+      fn_name: `FUN_${i}`,
+      size: 128,
+      failed_attempts: 0,
+      state: "open",
+      toolchain_id: "vc8_sp1",
+    }))
+  }
+
+  for (const status of [404, 400] as const) {
+    test(`HTTP ${status} model/request failure stops the pool immediately via pool.fatal (1 claim max)`, async () => {
+      const coord = makeCoord()
+      coord.state.units = manyUnits(10)
+      const events: Array<{ kind?: string; fatal?: boolean; message?: string }> = []
+      let runs = 0
+      const driver: SessionDriver = {
+        async run(): Promise<SessionRunResult> {
+          runs++
+          return {
+            sessionId: `ses_bad_${runs}`,
+            outcome: "failed",
+            attempts: 0,
+            apiCalls: 1,
+            error: {
+              type: "provider.api",
+              status,
+              message:
+                status === 404
+                  ? "models/gemini-3.8-flash is not found (key sk-secret12345678901234567890)"
+                  : "invalid_model: unsupported model parameter",
+            },
+          }
+        },
+      }
+      const { pool } = await makePool({
+        coord,
+        driver,
+        providerId: "gemini",
+        model: "gemini-3.8-flash",
+        events,
+      })
+      await pool.start()
+      await waitFor(() => pool.fatal !== null && coord.calls.giveup.length >= 1, "fatal config/model stop")
+      // Give the worker loop a beat to confirm it does NOT claim a 2nd unit.
+      await new Promise((r) => setTimeout(r, 40))
+      await pool.stop()
+
+      expect(runs).toBe(1)
+      expect(coord.calls.claim.length).toBe(1)
+      expect(coord.calls.giveup.length).toBe(1)
+      expect(pool.fatal).toContain(`HTTP ${status}`)
+      expect(pool.fatal).not.toContain("sk-secret12345678901234567890")
+      expect(events.some((e) => e.kind === "error" && e.fatal === true)).toBe(true)
+    })
+  }
+
+  test("HTTP 429 rate limit backs off exponentially instead of spinning and resets streak on recovery", async () => {
+    const coord = makeCoord()
+    coord.state.units = manyUnits(10)
+    const events: Array<{ kind?: string; message?: string }> = []
+    const claimTimes: number[] = []
+    let runs = 0
+    const driver: SessionDriver = {
+      async run(): Promise<SessionRunResult> {
+        claimTimes.push(Date.now())
+        runs++
+        if (runs === 1 || runs === 2) {
+          return {
+            sessionId: `ses_rl_${runs}`,
+            outcome: "failed",
+            attempts: 0,
+            apiCalls: 1,
+            error: { status: 429, message: "RESOURCE_EXHAUSTED: quota exceeded" },
+          }
+        }
+        if (runs === 3) {
+          // Normal recovery session (makes tool progress) -> resets streak!
+          return {
+            sessionId: "ses_ok_3",
+            outcome: "completed",
+            attempts: 2,
+            apiCalls: 1,
+          }
+        }
+        if (runs === 4) {
+          // Another 429 after recovery should use base backoff (60ms), NOT 4x (240ms).
+          return {
+            sessionId: "ses_rl_4",
+            outcome: "failed",
+            attempts: 0,
+            apiCalls: 1,
+            error: { status: 429, message: "Too Many Requests" },
+          }
+        }
+        return {
+          sessionId: `ses_done_${runs}`,
+          outcome: "submitted",
+          matched: true,
+          submitted: true,
+          attempts: 1,
+          apiCalls: 1,
+        }
+      },
+    }
+    const { pool } = await makePool({
+      coord,
+      driver,
+      events,
+      maxMatches: 1,
+      extra: {
+        rateLimitBackoffMs: 60,
+        rateLimitBackoffMaxMs: 500,
+      },
+    })
+    await pool.start()
+    await waitFor(() => runs >= 5 && pool.getState().matches >= 1, "rate-limit backoff + recovery", 5000)
+    await pool.stop()
+
+    expect(pool.fatal).toBeNull()
+    expect(runs).toBe(5)
+    // Gap after 1st 429 >= ~60ms; gap after 2nd consecutive 429 >= ~120ms (2x).
+    const gap1 = claimTimes[1]! - claimTimes[0]!
+    const gap2 = claimTimes[2]! - claimTimes[1]!
+    const gap4 = claimTimes[4]! - claimTimes[3]!
+    expect(gap1).toBeGreaterThanOrEqual(45)
+    expect(gap2).toBeGreaterThanOrEqual(100)
+    // After recovery on run 3, run 4's backoff was reset back to base (~60ms, well below 4x=240ms).
+    expect(gap4).toBeGreaterThanOrEqual(45)
+    expect(gap4).toBeLessThan(200)
+    expect(
+      events.some((e) => e.kind === "info" && /rate-limit|quota/i.test(String(e.message ?? ""))),
+    ).toBe(true)
+  })
+
+  test("3 consecutive instant failed sessions (HTTP 500) stop the pool via pool.fatal instead of spinning", async () => {
+    const coord = makeCoord()
+    coord.state.units = manyUnits(10)
+    const events: Array<{ kind?: string; fatal?: boolean; message?: string }> = []
+    let runs = 0
+    const driver: SessionDriver = {
+      async run(): Promise<SessionRunResult> {
+        runs++
+        return {
+          sessionId: `ses_500_${runs}`,
+          outcome: "failed",
+          attempts: 0,
+          apiCalls: 1,
+          error: { status: 500, message: "Upstream provider 500 internal error" },
+        }
+      },
+    }
+    const { pool } = await makePool({
+      coord,
+      driver,
+      events,
+    })
+    await pool.start()
+    await waitFor(() => pool.fatal !== null && coord.calls.giveup.length >= 3, "3 instant failures fatal stop")
+    await new Promise((r) => setTimeout(r, 40))
+    await pool.stop()
+
+    expect(runs).toBe(3)
+    expect(coord.calls.claim.length).toBe(3)
+    expect(coord.calls.giveup.length).toBe(3)
+    expect(pool.fatal).toMatch(/3 consecutive instant/i)
+    expect(pool.fatal).toContain("HTTP 500")
+    expect(events.some((e) => e.kind === "error" && e.fatal === true)).toBe(true)
+  })
 })

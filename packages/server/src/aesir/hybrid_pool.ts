@@ -1343,6 +1343,12 @@ export function normalizeSessionResult(
   // silently giving up unit after unit.
   const structuredError = (() => {
     const e = rec.error
+    if (typeof e === "string" && e.trim()) {
+      return { message: e.trim() } as SessionStructuredError
+    }
+    if (e instanceof Error && e.message) {
+      return { message: e.message } as SessionStructuredError
+    }
     if (e && typeof e === "object" && !Array.isArray(e)) {
       const srec = e as SessionStructuredError
       if (typeof srec.type === "string" || typeof srec.message === "string" || typeof srec.status === "number") {
@@ -1545,6 +1551,8 @@ export interface OpenCodeSessionDriverOptions {
   mcpToken?: string
   mcpConnectedTimeoutMs?: number
   pollIntervalMs?: number
+  /** Delay before re-issuing POST /wait after a transient drop or non-2xx (default 1000 ms). */
+  waitRetryDelayMs?: number
   /** Driver-level activity hook (merged with the per-request one). */
   onActivity?: SessionActivityCallback
   /** Driver-level `[QUIP]` hook (merged with the per-request one). */
@@ -1591,6 +1599,7 @@ export class OpenCodeSessionDriver implements SessionDriver {
   private readonly defaultAesirApiKey: string | undefined
   private readonly mcpConnectedTimeoutMs: number
   private readonly pollIntervalMs: number
+  private readonly waitRetryDelayMs: number
   private readonly driverOnActivity: SessionActivityCallback | undefined
   private readonly driverOnQuip: SessionQuipCallback | undefined
   private readonly running = new Map<string, RunningOpenCodeSession>()
@@ -1616,6 +1625,12 @@ export class OpenCodeSessionDriver implements SessionDriver {
     this.defaultAesirApiKey = options.aesirApiKey ?? options.apiKey ?? options.mcpToken
     this.mcpConnectedTimeoutMs = options.mcpConnectedTimeoutMs ?? 30_000
     this.pollIntervalMs = options.pollIntervalMs ?? 250
+    this.waitRetryDelayMs =
+      typeof options.waitRetryDelayMs === "number" &&
+      Number.isFinite(options.waitRetryDelayMs) &&
+      options.waitRetryDelayMs >= 0
+        ? options.waitRetryDelayMs
+        : 1_000
     this.driverOnActivity =
       typeof options.onActivity === "function" ? options.onActivity : undefined
     this.driverOnQuip = typeof options.onQuip === "function" ? options.onQuip : undefined
@@ -1826,11 +1841,15 @@ export class OpenCodeSessionDriver implements SessionDriver {
     req.onSessionCreated?.(sessionId)
     req.onEvent?.({ kind: "info", sessionId, message: `session ${sessionId} created` })
 
-    let waitController: AbortController | null = null
+    const waitLoopAbort = new AbortController()
+    let currentWaitController: AbortController | null = null
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
     const runningEntry: RunningOpenCodeSession = {
       sessionId,
-      abortWait: () => waitController?.abort(),
+      abortWait: () => {
+        waitLoopAbort.abort()
+        currentWaitController?.abort()
+      },
       interrupt: async () => {
         await this.requestJson("POST", `/api/session/${encodeURIComponent(sessionId)}/interrupt`, {}, undefined).catch(
           () => undefined,
@@ -1878,6 +1897,7 @@ export class OpenCodeSessionDriver implements SessionDriver {
     let mcpSubmitted = false
 
     let terminalOutcome: string | null = null
+    let serverTerminalConfirmed = false
     let resolveTerminal: () => void = () => undefined
     const terminalPromise = new Promise<void>((r) => {
       resolveTerminal = r
@@ -2060,23 +2080,56 @@ export class OpenCodeSessionDriver implements SessionDriver {
     // FIRST turn (401 invalid_api_key etc.) surfaces as outcome "failed"
     // with {type,status,message} instead of a silent "crashed"/giveup.
     let structuredError: SessionStructuredError | undefined
-    const captureError = (candidate: unknown): void => {
-      if (structuredError) return
-      const rec = asRecord(candidate)
-      const errRec = rec.error && typeof rec.error === "object" ? asRecord(rec.error) : rec
+    const captureErrorObject = (candidate: unknown): void => {
+      if (structuredError || !candidate) return
+      if (typeof candidate === "string") {
+        if (candidate.trim()) structuredError = { message: candidate.trim() }
+        return
+      }
+      if (typeof candidate !== "object" || Array.isArray(candidate)) return
+      const errRec = asRecord(candidate)
       const type = typeof errRec.type === "string" ? errRec.type : undefined
       const message = typeof errRec.message === "string" ? errRec.message : undefined
-      const status = typeof errRec.status === "number" ? errRec.status : undefined
+      const status =
+        typeof errRec.status === "number"
+          ? errRec.status
+          : typeof errRec.statusCode === "number"
+            ? errRec.statusCode
+            : undefined
       if (type === undefined && message === undefined && status === undefined) return
       const body =
         errRec.response && typeof errRec.response === "object" && !Array.isArray(errRec.response)
           ? (errRec.response as Record<string, unknown>).body
+          : undefined
+      const retryAfterMs =
+        typeof errRec.retryAfterMs === "number" && Number.isFinite(errRec.retryAfterMs) && errRec.retryAfterMs > 0
+          ? errRec.retryAfterMs
           : undefined
       structuredError = {
         ...(type !== undefined ? { type } : {}),
         ...(message !== undefined ? { message } : {}),
         ...(status !== undefined ? { status } : {}),
         ...(typeof body === "string" ? { response: { body } } : {}),
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      }
+    }
+    // Only extract explicit `.error` / `.info.error` unless `allowBare` is true
+    // (on explicit failure events like `session.execution.failed`). Otherwise a
+    // healthy assistant message `{ type: "assistant", text: "..." }` would be
+    // misclassified as `{ type: "assistant" }` error.
+    const captureError = (candidate: unknown, allowBare = false): void => {
+      if (structuredError || !candidate || typeof candidate !== "object" || Array.isArray(candidate)) return
+      const rec = asRecord(candidate)
+      if (rec.error !== undefined) {
+        captureErrorObject(rec.error)
+        return
+      }
+      if (rec.info && typeof rec.info === "object" && asRecord(rec.info).error !== undefined) {
+        captureErrorObject(asRecord(rec.info).error)
+        return
+      }
+      if (allowBare) {
+        captureErrorObject(rec)
       }
     }
 
@@ -2377,18 +2430,20 @@ export class OpenCodeSessionDriver implements SessionDriver {
               type === "message.updated" ||
               type === "session.error"
             ) {
-              captureError(data)
-              captureError(asRecord(data.info))
-              captureError(asRecord(data.error))
+              const isExplicitErrorEvent = type === "session.execution.failed" || type === "session.error"
+              captureError(data, isExplicitErrorEvent)
             }
             if (!budgetTrip) {
               if (type === "session.execution.succeeded") {
+                serverTerminalConfirmed = true
                 terminalOutcome = "completed"
                 resolveTerminal()
               } else if (type === "session.execution.failed") {
+                serverTerminalConfirmed = true
                 terminalOutcome = "failed"
                 resolveTerminal()
               } else if (type === "session.execution.interrupted") {
+                serverTerminalConfirmed = true
                 terminalOutcome = signal.aborted ? "aborted" : "interrupted"
                 resolveTerminal()
               }
@@ -2418,27 +2473,60 @@ export class OpenCodeSessionDriver implements SessionDriver {
         throw new Error(`session prompt failed (${prompted.status})`)
       }
 
-      waitController = new AbortController()
-      const waitPromise = this.requestJson(
-        "POST",
-        `/api/experimental/session/${encodeURIComponent(sessionId)}/wait`,
-        {},
-        waitController.signal,
-      )
-        .then(() => {
-          if (!terminalOutcome) terminalOutcome = signal.aborted ? "aborted" : "completed"
-          resolveTerminal()
-        })
-        .catch(() => {
-          if (signal.aborted) {
-            terminalOutcome = "aborted"
-            resolveTerminal()
+      // Resilient /wait loop: a dropped socket or transient non-2xx (e.g. 408,
+      // 502, 503, 504) must NEVER resolve the session early and strand a live
+      // OpenCode session behind a given-up claim. Only a 2xx /wait response,
+      // a confirmed terminal SSE event, a 404 (session gone), budget trip, or
+      // explicit abort may resolve `terminalPromise`.
+      const waitLoopPromise = (async () => {
+        for (let attempt = 0; !signal.aborted && !waitLoopAbort.signal.aborted && !budgetTrip; attempt++) {
+          if (attempt > 0 && terminalOutcome) break
+          currentWaitController = new AbortController()
+          const onLoopAbort = () => currentWaitController?.abort()
+          waitLoopAbort.signal.addEventListener("abort", onLoopAbort, { once: true })
+          try {
+            const res = await this.requestJson(
+              "POST",
+              `/api/experimental/session/${encodeURIComponent(sessionId)}/wait`,
+              {},
+              currentWaitController.signal,
+            )
+            if (res.ok) {
+              serverTerminalConfirmed = true
+              if (!terminalOutcome) terminalOutcome = signal.aborted ? "aborted" : "completed"
+              resolveTerminal()
+              break
+            }
+            if (res.status === 404) {
+              if (!terminalOutcome) terminalOutcome = "failed"
+              resolveTerminal()
+              break
+            }
+          } catch {
+            if (signal.aborted) {
+              if (!terminalOutcome) terminalOutcome = "aborted"
+              resolveTerminal()
+              break
+            }
+          } finally {
+            waitLoopAbort.signal.removeEventListener("abort", onLoopAbort)
           }
-        })
+          if (signal.aborted || waitLoopAbort.signal.aborted || budgetTrip || terminalOutcome) break
+          if (this.waitRetryDelayMs > 0) {
+            await sleepAbortable(this.waitRetryDelayMs, waitLoopAbort.signal)
+          } else {
+            await new Promise<void>((r) => setTimeout(r, 0))
+          }
+        }
+      })()
+      void waitLoopPromise
 
-      await Promise.race([terminalPromise, waitPromise])
-      // §3.6 On abort or budget trip, interrupt explicitly before reading disk.
-      if (signal.aborted || budgetTrip) {
+      await terminalPromise
+      runningEntry.abortWait()
+      // §3.6 Zombie-session guard: on abort, budget trip, or any exit without
+      // confirmed terminal SSE / 2xx /wait, interrupt explicitly before
+      // returning so no zombie OpenCode session can ever outlive its claim.
+      if (signal.aborted || budgetTrip || !serverTerminalConfirmed) {
         await Promise.race([runningEntry.interrupt().catch(() => undefined), sleepAbortable(5_000)])
         if (signal.aborted && !budgetTrip && (!terminalOutcome || terminalOutcome === "completed")) {
           terminalOutcome = "aborted"
@@ -2451,7 +2539,7 @@ export class OpenCodeSessionDriver implements SessionDriver {
       signal.removeEventListener("abort", onSseAbort)
       signal.removeEventListener("abort", onAbort)
       try {
-        waitController?.abort()
+        runningEntry.abortWait()
       } catch {
         /* ignore */
       }
@@ -2488,9 +2576,8 @@ export class OpenCodeSessionDriver implements SessionDriver {
         text = (first.parts as AnyRecord[]).map((p) => String(p.text ?? "")).join("\n")
       }
       // Bug #2: the final assistant message may carry the error instead of
-      // text (info.error / top-level error on the payload).
-      captureError(first)
-      if (first.error && typeof first.error === "object") captureError(first.error as AnyRecord)
+      // text (`first.error` or `first.info.error`). Never treat `first.type === "assistant"` as an error.
+      captureError(first, false)
       if (structuredError && (!terminalOutcome || terminalOutcome === "completed")) {
         terminalOutcome = "failed"
       }
@@ -2631,6 +2718,12 @@ export interface AesirHybridPoolOptions {
   pollDelayMs?: number
   /** Delay before re-checking bands when none matched (default 10s, anti-spin). */
   noOpenBandBackoffMs?: number
+  /** Base delay before retrying after a provider 429 / rate-limit failure (default 15s, exponential up to 120s). */
+  rateLimitBackoffMs?: number
+  /** Maximum delay cap for provider rate-limit exponential backoff (default 120s). */
+  rateLimitBackoffMaxMs?: number
+  /** Consecutive instant provider/session failures before stopping the pool (default 3). */
+  maxConsecutiveInstantFailures?: number
   /** TTL for a locally exhausted slot cooldown (default 2 min). */
   slotCooldownMs?: number
   idlePollMs?: number
@@ -2653,6 +2746,18 @@ export interface AesirHybridPoolOptions {
 
 /** Default check-back delay when no open band matches (anti-spin). */
 export const NO_OPEN_BAND_BACKOFF_MS = 10_000
+
+/** Default base backoff when the LLM provider returns 429 / quota / rate-limit. */
+export const DEFAULT_RATE_LIMIT_BACKOFF_MS = 15_000
+
+/** Default upper cap for exponential provider rate-limit backoff (2 minutes). */
+export const DEFAULT_RATE_LIMIT_BACKOFF_MAX_MS = 120_000
+
+/** Consecutive instant provider/session failures before triggering fatal pool stop. */
+export const DEFAULT_MAX_CONSECUTIVE_INSTANT_FAILURES = 3
+
+/** Session duration threshold (ms) below which a failure is classified as instant. */
+export const INSTANT_FAILURE_WINDOW_MS = 10_000
 
 /** Default TTL for a locally exhausted slot cooldown (2 minutes). */
 export const SLOT_COOLDOWN_MS = 120_000
@@ -2694,6 +2799,9 @@ export class AesirHybridPool {
   private readonly giveupTimeoutMs: number
   private readonly pollDelayMs: number
   private readonly noOpenBandBackoffMs: number
+  private readonly rateLimitBackoffMs: number
+  private readonly rateLimitBackoffMaxMs: number
+  private readonly maxConsecutiveInstantFailures: number
   private readonly slotCooldownMs: number
   private readonly heartbeatMs: number
   private readonly startStaggerMs: number
@@ -2738,6 +2846,10 @@ export class AesirHybridPool {
   private kitRefreshPromise: Promise<void> | null = null
   private kitRefreshTried = new Set<string>()
   private kitGeneration = 0
+  // -- Provider failure & rate-limit guards (anti-churn) --
+  private rateLimitStreak = 0
+  private rateLimitUntil = 0
+  private consecutiveInstantFailures = 0
 
   constructor(options: AesirHybridPoolOptions = {}) {
     this.opts = options
@@ -2824,6 +2936,18 @@ export class AesirHybridPool {
     this.giveupTimeoutMs = pickNumber(flat, "giveupTimeoutMs") ?? DEFAULT_GIVEUP_TIMEOUT_MS
     this.pollDelayMs = pickNumber(flat, "pollDelayMs", "idlePollMs") ?? 1000
     this.noOpenBandBackoffMs = pickNumber(flat, "noOpenBandBackoffMs") ?? NO_OPEN_BAND_BACKOFF_MS
+    this.rateLimitBackoffMs =
+      pickNumber(flat, "rateLimitBackoffMs", "rate_limit_backoff_ms") ?? DEFAULT_RATE_LIMIT_BACKOFF_MS
+    this.rateLimitBackoffMaxMs =
+      pickNumber(flat, "rateLimitBackoffMaxMs", "rate_limit_backoff_max_ms") ??
+      Math.max(this.rateLimitBackoffMs * 8, this.rateLimitBackoffMs)
+    this.maxConsecutiveInstantFailures = Math.max(
+      1,
+      Math.trunc(
+        pickNumber(flat, "maxConsecutiveInstantFailures", "max_consecutive_instant_failures") ??
+          DEFAULT_MAX_CONSECUTIVE_INSTANT_FAILURES,
+      ),
+    )
     this.slotCooldownMs =
       pickNumber(flat, "slotCooldownMs", "slot_cooldown_ms") ??
       pickNumber(cfg as AnyRecord, "slotCooldownMs", "slot_cooldown_ms") ??
@@ -3138,6 +3262,9 @@ export class AesirHybridPool {
     this.stopPromise = null
     this.fatalReported = false
     this.fatalError = null
+    this.rateLimitStreak = 0
+    this.rateLimitUntil = 0
+    this.consecutiveInstantFailures = 0
     this.abortController = new AbortController()
     const signal = this.abortController.signal
 
@@ -3972,6 +4099,15 @@ export class AesirHybridPool {
       while (!signal.aborted && !this.capsHit()) {
         if (this.kitRefreshPromise) await this.kitRefreshPromise
         if (signal.aborted) break
+        const rateLimitWaitMs = this.rateLimitUntil - Date.now()
+        if (rateLimitWaitMs > 0) {
+          slot.state = "idle"
+          slot.phase = "idle"
+          const waitSec = Math.max(1, Math.ceil(rateLimitWaitMs / 1000))
+          slot.current_action = `Provider rate-limited — waiting ${waitSec}s before resuming…`
+          await sleepAbortable(rateLimitWaitMs, signal)
+          if (signal.aborted) break
+        }
         if (myKitGen !== this.kitGeneration) {
           if (!(await attest())) break
         }
@@ -4541,6 +4677,7 @@ export class AesirHybridPool {
     this.activeSessions.set(workerIndex, { controller: unitController, handle })
 
     let observedAttempts = 0
+    let observedToolCalls = 0
     let observedAssists = 0
     let observedSubmitted = false
     // -- Rich live telemetry: every SSE/tool/check event updates the slot,
@@ -4673,6 +4810,8 @@ export class AesirHybridPool {
       // P0-2: only a *successful* MCP submit counts as submitted.
       const isSubmit = ev.submitted === true
       const isAssist = /assist|draft|save_draft/.test(kind) || /save_draft|assist/i.test(name)
+      const isToolCallEvent = isCheck || isSubmit || isAssist || /tool|bash|shell/.test(kind)
+      if (isToolCallEvent) observedToolCalls++
       const pct =
         typeof ev.bestPct === "number"
           ? ev.bestPct
@@ -4864,6 +5003,7 @@ export class AesirHybridPool {
     let rawResult: SessionRunResult | string | void
     let driverError: unknown
     let crashed = false
+    const sessionStartedAt = Date.now()
     try {
       if (typeof runFn !== "function") throw new Error("SessionDriver has no run() method")
       rawResult = await runFn.call(this.sessionDriver, req)
@@ -4877,6 +5017,7 @@ export class AesirHybridPool {
       signal.removeEventListener?.("abort", onPoolAbort)
       this.activeSessions.delete(workerIndex)
     }
+    const sessionDurationMs = Date.now() - sessionStartedAt
 
     const isTimeout = timedOut || (unitController.signal.aborted && !signal.aborted)
     const fallbackResult = crashed
@@ -4914,6 +5055,9 @@ export class AesirHybridPool {
     slot.state = matched ? "submitting" : "releasing"
 
     if (matched) {
+      this.rateLimitStreak = 0
+      this.rateLimitUntil = 0
+      this.consecutiveInstantFailures = 0
       this.matches++
       this.bytes += result.bytes > 0 ? result.bytes : unitSize
       if (result.matchPct !== undefined && slot.current) slot.current.best_pct = result.matchPct
@@ -5049,28 +5193,113 @@ export class AesirHybridPool {
               : result.reason && /^[a-z0-9_]+$/i.test(result.reason)
                 ? result.reason
                 : "unit_not_submitted"
-      // Bug #2: fatal auth/billing failure — stop the WHOLE pool on the first
-      // rejection instead of giveup-looping unit after unit.
-      const authError = result.error
-      const authStatus = authError?.status
-      const authType = authError?.type ?? ""
-      const authMessage = authError?.message ?? ""
-      const authBody = typeof authError?.response?.body === "string" ? authError.response.body : ""
+      // Bug #2 + anti-churn guards: classify provider/session failures so the
+      // pool never spins through hundreds of 0-1s claims on auth, model/config,
+      // rate-limit, or repeated instant outages.
+      const providerError = result.error
+      const providerStatus = providerError?.status
+      const providerType = providerError?.type ?? ""
+      const providerMessage = providerError?.message ?? ""
+      const providerBody = typeof providerError?.response?.body === "string" ? providerError.response.body : ""
+      const driverErrorMessage =
+        driverError instanceof Error ? driverError.message : driverError !== undefined ? String(driverError) : ""
+      const errorBlob = `${providerType} ${providerMessage} ${providerBody} ${driverErrorMessage}`
+      const hasExplicitFailure = result.outcome === "failed" || Boolean(providerError) || crashed
+      const madeToolProgress =
+        observedToolCalls > 0 || observedAttempts > 0 || (result.checkRuns ?? 0) > 0 || result.attempts > 0
+
       const isAuthFailure =
         result.outcome === "failed" &&
-        (authType === "provider.auth" ||
-          authStatus === 401 ||
-          authStatus === 402 ||
-          authStatus === 403 ||
-          /invalid_api_key|Unauthorized|authentication_error/i.test(`${authMessage} ${authBody}`))
+        (providerType === "provider.auth" ||
+          providerStatus === 401 ||
+          providerStatus === 402 ||
+          providerStatus === 403 ||
+          /invalid_api_key|Unauthorized|authentication_error/i.test(`${providerMessage} ${providerBody}`))
+
+      const isRateLimitFailure =
+        !isAuthFailure &&
+        !signal.aborted &&
+        (hasExplicitFailure || !madeToolProgress) &&
+        (providerStatus === 429 ||
+          /rate.?limit|resource_exhausted|quota|too many requests/i.test(errorBlob))
+
+      const isConfigOrModelFailure =
+        !isAuthFailure &&
+        !isRateLimitFailure &&
+        result.outcome === "failed" &&
+        (providerStatus === 400 ||
+          providerStatus === 404 ||
+          /model_not_found|not_found|does not exist|invalid.?model/i.test(
+            `${providerType} ${providerMessage} ${providerBody}`,
+          ))
+
+      const isInstantFailure =
+        !isAuthFailure &&
+        !isRateLimitFailure &&
+        !isConfigOrModelFailure &&
+        !signal.aborted &&
+        !isTimeout &&
+        hasExplicitFailure &&
+        (!madeToolProgress || sessionDurationMs < INSTANT_FAILURE_WINDOW_MS)
+
       if (isAuthFailure && !matched) {
         const fatalMsg =
-          authStatus === 402
+          providerStatus === 402
             ? "Provider reported insufficient credits / billing required (HTTP 402) — check your provider account balance."
-            : authStatus === 403
+            : providerStatus === 403
               ? "Provider denied access (HTTP 403 Forbidden) — check your key permissions and model access."
               : "Provider rejected your API key (401 Unauthorized) — check your key and provider selection."
         this.triggerPoolFatal(fatalMsg)
+      } else if (isRateLimitFailure && !matched) {
+        const streakIndex = this.rateLimitStreak
+        this.rateLimitStreak++
+        const expDelay = Math.min(
+          this.rateLimitBackoffMaxMs,
+          Math.max(0, this.rateLimitBackoffMs) * Math.pow(2, Math.min(streakIndex, 10)),
+        )
+        const retryAfterMs =
+          typeof providerError?.retryAfterMs === "number" &&
+          Number.isFinite(providerError.retryAfterMs) &&
+          providerError.retryAfterMs > 0
+            ? providerError.retryAfterMs
+            : 0
+        const backoffMs =
+          retryAfterMs > 0
+            ? Math.min(this.rateLimitBackoffMaxMs, Math.max(expDelay, retryAfterMs))
+            : expDelay
+        const until = Date.now() + backoffMs
+        if (until > this.rateLimitUntil) this.rateLimitUntil = until
+        const waitLabel = backoffMs >= 1000 ? `${Math.round(backoffMs / 1000)}s` : `${Math.round(backoffMs)}ms`
+        const detail = scrubSecrets(providerMessage || providerBody || driverErrorMessage || "HTTP 429").slice(0, 180)
+        this.emitInfo(
+          `Provider rate-limited / quota reached (${detail}) — pausing ${waitLabel} before claiming another function.`,
+          workerIndex,
+        )
+      } else if (isConfigOrModelFailure && !matched) {
+        const statusTag = providerStatus === 400 || providerStatus === 404 ? `HTTP ${providerStatus}` : "HTTP 400/404"
+        const detail = scrubSecrets(providerMessage || providerBody || providerType || "request rejected").slice(0, 200)
+        this.triggerPoolFatal(
+          `Provider rejected model "${this.model}" / request (${statusTag}: ${detail}) — pick another model or re-test your provider key.`,
+        )
+      } else if (isInstantFailure && !matched) {
+        this.consecutiveInstantFailures++
+        if (this.consecutiveInstantFailures >= this.maxConsecutiveInstantFailures) {
+          const statusTag = providerStatus !== undefined ? ` (HTTP ${providerStatus})` : ""
+          const detail = scrubSecrets(
+            providerMessage || providerBody || driverErrorMessage || providerType || `session ${result.outcome}`,
+          ).slice(0, 200)
+          this.triggerPoolFatal(
+            `Stopped after ${this.consecutiveInstantFailures} consecutive instant provider/session failures${statusTag}: ${detail}`,
+          )
+        }
+      } else {
+        if (madeToolProgress) {
+          this.rateLimitStreak = 0
+          this.rateLimitUntil = 0
+        }
+        if (!signal.aborted && !isTimeout) {
+          this.consecutiveInstantFailures = 0
+        }
       }
       if (assistsDelta > 0) {
         this.emit({
