@@ -12,7 +12,7 @@
 
 import { createHash, randomBytes } from "node:crypto"
 import { createReadStream } from "node:fs"
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 
@@ -56,6 +56,34 @@ async function exists(p: string) {
     return true
   } catch {
     return false
+  }
+}
+
+async function assertNoSymlinks(dir: string): Promise<void> {
+  const symlinks: string[] = []
+  async function walk(cur: string): Promise<void> {
+    const st = await lstat(cur)
+    if (st.isSymbolicLink()) {
+      symlinks.push(cur)
+      return
+    }
+    if (!st.isDirectory()) return
+    const entries = await readdir(cur, { withFileTypes: true })
+    for (const ent of entries) {
+      const child = path.join(cur, ent.name)
+      const cst = await lstat(child)
+      if (cst.isSymbolicLink()) {
+        symlinks.push(child)
+      } else if (cst.isDirectory()) {
+        await walk(child)
+      }
+    }
+  }
+  await walk(dir)
+  if (symlinks.length > 0) {
+    fail(
+      `NO-SYMLINKS invariant violated in ${dir}: found ${symlinks.length} symlink(s): ${symlinks.slice(0, 10).join(", ")}`,
+    )
   }
 }
 
@@ -318,11 +346,12 @@ async function main() {
   }
 
   if (makeTar) {
+    await assertNoSymlinks(stageDir)
     await mkdir(distDir, { recursive: true })
     await rm(tarPath, { force: true })
     const parent = path.dirname(stageDir)
     const base = path.basename(stageDir)
-    const tar = Bun.spawnSync(["tar", "-czf", tarPath, "-C", parent, base])
+    const tar = Bun.spawnSync(["tar", "--dereference", "-czf", tarPath, "-C", parent, base])
     if (tar.exitCode !== 0) fail(`tar failed with exit code ${tar.exitCode}`)
     const tarSha = await sha256File(tarPath)
     const tarSize = (await stat(tarPath)).size
@@ -331,6 +360,8 @@ async function main() {
     log(`sha256 : ${shaPath}`)
   }
 
+  await assertNoSymlinks(stageDir)
+  log(`verify: zero symlinks in ${stageDir}`)
   log(`done: ${stageDir}`)
 }
 
