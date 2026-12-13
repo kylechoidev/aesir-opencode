@@ -13,6 +13,7 @@
  * and the exact model-scoped `agent_id`; this module only embeds them.
  */
 
+import path from "node:path"
 import type { Permission } from "@opencode/schema/permission"
 import { renderCoordinatorNotes } from "./client_policy"
 
@@ -57,8 +58,18 @@ function isWindowsPrefix(py: string): boolean {
   return /^"?(?:[A-Za-z]:[\\/]|\\\\)/.test(py)
 }
 
-function toSlashes(path: string): string {
-  return path.replaceAll("\\", "/")
+function toSlashes(p: string): string {
+  return p.replaceAll("\\", "/")
+}
+
+function normalizeWorkspaceDir(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim()
+  if (!trimmed) return undefined
+  const slashed = toSlashes(trimmed)
+  if (/^[A-Za-z]:\//.test(slashed) || slashed.startsWith("//")) {
+    return path.win32.normalize(trimmed)
+  }
+  return path.resolve(trimmed)
 }
 
 function dirnameSlash(path: string): string {
@@ -268,6 +279,8 @@ export function buildUnitSolvePrompt(params: UnitSolvePromptParams): string {
 export interface AesirSessionPermissionsOptions {
   /** Aesir workspace root; unit paths under it become relative resources. */
   workspaceDir?: string
+  /** Optional unit pack directory (allows read-only access if staged outside workspaceDir). */
+  packDir?: string
   /** Unit scratch directory edits are confined to (preferred scoping). */
   unitDir?: string
   /** Alias for `unitDir`. */
@@ -298,20 +311,33 @@ export interface AesirSessionPermissionsOptions {
 export function buildAesirSessionPermissions(
   opts: AesirSessionPermissionsOptions = {},
 ): Permission.Ruleset {
-  const workspaceDir = opts.workspaceDir?.trim() || undefined
+  const workspaceDir = normalizeWorkspaceDir(opts.workspaceDir)
   const unitDirRaw =
     opts.unitDir?.trim() ||
     opts.scratchDir?.trim() ||
-    (opts.sourcePath ? dirnameSlash(opts.sourcePath) : undefined) ||
-    workspaceDir
+    (opts.sourcePath ? dirnameSlash(opts.sourcePath) : undefined)
   if (!unitDirRaw) {
     throw new Error(
-      "buildAesirSessionPermissions requires unitDir, scratchDir, sourcePath, or workspaceDir to scope edit access",
+      "buildAesirSessionPermissions requires unitDir, scratchDir, or sourcePath to scope edit access",
     )
   }
   const unitResource = resourceForPath(unitDirRaw, workspaceDir)
   const workspaceResource = workspaceDir ? resourceForPath(workspaceDir).replace(/\/+$/, "") : undefined
   const sourceResource = opts.sourcePath ? resourceForPath(opts.sourcePath, workspaceDir) : undefined
+  const packDirRaw = typeof opts.packDir === "string" ? opts.packDir.trim() : ""
+  const wsNorm = workspaceDir ? toSlashes(workspaceDir).replace(/\/+$/, "") : undefined
+  let externalPackResource: string | undefined
+  if (packDirRaw) {
+    const packNorm = toSlashes(packDirRaw).replace(/\/+$/, "")
+    const hasTraversal = packNorm.split("/").some((seg) => seg === "..")
+    const insideWorkspace =
+      wsNorm !== undefined &&
+      (packNorm.toLowerCase() === wsNorm.toLowerCase() ||
+        packNorm.toLowerCase().startsWith(`${wsNorm.toLowerCase()}/`))
+    if (!hasTraversal && packNorm && isAbsoluteSlash(packNorm) && !insideWorkspace) {
+      externalPackResource = packNorm
+    }
+  }
   const py = pythonPrefix(opts.python)
   const checkScript = toSlashes((opts.checkScript ?? "scripts/nwn2check.py").trim())
   const lintScript = toSlashes((opts.lintScript ?? "scripts/nwn2lint.py").trim())
@@ -332,20 +358,29 @@ export function buildAesirSessionPermissions(
     add(action, "/*", "deny")
     add(action, "?:/*", "deny")
     if (workspaceResource) add(action, `${workspaceResource}/*`, "allow")
+    if (externalPackResource) add(action, `${externalPackResource}/*`, "allow")
     add(action, "*..*", "deny")
   }
 
   // Edits confined to the unit's scratch directory (and the exact source
   // file). Baseline deny first, scoped allows next, traversal deny LAST so
-  // `<unitDir>/../../x` can never slip through a prefix allow.
+  // `<unitDir>/../../x` can never slip through a prefix allow. Never emit a
+  // wildcard `*` edit allow (e.g. if unitDir equals workspaceDir).
   const unitPatterns = new Set<string>()
-  if (isAbsoluteSlash(unitDirRaw)) unitPatterns.add(`${toSlashes(unitDirRaw).replace(/\/+$/, "")}/*`)
-  unitPatterns.add(unitResource === "." || unitResource === "" ? "*" : `${unitResource}/*`)
+  const unitNorm = toSlashes(unitDirRaw).replace(/\/+$/, "")
+  const unitIsWorkspaceRoot =
+    unitResource === "." ||
+    unitResource === "" ||
+    (wsNorm !== undefined && unitNorm.toLowerCase() === wsNorm.toLowerCase())
+  if (!unitIsWorkspaceRoot) {
+    if (isAbsoluteSlash(unitDirRaw)) unitPatterns.add(`${unitNorm}/*`)
+    unitPatterns.add(`${unitResource}/*`)
+  }
   for (const action of ["edit", "write", "patch"] as const) {
     add(action, "*", "deny")
     add(action, "/*", "deny")
     for (const pattern of unitPatterns) add(action, pattern, "allow")
-    if (sourceResource) add(action, sourceResource, "allow")
+    if (sourceResource && sourceResource !== "." && sourceResource !== "*") add(action, sourceResource, "allow")
     add(action, "*..*", "deny")
   }
 
@@ -402,6 +437,10 @@ export function buildAesirSessionPermissions(
     "execute",
   ] as const) {
     add(action, "*", "deny")
+  }
+  if (externalPackResource) {
+    add("external_directory", `${externalPackResource}/*`, "allow")
+    add("external_directory", "*..*", "deny")
   }
 
   // Aesir MCP tools: allow ONLY the three unit-solving tools (save_draft,

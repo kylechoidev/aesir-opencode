@@ -799,6 +799,7 @@ export class AesirConfigStore {
   readonly filePath: string;
   readonly backupPath: string;
   private cached: AesirConfig | undefined;
+  private saveChain: Promise<unknown> = Promise.resolve();
 
   constructor(options: AesirConfigStoreOptions = {}) {
     const dir = options.filePath
@@ -844,8 +845,17 @@ export class AesirConfigStore {
     }
   }
 
-  /** Merge patch (records merge per-key) and atomically persist. */
+  /** Merge patch (records merge per-key) and atomically persist (serialized). */
   async save(patch: Partial<AesirConfig>): Promise<AesirConfig> {
+    const run = this.saveChain.then(
+      () => this.saveUnlocked(patch),
+      () => this.saveUnlocked(patch),
+    );
+    this.saveChain = run.catch(() => undefined);
+    return run;
+  }
+
+  private async saveUnlocked(patch: Partial<AesirConfig>): Promise<AesirConfig> {
     const current = await this.load();
     // Empty-string values in a record patch delete that provider's entry,
     // so `apiKeyByProvider: { anthropic: "" }` clears exactly that key.

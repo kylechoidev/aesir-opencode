@@ -379,6 +379,12 @@ export type HybridPoolFactory = (opts: HybridPoolFactoryOptions) => WorkerPoolLi
 export function createHybridPool(opts: HybridPoolFactoryOptions): WorkerPoolLike {
   let pool: AesirHybridPool | undefined
   let gen = 0
+  let lifecycle: Promise<unknown> = Promise.resolve()
+  const runSerialized = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = lifecycle.then(fn, fn)
+    lifecycle = next.catch(() => undefined)
+    return next
+  }
   const build = (startOpts: WorkerStartOptions | undefined, onEvent: HybridPoolListener) =>
     new AesirHybridPool({
       coordClient: opts.coordClient as unknown as NonNullable<AesirHybridPoolOptions["coordClient"]>,
@@ -408,25 +414,43 @@ export function createHybridPool(opts: HybridPoolFactoryOptions): WorkerPoolLike
     })
   return {
     async start(next: WorkerStartOptions) {
-      const myGen = ++gen
-      await pool?.stop().catch(() => undefined)
-      pool = build(next, (ev) => {
-        if (myGen === gen) opts.onEvent(ev)
+      return runSerialized(async () => {
+        if (pool) {
+          // Do NOT swallow stop failure: starting a new pool with identical
+          // agent_ids while the previous pool still holds claims would double-claim.
+          await pool.stop()
+          pool = undefined
+        }
+        const myGen = ++gen
+        const created = build(next, (ev) => {
+          if (myGen === gen) opts.onEvent(ev)
+        })
+        pool = created
+        try {
+          await created.start()
+        } catch (err) {
+          await created.stop().catch(() => undefined)
+          if (pool === created) pool = undefined
+          throw err
+        }
+        return created.getState()
       })
-      await pool.start()
-      return pool.getState()
     },
     async stop() {
-      if (!pool) return emptyPoolState()
-      await pool.stop()
-      return pool.getState()
+      return runSerialized(async () => {
+        if (!pool) return emptyPoolState()
+        await pool.stop()
+        return pool.getState()
+      })
     },
     getState() {
       return pool ? pool.getState() : emptyPoolState()
     },
     async giveupActive() {
-      if (!pool) return
-      await pool.stop()
+      return runSerialized(async () => {
+        if (!pool) return
+        await pool.stop()
+      })
     },
     /** The concrete pool, for hosts/tests that need caps or identity. */
     get underlying() {
@@ -881,6 +905,16 @@ export class AesirController {
   private readonly poolFactory: HybridPoolFactory | undefined
   private poolIsInjected: boolean
   private shutdownRequested = false
+  private lifecycleChain: Promise<void> = Promise.resolve()
+
+  private runLifecycle<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.lifecycleChain.then(fn, fn)
+    this.lifecycleChain = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
 
   constructor(options: AesirControllerOptions = {}) {
     this.opts = options
@@ -1356,17 +1390,25 @@ export class AesirController {
    * The provider definition half (`opencode.json` file write) is done by
    * `syncLiveProviderConfig` / `syncToOpenCodeAuth`.
    */
-  private async syncLiveCredential() {
+  private async buildSyncConfig(overrideBaseUrl?: string, explicitOverride = false) {
+    const loaded = await this.configStore.load()
+    if (!explicitOverride) return loaded
+    return { ...loaded, customBaseUrl: overrideBaseUrl ?? "" }
+  }
+
+  private async syncLiveCredential(customBaseUrl?: string, explicitOverride = false) {
     if (!this.opts.opencodeBaseUrl) return undefined
-    return this.configStore.syncToLiveCredential(undefined, {
+    const effective = await this.buildSyncConfig(customBaseUrl, explicitOverride)
+    return this.configStore.syncToLiveCredential(effective, {
       baseUrl: this.opts.opencodeBaseUrl,
       password: this.opts.opencodePassword,
     })
   }
 
   /** Provider-definition half of the live sync: file write the watched config picks up. */
-  private async syncLiveProviderConfig() {
-    return this.configStore.syncToOpenCodeAuth(undefined, { configDir: this.opts.openCodeConfigDir })
+  private async syncLiveProviderConfig(customBaseUrl?: string, explicitOverride = false) {
+    const effective = await this.buildSyncConfig(customBaseUrl, explicitOverride)
+    return this.configStore.syncToOpenCodeAuth(effective, { configDir: this.opts.openCodeConfigDir })
   }
 
   // -- providers -----------------------------------------------------------
@@ -2041,6 +2083,10 @@ export class AesirController {
   }
 
   async startWorker(body: Record<string, unknown>): Promise<{ ok: true; pool: WorkerPoolState; identity: PoolIdentity }> {
+    return this.runLifecycle(() => this.startWorkerUnlocked(body))
+  }
+
+  private async startWorkerUnlocked(body: Record<string, unknown>): Promise<{ ok: true; pool: WorkerPoolState; identity: PoolIdentity }> {
     if (this.running) throw new HttpProblem(409, "already_running", "Already helping — press Stop Helping if you'd like a break.")
     const cfg = await this.configStore.load()
     if (
@@ -2171,14 +2217,14 @@ export class AesirController {
           //  (a) provider definition (baseURL/npm/model) -> watched config file
           //  (b) active API key(s) -> live credential store (POST /api/credential)
           // The legacy file-only sync alone left the runtime keyless (401).
-          const authSync = await this.syncLiveProviderConfig()
+          const authSync = await this.syncLiveProviderConfig(baseUrl, true)
           opencodeProviderIds = authSync?.opencodeProviderIds
           if (this.opts.opencodeBaseUrl) {
-            const credSync = await this.syncLiveCredential()
+            const credSync = await this.syncLiveCredential(baseUrl, true)
             if (credSync?.opencodeProviderIds?.length) opencodeProviderIds = credSync.opencodeProviderIds
           }
         } else if (this.opts.openCodeConfigDir) {
-          const authSync = await this.configStore.syncToOpenCodeAuth(undefined, { configDir: this.opts.openCodeConfigDir })
+          const authSync = await this.syncLiveProviderConfig(baseUrl, true)
           opencodeProviderIds = authSync.opencodeProviderIds
         } else {
           const freshCfg = await this.configStore.load()
@@ -2192,7 +2238,17 @@ export class AesirController {
         this.hub.publish({ kind: "error", message: `Provider sync to OpenCode failed: ${scrub(errorMessageOf(err))}` })
         throw new HttpProblem(500, "provider_sync_failed", scrub(errorMessageOf(err)))
       }
-      await this.pool?.stop().catch(() => undefined)
+      if (this.pool) {
+        try {
+          await this.pool.stop()
+        } catch (err) {
+          this.hub.publish({
+            kind: "error",
+            message: `Previous worker pool failed to stop cleanly: ${scrub(errorMessageOf(err))}`,
+          })
+          throw new HttpProblem(500, "previous_pool_stop_failed", scrub(errorMessageOf(err)))
+        }
+      }
       this.pool = await this.buildRealPool({ providerId: resolvedId, modelId, baseUrl, gameDir })
     }
 
@@ -2226,6 +2282,10 @@ export class AesirController {
   }
 
   async stopWorker(): Promise<{ ok: true; pool: WorkerPoolState }> {
+    return this.runLifecycle(() => this.stopWorkerUnlocked())
+  }
+
+  private async stopWorkerUnlocked(): Promise<{ ok: true; pool: WorkerPoolState }> {
     if (!this.running) {
       return { ok: true, pool: this.pool.getState() }
     }
@@ -2242,6 +2302,10 @@ export class AesirController {
   }
 
   async shutdown(): Promise<void> {
+    return this.runLifecycle(() => this.shutdownUnlocked())
+  }
+
+  private async shutdownUnlocked(): Promise<void> {
     if (this.shutdownRequested) return
     this.shutdownRequested = true
     try {
