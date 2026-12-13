@@ -1221,6 +1221,7 @@ describe("AesirHybridPool anti-churn provider failure guards", () => {
       coord,
       driver,
       events,
+      extra: { instantFailureBackoffMs: 10 },
     })
     await pool.start()
     await waitFor(() => pool.fatal !== null && coord.calls.giveup.length >= 3, "3 instant failures fatal stop")

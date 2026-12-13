@@ -1550,6 +1550,8 @@ export interface OpenCodeSessionDriverOptions {
   apiKey?: string
   mcpToken?: string
   mcpConnectedTimeoutMs?: number
+  /** Max time to wait for the selected provider/model to appear in `/api/model` after config sync (default 1500 ms). */
+  modelReadyTimeoutMs?: number
   pollIntervalMs?: number
   /** Delay before re-issuing POST /wait after a transient drop or non-2xx (default 1000 ms). */
   waitRetryDelayMs?: number
@@ -1598,6 +1600,7 @@ export class OpenCodeSessionDriver implements SessionDriver {
   private readonly defaultMcpServerName: string
   private readonly defaultAesirApiKey: string | undefined
   private readonly mcpConnectedTimeoutMs: number
+  private readonly modelReadyTimeoutMs: number
   private readonly pollIntervalMs: number
   private readonly waitRetryDelayMs: number
   private readonly driverOnActivity: SessionActivityCallback | undefined
@@ -1624,6 +1627,12 @@ export class OpenCodeSessionDriver implements SessionDriver {
     this.defaultMcpServerName = options.mcpServerName ?? options.serverName ?? DEFAULT_MCP_SERVER_NAME
     this.defaultAesirApiKey = options.aesirApiKey ?? options.apiKey ?? options.mcpToken
     this.mcpConnectedTimeoutMs = options.mcpConnectedTimeoutMs ?? 30_000
+    this.modelReadyTimeoutMs =
+      typeof options.modelReadyTimeoutMs === "number" &&
+      Number.isFinite(options.modelReadyTimeoutMs) &&
+      options.modelReadyTimeoutMs >= 0
+        ? options.modelReadyTimeoutMs
+        : 1_500
     this.pollIntervalMs = options.pollIntervalMs ?? 250
     this.waitRetryDelayMs =
       typeof options.waitRetryDelayMs === "number" &&
@@ -1802,16 +1811,31 @@ export class OpenCodeSessionDriver implements SessionDriver {
       }
     }
 
-    // §3.1 Best-effort model validation (never hard-fail on a stale snapshot).
+    // §3.1 Best-effort model validation: if the provider/model was just written
+    // to `opencode.json`, OpenCode's file watcher may take ~100-500ms to emit
+    // `provider.updated`. Poll `/api/model` briefly until the model appears so
+    // we do not immediately fail with `provider.no-route` during config reload
+    // (never hard-fail if the snapshot still omits it after the grace period).
     try {
-      const models = await this.requestJson("GET", `/api/model${locationParam}`, undefined, signal)
-      const data = asRecord(models.json).data
-      const list = Array.isArray(data) ? (data as AnyRecord[]) : isRecordLike(data) ? [data as AnyRecord] : []
-      if (list.length > 0) {
-        const found = list.some(
-          (m) => (m.providerID ?? m.provider_id ?? m.providerId) === req.providerID && (m.id ?? m.modelID ?? m.modelId) === req.modelId,
+      const modelDeadline = Date.now() + this.modelReadyTimeoutMs
+      let found = false
+      let sawNonEmptyList = false
+      for (;;) {
+        const models = await this.requestJson("GET", `/api/model${locationParam}`, undefined, signal)
+        const data = asRecord(models.json).data
+        const list = Array.isArray(data) ? (data as AnyRecord[]) : isRecordLike(data) ? [data as AnyRecord] : []
+        if (list.length === 0) break
+        sawNonEmptyList = true
+        found = list.some(
+          (m) =>
+            (m.providerID ?? m.provider_id ?? m.providerId) === req.providerID &&
+            (m.id ?? m.modelID ?? m.modelId) === req.modelId,
         )
-        if (!found) req.onEvent?.({ kind: "tech", message: `model ${req.providerID}/${req.modelId} not in /api/model snapshot yet` })
+        if (found || Date.now() >= modelDeadline || signal.aborted) break
+        await sleepAbortable(Math.min(50, Math.max(10, this.pollIntervalMs)), signal)
+      }
+      if (sawNonEmptyList && !found && !signal.aborted) {
+        req.onEvent?.({ kind: "tech", message: `model ${req.providerID}/${req.modelId} not in /api/model snapshot yet` })
       }
     } catch {
       throwIfAborted()
@@ -2724,6 +2748,8 @@ export interface AesirHybridPoolOptions {
   rateLimitBackoffMaxMs?: number
   /** Consecutive instant provider/session failures before stopping the pool (default 3). */
   maxConsecutiveInstantFailures?: number
+  /** Base backoff (ms) between consecutive instant failures before fatal stop (default 500 ms). */
+  instantFailureBackoffMs?: number
   /** TTL for a locally exhausted slot cooldown (default 2 min). */
   slotCooldownMs?: number
   idlePollMs?: number
@@ -2755,6 +2781,9 @@ export const DEFAULT_RATE_LIMIT_BACKOFF_MAX_MS = 120_000
 
 /** Consecutive instant provider/session failures before triggering fatal pool stop. */
 export const DEFAULT_MAX_CONSECUTIVE_INSTANT_FAILURES = 3
+
+/** Default base cooldown (ms) after an instant failure before retrying (lets config hot-reload settle). */
+export const DEFAULT_INSTANT_FAILURE_BACKOFF_MS = 500
 
 /** Session duration threshold (ms) below which a failure is classified as instant. */
 export const INSTANT_FAILURE_WINDOW_MS = 10_000
@@ -2802,6 +2831,7 @@ export class AesirHybridPool {
   private readonly rateLimitBackoffMs: number
   private readonly rateLimitBackoffMaxMs: number
   private readonly maxConsecutiveInstantFailures: number
+  private readonly instantFailureBackoffMs: number
   private readonly slotCooldownMs: number
   private readonly heartbeatMs: number
   private readonly startStaggerMs: number
@@ -2850,6 +2880,7 @@ export class AesirHybridPool {
   private rateLimitStreak = 0
   private rateLimitUntil = 0
   private consecutiveInstantFailures = 0
+  private instantFailureUntil = 0
 
   constructor(options: AesirHybridPoolOptions = {}) {
     this.opts = options
@@ -2947,6 +2978,11 @@ export class AesirHybridPool {
         pickNumber(flat, "maxConsecutiveInstantFailures", "max_consecutive_instant_failures") ??
           DEFAULT_MAX_CONSECUTIVE_INSTANT_FAILURES,
       ),
+    )
+    this.instantFailureBackoffMs = Math.max(
+      0,
+      pickNumber(flat, "instantFailureBackoffMs", "instant_failure_backoff_ms") ??
+        DEFAULT_INSTANT_FAILURE_BACKOFF_MS,
     )
     this.slotCooldownMs =
       pickNumber(flat, "slotCooldownMs", "slot_cooldown_ms") ??
@@ -3265,6 +3301,7 @@ export class AesirHybridPool {
     this.rateLimitStreak = 0
     this.rateLimitUntil = 0
     this.consecutiveInstantFailures = 0
+    this.instantFailureUntil = 0
     this.abortController = new AbortController()
     const signal = this.abortController.signal
 
@@ -4106,6 +4143,13 @@ export class AesirHybridPool {
           const waitSec = Math.max(1, Math.ceil(rateLimitWaitMs / 1000))
           slot.current_action = `Provider rate-limited — waiting ${waitSec}s before resuming…`
           await sleepAbortable(rateLimitWaitMs, signal)
+          if (signal.aborted) break
+        }
+        const instantWaitMs = this.instantFailureUntil - Date.now()
+        if (instantWaitMs > 0) {
+          slot.state = "idle"
+          slot.phase = "idle"
+          await sleepAbortable(instantWaitMs, signal)
           if (signal.aborted) break
         }
         if (myKitGen !== this.kitGeneration) {
@@ -5058,6 +5102,7 @@ export class AesirHybridPool {
       this.rateLimitStreak = 0
       this.rateLimitUntil = 0
       this.consecutiveInstantFailures = 0
+      this.instantFailureUntil = 0
       this.matches++
       this.bytes += result.bytes > 0 ? result.bytes : unitSize
       if (result.matchPct !== undefined && slot.current) slot.current.best_pct = result.matchPct
@@ -5291,6 +5336,10 @@ export class AesirHybridPool {
           this.triggerPoolFatal(
             `Stopped after ${this.consecutiveInstantFailures} consecutive instant provider/session failures${statusTag}: ${detail}`,
           )
+        } else if (this.instantFailureBackoffMs > 0) {
+          const pauseMs = Math.min(5_000, this.instantFailureBackoffMs * this.consecutiveInstantFailures)
+          const until = Date.now() + pauseMs
+          if (until > this.instantFailureUntil) this.instantFailureUntil = until
         }
       } else {
         if (madeToolProgress) {
@@ -5299,6 +5348,7 @@ export class AesirHybridPool {
         }
         if (!signal.aborted && !isTimeout) {
           this.consecutiveInstantFailures = 0
+          this.instantFailureUntil = 0
         }
       }
       if (assistsDelta > 0) {
