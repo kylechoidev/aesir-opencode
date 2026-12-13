@@ -54,7 +54,7 @@ function makeCoord(overrides: Record<string, unknown> = {}) {
   const coord = {
     calls,
     state,
-    async startHere(caps: Record<string, unknown>) {
+    async startHere(caps: Record<string, unknown>): Promise<Record<string, unknown>> {
       calls.startHere.push(caps)
       return { session_caps: caps, verified_binaries: ["nwn2main.exe"], verified_toolchains: ["vc8_sp1"] }
     },
@@ -445,6 +445,134 @@ describe("agent_model fails fast", () => {
     expect(events.some((e) => e.kind === "error" && /agent_model/.test(String(e.message)))).toBe(true)
     await pool.stop()
     expect(coord.calls.claim.length).toBe(1)
+  })
+})
+
+describe("explicit empty attestation fails fast (no 10s listBands loop)", () => {
+  async function expectExplicitEmptyAttestationFailsFast(
+    sessionCaps: Record<string, unknown>,
+    messageRe: RegExp,
+  ): Promise<void> {
+    const coord = makeCoord()
+    // Override startHere entirely: the coordinator verified NOTHING, and it
+    // says so explicitly with empty arrays on `session_caps`.
+    coord.startHere = async (caps: Record<string, unknown>) => {
+      coord.calls.startHere.push(caps)
+      return { session_caps: { ...sessionCaps } }
+    }
+    let driverRuns = 0
+    const driver: SessionDriver = {
+      async run() {
+        driverRuns++
+        return { outcome: "completed" }
+      },
+    }
+    const events: Record<string, unknown>[] = []
+    const { pool } = await makePool({ coord, driver, events: events as never })
+    await pool.start()
+    await waitFor(() => pool.fatal !== null, "fatal attestation error")
+    await new Promise((r) => setTimeout(r, 150))
+    expect(pool.fatal).toMatch(messageRe)
+    expect(pool.fatal).toMatch(/setup|toolchain/i)
+    expect(
+      events.some(
+        (e) =>
+          e.kind === "error" &&
+          messageRe.test(String(e.message)) &&
+          (e as { fatal?: unknown }).fatal === true,
+      ),
+    ).toBe(true)
+    expect(pool.getState().running).toBe(false)
+    expect(coord.calls.listBands).toBe(0)
+    expect(coord.state.bandsCalls).toBe(0)
+    expect(coord.calls.claim.length).toBe(0)
+    expect(driverRuns).toBe(0)
+    await pool.stop()
+    expect(coord.calls.listBands).toBe(0)
+  }
+
+  test("verified_toolchains: [] -> fatal setup/toolchain error, zero listBands calls", async () => {
+    await expectExplicitEmptyAttestationFailsFast(
+      {
+        verified_toolchains: [],
+        verified_binaries: ["nwn2main"],
+        rejected_hashes: ["toolchain:vc8_sp1:missing"],
+      },
+      /Attestation failed|verified 0 toolchain/i,
+    )
+  })
+
+  test("verified_binaries: [] -> fatal, zero listBands calls", async () => {
+    await expectExplicitEmptyAttestationFailsFast(
+      {
+        verified_toolchains: ["vc8_sp1"],
+        verified_binaries: [],
+        rejected_hashes: ["binary:nwn2main:missing"],
+      },
+      /Attestation failed|verified 0 toolchain/i,
+    )
+  })
+})
+
+describe("bounded exhaustedSlots cooldown recovers after expiry", () => {
+  test("404 nothing_open cooldown (slotCooldownMs) expires and the same band claims a newly opened unit", async () => {
+    const coord = makeCoord()
+    let claimTries = 0
+    const seenUnits: string[] = []
+    coord.state.claimHandler = (req) => {
+      claimTries++
+      if (claimTries === 1) {
+        // First claim in the band: nothing open (yet). This puts
+        // `nwn2main.exe|128-255` on the short local cooldown.
+        throw new CoordError({ status: 404, code: "nothing_open", message: "nothing open" })
+      }
+      return {
+        binary: "nwn2main.exe",
+        unit: String(req.unit ?? "0x00010000"),
+        pack: { files: [{ path: "types.h", content: "// t" }] },
+      }
+    }
+    const driver: SessionDriver = {
+      async run(req) {
+        seenUnits.push(req.unit)
+        return { outcome: "submitted", submitted: true, sessionId: "ses_cooldown" }
+      },
+    }
+    const events: Record<string, unknown>[] = []
+    const { pool } = await makePool({
+      coord,
+      driver,
+      maxMatches: 1,
+      events: events as never,
+      extra: {
+        // Short bounded cooldown + short no-band backoff so the test runs in
+        // well under a second while still exercising expiry (not the 2-min
+        // default TTL, and not a permanent blacklist).
+        slotCooldownMs: 30,
+        noOpenBandBackoffMs: 40,
+        pollDelayMs: 5,
+      },
+    })
+    await pool.start()
+    // The worker must survive the cooldown and eventually claim in the SAME
+    // band instead of looping forever with the slot blacklisted.
+    await waitFor(() => pool.getState().matches >= 1, "match after cooldown expiry", 6000)
+    await pool.stop()
+
+    expect(claimTries).toBeGreaterThanOrEqual(2)
+    expect(seenUnits).toEqual(["0x00010000"])
+    expect(pool.fatal).toBeNull()
+    expect(coord.calls.listBands).toBeGreaterThanOrEqual(2)
+  })
+})
+
+describe("gemini preset", () => {
+  test("gemini models include gemini-3.8-flash while defaultModel stays gemini-2.5-flash", () => {
+    const preset = getAesirProvider("gemini")!
+    expect(preset).toBeDefined()
+    expect(preset.models).toContain("gemini-3.8-flash")
+    expect(preset.models).toContain("gemini-2.5-flash")
+    expect(preset.defaultModel).toBe("gemini-2.5-flash")
   })
 })
 

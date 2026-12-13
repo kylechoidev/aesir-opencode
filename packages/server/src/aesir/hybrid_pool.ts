@@ -2631,6 +2631,8 @@ export interface AesirHybridPoolOptions {
   pollDelayMs?: number
   /** Delay before re-checking bands when none matched (default 10s, anti-spin). */
   noOpenBandBackoffMs?: number
+  /** TTL for a locally exhausted slot cooldown (default 2 min). */
+  slotCooldownMs?: number
   idlePollMs?: number
   startStaggerMs?: number
   /** Periodic heartbeat `progress` tick while inside a session (default 5s). */
@@ -2651,6 +2653,9 @@ export interface AesirHybridPoolOptions {
 
 /** Default check-back delay when no open band matches (anti-spin). */
 export const NO_OPEN_BAND_BACKOFF_MS = 10_000
+
+/** Default TTL for a locally exhausted slot cooldown (2 minutes). */
+export const SLOT_COOLDOWN_MS = 120_000
 
 interface ActiveClaim {
   workerIndex: number
@@ -2689,6 +2694,7 @@ export class AesirHybridPool {
   private readonly giveupTimeoutMs: number
   private readonly pollDelayMs: number
   private readonly noOpenBandBackoffMs: number
+  private readonly slotCooldownMs: number
   private readonly heartbeatMs: number
   private readonly startStaggerMs: number
   private readonly mcpUrl: string
@@ -2711,7 +2717,8 @@ export class AesirHybridPool {
   private attempts = 0
   private series: GraphSeriesPoint[] = []
   private triedUnits = new Set<string>()
-  private exhaustedSlots = new Set<string>()
+  /** `${binary}|${sizeBand}` -> cooldown expiry (epoch ms); bounded TTL, never permanent. */
+  private exhaustedSlots = new Map<string, number>()
   private activeClaims = new Map<number, ActiveClaim>()
   private activeSessions = new Map<
     number,
@@ -2817,6 +2824,10 @@ export class AesirHybridPool {
     this.giveupTimeoutMs = pickNumber(flat, "giveupTimeoutMs") ?? DEFAULT_GIVEUP_TIMEOUT_MS
     this.pollDelayMs = pickNumber(flat, "pollDelayMs", "idlePollMs") ?? 1000
     this.noOpenBandBackoffMs = pickNumber(flat, "noOpenBandBackoffMs") ?? NO_OPEN_BAND_BACKOFF_MS
+    this.slotCooldownMs =
+      pickNumber(flat, "slotCooldownMs", "slot_cooldown_ms") ??
+      pickNumber(cfg as AnyRecord, "slotCooldownMs", "slot_cooldown_ms") ??
+      SLOT_COOLDOWN_MS
     this.heartbeatMs = pickNumber(flat, "heartbeatMs") ?? 5000
     this.startStaggerMs = pickNumber(flat, "startStaggerMs") ?? 250
     this.mcpUrl = pickString(flat, "mcpUrl") ?? AESIR_MCP_URL
@@ -3696,14 +3707,76 @@ export class AesirHybridPool {
     return typeof v === "string" ? v : ""
   }
 
+  private markSlotCooldown(slotKey: string, ttlMs: number = this.slotCooldownMs): void {
+    const ttl = Number.isFinite(ttlMs) ? Math.max(0, ttlMs) : this.slotCooldownMs
+    this.exhaustedSlots.set(slotKey, Date.now() + ttl)
+  }
+
+  private pruneSlotCooldowns(now: number = Date.now()): void {
+    for (const [slotKey, expiresAt] of this.exhaustedSlots) {
+      if (expiresAt <= now) this.exhaustedSlots.delete(slotKey)
+    }
+  }
+
+  private isSlotCooling(slotKey: string, now: number = Date.now()): boolean {
+    const expiresAt = this.exhaustedSlots.get(slotKey)
+    if (expiresAt === undefined) return false
+    if (expiresAt <= now) {
+      this.exhaustedSlots.delete(slotKey)
+      return false
+    }
+    return true
+  }
+
+  private resetCooldownsOnBackoff(): void {
+    this.exhaustedSlots.clear()
+  }
+
+  /** Bands that would be pickable if local cooldowns were ignored. */
+  private eligibleBands(bands: CoordBand[]): CoordBand[] {
+    return bands.filter((b) => {
+      if (!this.bandBinary(b)) return false
+      if (b.unlocked === false) return false
+      if (typeof b.open_funcs === "number" && b.open_funcs <= 0) return false
+      return true
+    })
+  }
+
+  /** True when every otherwise-eligible band is excluded ONLY by local cooldown. */
+  private everyEligibleBandCooling(bands: CoordBand[]): boolean {
+    const eligible = this.eligibleBands(bands)
+    if (eligible.length === 0) return false
+    const now = Date.now()
+    this.pruneSlotCooldowns(now)
+    return eligible.every((b) => this.isSlotCooling(`${this.bandBinary(b)}|${this.bandKey(b)}`, now))
+  }
+
+  private describeNoOpenBands(bands: CoordBand[]): string {
+    const waitMs = this.noOpenBandBackoffMs
+    const waitLabel = waitMs >= 1000 ? `${Math.round(waitMs / 1000)}s` : `${waitMs}ms`
+    if (bands.length === 0) {
+      return `No open functions matched your current tier/bands (coordinator returned 0 bands for your attested toolchain/binaries) — waiting ${waitLabel} before checking again…`
+    }
+    const now = Date.now()
+    this.pruneSlotCooldowns(now)
+    const locked = bands.filter((b) => b.unlocked === false).length
+    const closed = bands.filter((b) => typeof b.open_funcs === "number" && b.open_funcs <= 0).length
+    const cooling = this.eligibleBands(bands).filter((b) =>
+      this.isSlotCooling(`${this.bandBinary(b)}|${this.bandKey(b)}`, now),
+    ).length
+    return `No open functions matched your current tier/bands (${bands.length} band(s) returned; ${locked} locked at your current tier, ${closed} with 0 open functions, ${cooling} skipped on local cooldown) — waiting ${waitLabel} before checking again…`
+  }
+
   private pickOpenBand(bands: CoordBand[]): CoordBand | null {
+    const now = Date.now()
+    this.pruneSlotCooldowns(now)
     const open = bands.filter((b) => {
       // Real coordinator sends `binary_id`, not `binary` — accept both.
       const binary = this.bandBinary(b)
       if (!binary) return false
       if (b.unlocked === false) return false
       if (typeof b.open_funcs === "number" && b.open_funcs <= 0) return false
-      if (this.exhaustedSlots.has(`${binary}|${this.bandKey(b)}`)) return false
+      if (this.isSlotCooling(`${binary}|${this.bandKey(b)}`, now)) return false
       return true
     })
     if (open.length === 0) return null
@@ -3839,8 +3912,32 @@ export class AesirHybridPool {
       if (!(await attest())) return
       // What the coordinator verified lives on the RESPONSE (`session_caps`);
       // the request only carries `detected_*`.
-      const verifiedToolchains = attested?.session_caps?.verified_toolchains ?? attested?.verified_toolchains ?? []
-      const verifiedBinaries = attested?.session_caps?.verified_binaries ?? attested?.verified_binaries ?? []
+      const rawTc = attested?.session_caps?.verified_toolchains ?? attested?.verified_toolchains
+      const rawBin = attested?.session_caps?.verified_binaries ?? attested?.verified_binaries
+      const explicitZeroTc = Array.isArray(rawTc) && rawTc.length === 0
+      const explicitZeroBin = Array.isArray(rawBin) && rawBin.length === 0
+      if (explicitZeroTc || explicitZeroBin) {
+        const rejected = attested?.session_caps?.rejected_hashes ?? []
+        const problems: string[] = []
+        if (explicitZeroTc) {
+          problems.push(
+            "no verified toolchain (missing VC8 toolchain `.tools/msvc8/vc80sp1` + `dxsdk_apr2006`)",
+          )
+        }
+        if (explicitZeroBin) {
+          problems.push("no verified game binaries (missing/unverified GoG 1.23 binaries)")
+        }
+        this.reportFatal(
+          `Attestation failed: the coordinator explicitly verified 0 toolchain(s)/binary(ies) — ${problems.join("; ")}. ` +
+            `Re-run Step 2 Setup (Set Up Automatically) to install/verify the kit toolchain, or re-verify your GoG folder, then restart the pool. No work can be claimed until this attests.` +
+            (rejected.length > 0
+              ? ` Rejected hashes: ${rejected.slice(0, 6).join(", ")}`
+              : ""),
+        )
+        return
+      }
+      const verifiedToolchains = Array.isArray(rawTc) ? rawTc : []
+      const verifiedBinaries = Array.isArray(rawBin) ? rawBin : []
       if (verifiedToolchains.length === 0 || verifiedBinaries.length === 0) {
         const rejected = attested?.session_caps?.rejected_hashes ?? []
         this.emitInfo(
@@ -3904,16 +4001,18 @@ export class AesirHybridPool {
         const bands = (Array.isArray(bandsRaw) ? bandsRaw : (bandsRaw.bands ?? [])) as CoordBand[]
         const band = this.pickOpenBand(bands)
         if (!band) {
-          this.emitInfo(
-            "No open functions matched your current tier/bands — waiting 10s before checking again…",
-            workerIndex,
-          )
+          const onlyCooling = this.everyEligibleBandCooling(bands)
+          this.emitInfo(this.describeNoOpenBands(bands), workerIndex)
           slot.phase = "idle"
           slot.current_action = "Waiting for open functions…"
           slot.binary = null
           slot.unit = null
           slot.unit_size = null
           await sleepAbortable(this.noOpenBandBackoffMs, signal)
+          // Cooldowns are bounded: when every eligible band was excluded only
+          // by local cooldown, clear them after the backoff wait so the next
+          // cycle can re-try instead of staying permanently blacklisted.
+          if (onlyCooling) this.resetCooldownsOnBackoff()
           continue
         }
         const binary = this.bandBinary(band)
@@ -4015,7 +4114,7 @@ export class AesirHybridPool {
                 resp.unit ?? respRec.addr ?? respRec.va ?? resp.claim?.unit ?? claimRec.addr ?? claimRec.va ?? "",
               )
               if (!respUnit) {
-                this.exhaustedSlots.add(`${binary}|${sizeBand}`)
+                this.markSlotCooldown(`${binary}|${sizeBand}`)
                 restartLoop = true
                 break
               }
@@ -4073,7 +4172,7 @@ export class AesirHybridPool {
               if (status === 403) {
                 if (code === "unverified_binary" || code === "unverified_toolchain") {
                   this.emitInfo(`Attestation mismatch (${code}) — skipping ${binary} ${sizeBand}.`, workerIndex)
-                  this.exhaustedSlots.add(`${binary}|${sizeBand}`)
+                  this.markSlotCooldown(`${binary}|${sizeBand}`)
                 } else {
                   // e.g. open_claims tier limit: back off without poisoning shared triedUnits!
                   this.emitTech(`claim deferred (403 ${code || "limit"}): ${errorMessageOf(e)}`, workerIndex)
@@ -4083,7 +4182,7 @@ export class AesirHybridPool {
                 break
               }
               if (isNothingOpenError(e)) {
-                this.exhaustedSlots.add(`${binary}|${sizeBand}`)
+                this.markSlotCooldown(`${binary}|${sizeBand}`)
                 restartLoop = true
                 break
               }

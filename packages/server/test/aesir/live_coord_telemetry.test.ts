@@ -308,13 +308,30 @@ describe("defaultWorkspace uses <dataDir>/workspace (never cwd)", () => {
   test("probeDiskSetup recognises a ready on-disk install", async () => {
     const ws = await tmpDir()
     await mkdir(join(ws, "scripts"), { recursive: true })
-    await mkdir(join(ws, ".tools", "msvc8", "vc80sp1"), { recursive: true })
+    // Real clExePath layout (setup_toolchain.py's VC80SP1 tree), NOT the old
+    // wrong `.tools/msvc8/vc80sp1/cl.exe` shortcut path.
+    const clDir = join(
+      ws,
+      ".tools",
+      "msvc8",
+      "vc80sp1",
+      "Program Files",
+      "Microsoft Visual Studio 8",
+      "VC",
+      "bin",
+    )
+    await mkdir(clDir, { recursive: true })
+    await mkdir(join(ws, ".tools", "dxsdk_apr2006", "sdk", "Include"), { recursive: true })
     await writeFile(join(ws, "kit_manifest.json"), JSON.stringify({ kit_version: "2026-12-05.1" }), "utf8")
     await writeFile(join(ws, "scripts", "nwn2check.py"), "# checker\n", "utf8")
-    await writeFile(join(ws, ".tools", "msvc8", "vc80sp1", "cl.exe"), "fake-cl", "utf8")
+    await writeFile(join(clDir, "cl.exe"), "fake-cl", "utf8")
+    // DirectX SDK header set staged alongside the compiler (both required).
+    await writeFile(join(ws, ".tools", "dxsdk_apr2006", "sdk", "Include", "d3dx9.h"), "// d3dx9\n", "utf8")
     const probe = await probeDiskSetup(ws)
     expect(probe.kitReady).toBe(true)
     expect(probe.toolchainReady).toBe(true)
+    expect(probe.clReady).toBe(true)
+    expect(probe.dxsdkReady).toBe(true)
     expect(probe.checkerReady).toBe(true)
     expect(probe.kitVersion).toBe("2026-12-05.1")
 
@@ -327,10 +344,76 @@ describe("defaultWorkspace uses <dataDir>/workspace (never cwd)", () => {
     })
     await controller.refreshDiskSetup()
     const status = controller.getSetupStatus()
-    // kitReady alone flips the runtime to done (green badges, no re-setup).
+    // Kit + real toolchain on disk flips the runtime to done (green badges).
     expect(controller.getSetupRuntime().stage).toBe("done")
     expect(controller.getSetupRuntime().toolchainOk).toBe(true)
     expect(status.toolchain_ok).toBe(true)
+  })
+
+  test("probeDiskSetup: kit alone (wrong cl path / cl without DirectX SDK) is NOT toolchain-ready; failed setup never flips green", async () => {
+    const ws = await tmpDir()
+    await mkdir(join(ws, "scripts"), { recursive: true })
+    await mkdir(join(ws, ".tools", "msvc8", "vc80sp1"), { recursive: true })
+    await writeFile(join(ws, "kit_manifest.json"), JSON.stringify({ kit_version: "2026-12-05.1" }), "utf8")
+    await writeFile(join(ws, "scripts", "nwn2check.py"), "# checker\n", "utf8")
+    // Old WRONG shortcut path only — must not count as a staged compiler.
+    await writeFile(join(ws, ".tools", "msvc8", "vc80sp1", "cl.exe"), "fake-cl-wrong-path", "utf8")
+
+    const wrongPathProbe = await probeDiskSetup(ws)
+    expect(wrongPathProbe.kitReady).toBe(true)
+    expect(wrongPathProbe.checkerReady).toBe(true)
+    expect(wrongPathProbe.clReady).toBe(false)
+    expect(wrongPathProbe.dxsdkReady).toBe(false)
+    expect(wrongPathProbe.toolchainReady).toBe(false)
+
+    // Even the REAL cl.exe without the DirectX SDK headers is not ready:
+    // `ensureKit` extracts the checker before the toolchain installs, so a
+    // kit-only extract must never flip the badges green on its own.
+    const clDir = join(
+      ws,
+      ".tools",
+      "msvc8",
+      "vc80sp1",
+      "Program Files",
+      "Microsoft Visual Studio 8",
+      "VC",
+      "bin",
+    )
+    await mkdir(clDir, { recursive: true })
+    await writeFile(join(clDir, "cl.exe"), "fake-cl", "utf8")
+    const clOnlyProbe = await probeDiskSetup(ws)
+    expect(clOnlyProbe.kitReady).toBe(true)
+    expect(clOnlyProbe.clReady).toBe(true)
+    expect(clOnlyProbe.dxsdkReady).toBe(false)
+    expect(clOnlyProbe.toolchainReady).toBe(false)
+
+    const controller = new AesirController({
+      configStore: new AesirConfigStore({ dir: join(ws, "data") }),
+      dataDir: join(ws, "data"),
+      workspace: ws,
+      coordClient: null,
+      uiDir: join(ws, "ui"),
+      runSetupFn: async () => {
+        throw new Error("toolchain install exploded (fake)")
+      },
+    })
+    await controller.refreshDiskSetup()
+    expect(controller.getSetupRuntime().toolchainOk).toBe(false)
+    expect(controller.getSetupRuntime().stage).not.toBe("done")
+    expect(controller.getSetupStatus().toolchain_ok).toBe(false)
+
+    // A failed setup must be preserved: a status poll / disk refresh whose
+    // probe is still incomplete must never overwrite `failed` with `done`.
+    await controller.runSetup()
+    await waitFor(() => controller.getSetupRuntime().stage === "failed", "setup failed")
+    await controller.refreshDiskSetup()
+    const status = controller.getSetupStatus()
+    expect(controller.getSetupRuntime().stage).toBe("failed")
+    expect(controller.getSetupRuntime().toolchainOk).toBe(false)
+    expect(status.stage).toBe("failed")
+    expect(status.toolchain_ok).toBe(false)
+    expect(controller.getStatus().setup.stage).toBe("failed")
+    expect(controller.getStatus().setup.toolchain_ok).toBe(false)
   })
 })
 

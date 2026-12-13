@@ -9,7 +9,7 @@
 import { spawn, spawnSync } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { accessSync, constants as fsConstants, createReadStream, createWriteStream, statSync } from "node:fs"
-import { lstat, mkdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { copyFile, lstat, mkdir, open, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
 import { basename, delimiter, dirname, join, resolve, sep } from "node:path"
 import { createGunzip } from "node:zlib"
 
@@ -103,6 +103,8 @@ export interface EnsureToolchainOptions {
   timeoutMs?: number
   setupTimeoutMs?: number
   doctorTimeoutMs?: number
+  /** Kill the command after this long with NO stdout/stderr output (stall guard). Default in `ensureToolchain`: 10 min. */
+  inactivityTimeoutMs?: number
   env?: Record<string, string>
   skipSetup?: boolean
   skipDoctor?: boolean
@@ -413,6 +415,8 @@ interface RunCommandOptions {
   env?: Record<string, string>
   signal?: AbortSignal
   timeoutMs?: number
+  /** Stall guard: kill after this long without any stdout/stderr chunk. */
+  inactivityTimeoutMs?: number
   onChunk?: (chunk: string, stream: "stdout" | "stderr") => void
 }
 
@@ -495,8 +499,31 @@ async function runCommand(
     const MAX_CAPTURE = 8 * 1024 * 1024
     let settled = false
     let timedOut = false
+    let stalled = false
+
+    // Inactivity / stall timeout: a throttled Archive.org download may run for
+    // an hour as long as bytes keep arriving, but a silent stall must not hang.
+    let inactivityTimer: ReturnType<typeof setTimeout> | undefined
+    const armInactivity = () => {
+      if (!opts.inactivityTimeoutMs || opts.inactivityTimeoutMs <= 0) return
+      if (inactivityTimer) clearTimeout(inactivityTimer)
+      inactivityTimer = setTimeout(() => {
+        stalled = true
+        try {
+          child.kill("SIGKILL")
+        } catch {
+          try {
+            child.kill("SIGTERM")
+          } catch {
+            /* already gone */
+          }
+        }
+      }, opts.inactivityTimeoutMs)
+    }
+    armInactivity()
 
     const pushChunk = (buf: Buffer, stream: "stdout" | "stderr") => {
+      armInactivity()
       const text = buf.toString("utf8")
       try {
         opts.onChunk?.(text, stream)
@@ -545,6 +572,7 @@ async function runCommand(
       if (settled) return
       settled = true
       if (timer) clearTimeout(timer)
+      if (inactivityTimer) clearTimeout(inactivityTimer)
       opts.signal?.removeEventListener?.("abort", onAbort)
       fn()
     }
@@ -561,6 +589,14 @@ async function runCommand(
         const stderr = stderrChunks.join("")
         if (opts.signal?.aborted) {
           rejectPromise(makeAbortError())
+          return
+        }
+        if (stalled) {
+          rejectPromise(
+            new Error(
+              `Command stalled (no output for ${opts.inactivityTimeoutMs}ms): ${argv.join(" ")}`,
+            ),
+          )
           return
         }
         if (timedOut) {
@@ -1420,7 +1456,7 @@ export async function ensureKit(workspace: string, optsInput?: EnsureKitOptions 
 // §3.3 Toolchain + doctor
 // ---------------------------------------------------------------------------
 
-function clExePath(workspace: string): string {
+export function clExePath(workspace: string): string {
   return join(
     workspace,
     ".tools",
@@ -1432,6 +1468,23 @@ function clExePath(workspace: string): string {
     "bin",
     "cl.exe",
   )
+}
+
+/** First DirectX SDK header that marks the API header set as staged (`d3dx9.h` OR `d3d9.h`). */
+export function dxsdkIncludePath(workspace: string): string {
+  return join(workspace, ".tools", "dxsdk_apr2006", "sdk", "Include", "d3dx9.h")
+}
+
+export async function dxsdkHeaderExists(workspace: string): Promise<boolean> {
+  const incDir = join(workspace, ".tools", "dxsdk_apr2006", "sdk", "Include")
+  for (const name of ["d3dx9.h", "d3d9.h"]) {
+    try {
+      if ((await stat(join(incDir, name))).isFile()) return true
+    } catch {
+      /* keep looking */
+    }
+  }
+  return false
 }
 
 function toolchainChunkHandler(
@@ -1475,8 +1528,82 @@ export async function ensureToolchain(
 ): Promise<Record<string, unknown>> {
   const ws = resolve(workspace)
   const py = normalizePythonCommand(pythonCmd)
-  const setupTimeout = opts.setupTimeoutMs ?? opts.timeoutMs ?? 30 * 60_000
+  // Default wall ceiling is 4 h so a throttled (1 h+) Archive.org download is
+  // not killed at 30 min as long as bytes keep arriving; the inactivity
+  // (stall) timeout below is the real guard. Explicit caller timeouts win.
+  const explicitSetupTimeout = opts.setupTimeoutMs ?? opts.timeoutMs
+  const setupTimeout = explicitSetupTimeout ?? 4 * 60 * 60_000
+  const inactivityTimeoutMs = opts.inactivityTimeoutMs ?? 10 * 60_000
   const doctorTimeout = opts.doctorTimeoutMs ?? opts.timeoutMs ?? 120_000
+  const gameDir = opts.gameDir ?? join(ws, "game_data", "bin")
+
+  const runDoctor = async (): Promise<Record<string, unknown>> => {
+    emitProgress(opts.onProgress, { percent: 90, stage: "doctor", message: "Running doctor check…" })
+    const doctorArgv = [
+      ...py.argvPrefix,
+      join(ws, "scripts", "nwn2check.py"),
+      "--doctor",
+      "--game-dir",
+      gameDir,
+      "--json",
+    ]
+    const doctor = await runCommand(doctorArgv, {
+      cwd: ws,
+      env: opts.env,
+      signal: opts.signal,
+      timeoutMs: doctorTimeout,
+      onChunk: toolchainChunkHandler(opts, "doctor", 95),
+    })
+    try {
+      return extractJson<Record<string, unknown>>(doctor.stdout)
+    } catch {
+      // A zero-exit doctor without JSON still completed; surface its text.
+      return { ok: true, raw: doctor.stdout.trim(), verified_toolchains: [] }
+    }
+  }
+
+  const doctorOk = (d: Record<string, unknown>): boolean =>
+    d.ok === true && Array.isArray(d.verified_toolchains) && d.verified_toolchains.length > 0
+
+  const runSetupScript = async (): Promise<void> => {
+    emitProgress(opts.onProgress, {
+      percent: 35,
+      stage: "installing-toolchain",
+      message: "Installing toolchain…",
+    })
+    const setupArgv = [...py.argvPrefix, join(ws, "scripts", "setup_toolchain.py"), "--dest", join(ws, ".tools")]
+    // Line-buffer stdout so `[download] <name>: <pct>% ...` lines from
+    // setup_toolchain.py become smooth 38..85% progress updates.
+    let lineBuffer = ""
+    const handleChunk = toolchainChunkHandler(opts, "installing-toolchain", 50)
+    await runCommand(setupArgv, {
+      cwd: ws,
+      env: opts.env,
+      signal: opts.signal,
+      timeoutMs: setupTimeout,
+      inactivityTimeoutMs,
+      onChunk: (chunk, stream) => {
+        handleChunk(chunk, stream)
+        if (stream !== "stdout") return
+        lineBuffer += chunk
+        let nl = lineBuffer.indexOf("\n")
+        while (nl >= 0) {
+          const line = lineBuffer.slice(0, nl).trim()
+          lineBuffer = lineBuffer.slice(nl + 1)
+          const m = line.match(/^\[download\]\s+(.+?):\s+(\d+(?:\.\d+)?)%/i)
+          if (m) {
+            const pct = Math.min(100, Math.max(0, Number(m[2])))
+            emitProgress(opts.onProgress, {
+              percent: Math.round(38 + (pct / 100) * (85 - 38)),
+              stage: "installing-toolchain",
+              message: line,
+            })
+          }
+          nl = lineBuffer.indexOf("\n")
+        }
+      },
+    })
+  }
 
   if (!opts.skipSetup) {
     let hasCl = false
@@ -1485,26 +1612,33 @@ export async function ensureToolchain(
     } catch {
       hasCl = false
     }
-    if (hasCl) {
+    if (hasCl && !opts.skipDoctor) {
+      // cl.exe present is not proof the toolchain verified (the DirectX SDK
+      // or a hash may be missing): ALWAYS doctor-verify before skipping.
+      const doctor = await runDoctor()
+      if (doctorOk(doctor)) {
+        emitProgress(opts.onProgress, {
+          percent: 100,
+          stage: "done",
+          message: "Toolchain verified (cl.exe + doctor); skipping setup",
+        })
+        return doctor
+      }
+      emitProgress(opts.onProgress, {
+        percent: 35,
+        stage: "installing-toolchain",
+        message: "Toolchain check failed; (re)installing…",
+      })
+      await runSetupScript()
+    } else if (hasCl) {
+      // Callers that explicitly skip the doctor keep the old fast path.
       emitProgress(opts.onProgress, {
         percent: 35,
         stage: "installing-toolchain",
         message: "Toolchain already installed (cl.exe present); skipping setup",
       })
     } else {
-      emitProgress(opts.onProgress, {
-        percent: 35,
-        stage: "installing-toolchain",
-        message: "Installing toolchain…",
-      })
-      const setupArgv = [...py.argvPrefix, join(ws, "scripts", "setup_toolchain.py"), "--dest", join(ws, ".tools")]
-      await runCommand(setupArgv, {
-        cwd: ws,
-        env: opts.env,
-        signal: opts.signal,
-        timeoutMs: setupTimeout,
-        onChunk: toolchainChunkHandler(opts, "installing-toolchain", 50),
-      })
+      await runSetupScript()
     }
   }
 
@@ -1513,33 +1647,19 @@ export async function ensureToolchain(
     return { ok: true, skipped_doctor: true }
   }
 
-  emitProgress(opts.onProgress, { percent: 90, stage: "doctor", message: "Running doctor check…" })
-  const gameDir = opts.gameDir ?? join(ws, "game_data", "bin")
-  const doctorArgv = [
-    ...py.argvPrefix,
-    join(ws, "scripts", "nwn2check.py"),
-    "--doctor",
-    "--game-dir",
-    gameDir,
-    "--json",
-  ]
-  const doctor = await runCommand(doctorArgv, {
-    cwd: ws,
-    env: opts.env,
-    signal: opts.signal,
-    timeoutMs: doctorTimeout,
-    onChunk: toolchainChunkHandler(opts, "doctor", 95),
-  })
-
-  let parsed: Record<string, unknown>
-  try {
-    parsed = extractJson<Record<string, unknown>>(doctor.stdout)
-  } catch {
-    // A zero-exit doctor without JSON still completed; surface its text.
-    parsed = { ok: true, raw: doctor.stdout.trim(), verified_toolchains: [] }
+  const doctor = await runDoctor()
+  if (!doctorOk(doctor)) {
+    const problems = Array.isArray(doctor.problems)
+      ? (doctor.problems as unknown[]).map((p) => String(p)).join("; ")
+      : typeof doctor.message === "string"
+        ? doctor.message
+        : "doctor reported the toolchain as not ready"
+    throw new Error(
+      `Toolchain doctor check failed (ok=${String(doctor.ok)}, verified_toolchains=${JSON.stringify(doctor.verified_toolchains ?? [])}): ${problems}`,
+    )
   }
   emitProgress(opts.onProgress, { percent: 100, stage: "done", message: "Doctor check complete" })
-  return parsed
+  return doctor
 }
 
 // ---------------------------------------------------------------------------
@@ -1609,4 +1729,238 @@ export async function runReportCaps(
   const caps = extractJson<Record<string, unknown>>(result.stdout)
   emitProgress(opts.onProgress, { percent: 100, stage: "done", message: "Capabilities reported" })
   return caps
+}
+
+// ---------------------------------------------------------------------------
+// §3.5 Manual toolchain-installer import (Issue 2): pinned downloads
+// ---------------------------------------------------------------------------
+
+/** Pinned toolchain installer metadata (must match `scripts/setup_toolchain.py` `FILES`). */
+export const TOOLCHAIN_INSTALLERS = [
+  {
+    name: "VC.iso",
+    url: "https://download.microsoft.com/download/A/9/1/A91D6B2B-A798-47DF-9C7E-A97854B7DD18/VC.iso",
+    hash_algo: "sha256",
+    hash: "5ae700d0285d94ec6df23828c7dc9f5634cd250363bed72e486916af22ff9545",
+  },
+  {
+    name: "VS80sp1-KB926748-X86-INTL.exe",
+    url: "https://archive.org/download/vs80sp1-all-langs/SP1/ForExpress/vs80sp1-VC-kb926748-x86-intl_8b9a0172efad64774aa122f29e093ad2043b308d.exe",
+    hash_algo: "sha1",
+    hash: "8b9a0172efad64774aa122f29e093ad2043b308d",
+  },
+  {
+    name: "dxsdk_apr2006.exe",
+    url: "https://archive.org/download/dxsdk_apr2006/dxsdk_apr2006.exe",
+    hash_algo: "sha1",
+    hash: "67b6a521ad5f4ac1a96a406243c67f877f337bf8",
+  },
+] as const
+
+export type ToolchainInstallerName = (typeof TOOLCHAIN_INSTALLERS)[number]["name"]
+
+export interface ToolchainInstallerStatus {
+  name: string
+  url: string
+  hash_algo: string
+  hash: string
+  ready: boolean
+  bytes: number
+  part_bytes: number
+  path?: string
+  error?: string
+}
+
+function toolchainDownloadsDir(workspace: string): string {
+  return join(resolve(workspace), ".tools", "downloads")
+}
+
+async function hashFileStream(path: string, algo: string): Promise<string> {
+  const hash = createHash(algo)
+  const stream = createReadStream(path)
+  for await (const chunk of stream) {
+    hash.update(chunk as Buffer)
+  }
+  return hash.digest("hex")
+}
+
+/** In-memory cache: `(path,size,mtimeMs)` -> verified hash result, so status polls stay O(1). */
+const verifiedHashCache = new Map<string, { size: number; mtimeMs: number; ok: boolean }>()
+
+async function isInstallerReady(path: string, algo: string, expectedHash: string): Promise<boolean> {
+  let st
+  try {
+    st = await stat(path)
+  } catch {
+    return false
+  }
+  if (!st.isFile() || st.size <= 0) return false
+  const key = `${resolve(path)}:${algo}:${expectedHash}`
+  const cached = verifiedHashCache.get(key)
+  if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) return cached.ok
+  let ok = false
+  try {
+    ok = (await hashFileStream(path, algo)).toLowerCase() === expectedHash.toLowerCase()
+  } catch {
+    ok = false
+  }
+  verifiedHashCache.set(key, { size: st.size, mtimeMs: st.mtimeMs, ok })
+  return ok
+}
+
+async function statSize(path: string): Promise<number> {
+  try {
+    const st = await stat(path)
+    return st.isFile() ? st.size : 0
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * Report `.tools/downloads/` state for the manual-import UI. `ready` means the
+ * hash-verified file is present; `part_bytes` is an O(1) stat of `<name>.part`.
+ */
+export async function getToolchainDownloadsStatus(
+  workspace: string,
+): Promise<{ downloads_dir: string; installers: ToolchainInstallerStatus[] }> {
+  const downloadsDir = toolchainDownloadsDir(workspace)
+  const installers: ToolchainInstallerStatus[] = []
+  for (const spec of TOOLCHAIN_INSTALLERS) {
+    const finalPath = join(downloadsDir, spec.name)
+    const partPath = `${finalPath}.part`
+    const [ready, bytes, partBytes] = await Promise.all([
+      isInstallerReady(finalPath, spec.hash_algo, spec.hash),
+      statSize(finalPath),
+      statSize(partPath),
+    ])
+    installers.push({
+      name: spec.name,
+      url: spec.url,
+      hash_algo: spec.hash_algo,
+      hash: spec.hash,
+      ready,
+      bytes,
+      part_bytes: partBytes,
+      ...(ready ? { path: finalPath } : {}),
+    })
+  }
+  return { downloads_dir: downloadsDir, installers }
+}
+
+export type ImportToolchainInstallerInput =
+  | { path: string; filename?: string }
+  | { filename: string; offset: number; total: number; chunk: Uint8Array; finish?: boolean }
+
+function assertSafeInstallerFilename(filename: string): void {
+  if (
+    !filename ||
+    filename.includes("..") ||
+    filename.includes("/") ||
+    filename.includes("\\") ||
+    filename.includes("\0") ||
+    basename(filename) !== filename
+  ) {
+    throw new Error(`Invalid toolchain installer filename: ${filename}`)
+  }
+}
+
+function toolchainSpecForFilename(filename: string): (typeof TOOLCHAIN_INSTALLERS)[number] {
+  const spec = TOOLCHAIN_INSTALLERS.find((s) => s.name === filename)
+  if (!spec) {
+    throw new Error(
+      `Unknown toolchain installer filename: ${filename} (expected one of ${TOOLCHAIN_INSTALLERS.map((s) => s.name).join(", ")})`,
+    )
+  }
+  return spec
+}
+
+async function verifyAndPromotePart(
+  partPath: string,
+  finalPath: string,
+  spec: (typeof TOOLCHAIN_INSTALLERS)[number],
+): Promise<{ name: string; path: string; bytes: number; ready: boolean }> {
+  const actual = (await hashFileStream(partPath, spec.hash_algo)).toLowerCase()
+  if (actual !== spec.hash.toLowerCase()) {
+    await rm(partPath, { force: true }).catch(() => undefined)
+    throw new Error(`${spec.hash_algo}_mismatch: ${spec.name} expected ${spec.hash}, got ${actual}`)
+  }
+  const st = await stat(partPath)
+  await rename(partPath, finalPath)
+  verifiedHashCache.set(`${resolve(finalPath)}:${spec.hash_algo}:${spec.hash}`, {
+    size: st.size,
+    mtimeMs: st.mtimeMs,
+    ok: true,
+  })
+  return { name: spec.name, path: finalPath, bytes: st.size, ready: true }
+}
+
+/**
+ * Import a toolchain installer into `.tools/downloads/`:
+ * - local-file form `{ path, filename? }`: validates the basename against the
+ *   allowlist, verifies the hash, stages via `.part` + atomic rename;
+ * - chunked form `{ filename, offset, total, chunk, finish? }`: writes at
+ *   `offset` into `<name>.part` (offset 0 truncates), promotes on finish.
+ * Throws `sha1_mismatch`/`sha256_mismatch` (and removes `.part`) on bad hash.
+ */
+export async function importToolchainInstaller(
+  workspace: string,
+  input: ImportToolchainInstallerInput,
+): Promise<{ name: string; path: string; bytes: number; ready: boolean }> {
+  const downloadsDir = toolchainDownloadsDir(workspace)
+  await mkdir(downloadsDir, { recursive: true })
+
+  if ("path" in input && typeof input.path === "string") {
+    const srcPath = resolve(input.path)
+    let st
+    try {
+      st = await stat(srcPath)
+    } catch {
+      throw new Error(`Toolchain installer source file not found: ${input.path}`)
+    }
+    if (!st.isFile()) throw new Error(`Toolchain installer source is not a file: ${input.path}`)
+    const wantName = input.filename ?? basename(srcPath)
+    assertSafeInstallerFilename(wantName)
+    const spec = toolchainSpecForFilename(wantName)
+    const partPath = join(downloadsDir, `${spec.name}.part`)
+    await copyFile(srcPath, partPath)
+    return verifyAndPromotePart(partPath, join(downloadsDir, spec.name), spec)
+  }
+
+  const chunked = input as { filename: string; offset: number; total: number; chunk: Uint8Array; finish?: boolean }
+  const filename = chunked.filename
+  assertSafeInstallerFilename(filename)
+  const spec = toolchainSpecForFilename(filename)
+  const offset = chunked.offset
+  const total = chunked.total
+  if (!Number.isFinite(offset) || offset < 0) throw new Error(`Invalid chunk offset: ${offset}`)
+  if (!Number.isFinite(total) || total <= 0) throw new Error(`Invalid chunk total: ${total}`)
+  if (offset > total) throw new Error(`Invalid chunk offset ${offset} exceeds total ${total}`)
+  const chunk = chunked.chunk ?? new Uint8Array(0)
+  const partPath = join(downloadsDir, `${spec.name}.part`)
+  const finalPath = join(downloadsDir, spec.name)
+  const handle = await open(partPath, offset === 0 ? "w" : "r+").catch(async () => {
+    if (offset === 0) throw new Error(`Cannot create ${partPath}`)
+    return open(partPath, "w")
+  })
+  try {
+    if (offset > 0) {
+      const st = await handle.stat()
+      if (st.size < offset) {
+        throw new Error(`Chunk offset ${offset} beyond partial file size ${st.size} for ${spec.name}`)
+      }
+    }
+    await handle.write(chunk, 0, chunk.length, offset)
+  } finally {
+    await handle.close()
+  }
+  const received = await statSize(partPath)
+  const isFinish = chunked.finish === true || offset + chunk.length >= total
+  if (!isFinish) {
+    return { name: spec.name, path: partPath, bytes: received, ready: false }
+  }
+  if (received !== total) {
+    throw new Error(`Incomplete toolchain installer upload for ${spec.name}: received ${received} of ${total} bytes`)
+  }
+  return verifyAndPromotePart(partPath, finalPath, spec)
 }

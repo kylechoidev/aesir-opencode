@@ -101,7 +101,7 @@ class ApiError extends Error {
  * Small JSON fetch with timeout. Throws ApiError with the server's friendly
  * message ({error:{code,message}} or {message}) when available.
  */
-async function api(path, { method = "GET", body, timeoutMs = 30000 } = {}) {
+async function api(path, { method = "GET", body, timeoutMs = 30000, cache } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   let res;
@@ -115,6 +115,7 @@ async function api(path, { method = "GET", body, timeoutMs = 30000 } = {}) {
       method,
       signal: ctrl.signal,
       credentials: "same-origin",
+      ...(cache ? { cache } : {}),
       headers: {
         Accept: "application/json",
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -171,6 +172,7 @@ const els = {
   communityFill: $("community-fill"),
   communityDetail: $("community-detail"),
   communityHelpers: $("community-helpers"),
+  progressUpdated: $("progress-updated"),
 
   gameBadge: $("game-badge"),
   gamePath: $("game-path"),
@@ -186,6 +188,16 @@ const els = {
   kitFill: $("kit-fill"),
   kitMsg: $("kit-msg"),
   setupKit: $("setup-kit"),
+  manualInstallersDetails: $("manual-installers-details"),
+  downloadsDirPath: $("downloads-dir-path"),
+  copyDownloadsPath: $("copy-downloads-path"),
+  installerList: $("installer-list"),
+  importInstallerFile: $("import-installer-file"),
+  importInstallerTarget: $("import-installer-target"),
+  importInstallerFileBtn: $("import-installer-file-btn"),
+  importInstallerPath: $("import-installer-path"),
+  importInstallerPathBtn: $("import-installer-path-btn"),
+  importInstallerMsg: $("import-installer-msg"),
 
   pairBadge: $("pair-badge"),
   pairStart: $("pair-start"),
@@ -198,7 +210,7 @@ const els = {
   saveAesirKey: $("save-aesir-key"),
 
   providerSelect: $("provider-select"),
-  metaHelp: $("meta-help"),
+  providerGuide: $("provider-guide"),
   providerHelp: $("provider-help"),
   modelSelect: $("model-select"),
   btnRefreshModels: $("btn-refresh-models"),
@@ -274,6 +286,11 @@ const state = globalThis.__aesirTokenMeterState || {
   phase: "idle",               // running | pausing | paused | idle
   counters: { matches: 0, bytes: 0, assists: 0 },
   helpers: null,               // community active helpers (from progress)
+  serverHelpers: null,         // server_active_helpers (null = server omitted it)
+  localHelpers: 0,             // local_active_helpers (this device's running workers)
+  progressUpdatedAt: 0,        // wall-clock of the last successful /aesir/progress load
+  progressTimer: null,         // single 15s/30s community-progress polling timer
+  progressDebounce: null,      // debounced loadProgress() after a match event
   gameFolder: "",              // last verified folder (if any)
   gameOk: false,
   accountSig: "",
@@ -439,11 +456,39 @@ function isFatalErrorEvent(ev, message) {
   return false;
 }
 
+/** Local running helper count this device is responsible for (never 0-fakes). */
+function localRunningCount() {
+  if (state.running) {
+    return Math.max(state.workerSlots.length || 0, readWorkerCount() || 0, 1);
+  }
+  return Math.max(0, Math.round(Number(state.localHelpers) || 0));
+}
+
+/**
+ * ACTIVE HELPERS tile value. `state.helpers` is the server's max(community,
+ * local) aggregate when it answers; while we're running we never show less
+ * than our own local worker count, and before any progress has loaded we
+ * keep "—" rather than faking a "0".
+ */
+function displayedHelpers() {
+  const server = typeof state.helpers === "number" && Number.isFinite(state.helpers)
+    ? Math.max(0, Math.round(state.helpers))
+    : null;
+  const local = localRunningCount();
+  if (server === null) return state.running ? local : null;
+  return Math.max(server, local);
+}
+
 function updateTiles() {
   if (els.tileFunctions) els.tileFunctions.textContent = fmtInt(state.counters.matches);
   if (els.tileBytes) els.tileBytes.textContent = formatBytes(state.counters.bytes);
   if (els.tileAssists) els.tileAssists.textContent = fmtInt(state.counters.assists);
-  if (els.tileHelpers) els.tileHelpers.textContent = state.helpers === null ? "—" : fmtInt(state.helpers);
+  if (els.tileHelpers) {
+    const shown = displayedHelpers();
+    els.tileHelpers.textContent = shown === null ? "—" : fmtInt(shown);
+    els.tileHelpers.title = "Active helper workers across the community (15-min window) + your local running helpers";
+  }
+  updateProgressFreshness();
   updateLiveStatus();
 }
 
@@ -792,6 +837,7 @@ function tickLiveClocks() {
   const elapsed = fmtElapsed(sessionElapsedMs());
   if (els.liveElapsed) els.liveElapsed.textContent = elapsed;
   if (els.graphLiveElapsed) els.graphLiveElapsed.textContent = elapsed;
+  updateProgressFreshness();
   if (els.helperCards) {
     for (const t of els.helperCards.querySelectorAll(".helper-timer")) {
       const since = Number(t.dataset.since) || Date.now();
@@ -1166,9 +1212,106 @@ function friendlyWorkerProgress(ev, message) {
 
 /* -------------------------------------------------------- community progress */
 
+/**
+ * First finite numeric value among `keys` on `obj` (or undefined).
+ * Unlike `Number(pick(...)) || …`, a legitimate `0` is a real answer and
+ * must NOT fall through to the next candidate or to NaN.
+ */
+function pickFinite(obj, keys) {
+  for (const k of keys) {
+    const v = obj && typeof obj === "object" ? obj[k] : undefined;
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+  }
+  return undefined;
+}
+
+/** Freshness badge text ("Live · updated just now" / "Updated 15s ago"). */
+function updateProgressFreshness() {
+  const el = els.progressUpdated;
+  if (!el) return;
+  const at = state.progressUpdatedAt;
+  if (!at) {
+    el.textContent = "Live · loading…";
+    return;
+  }
+  const secs = Math.max(0, Math.round((Date.now() - at) / 1000));
+  el.textContent = secs < 5
+    ? "Live · updated just now"
+    : secs < 90
+      ? `Updated ${secs}s ago`
+      : `Updated ${clock(at)}`;
+}
+
+/** Debounced progress refresh (match events can arrive in bursts). */
+function scheduleProgressRefresh() {
+  clearTimeout(state.progressDebounce);
+  state.progressDebounce = setTimeout(() => {
+    state.progressDebounce = null;
+    loadProgress().catch(() => {});
+  }, 1500);
+}
+
+/**
+ * Single community-progress polling timer: 15s while helping, 30s while
+ * idle. Re-armed whenever `state.running` flips (see renderPool) so there
+ * is never more than one outstanding timer.
+ */
+function armProgressPoll() {
+  if (state.progressTimer) clearTimeout(state.progressTimer);
+  state.progressTimer = null;
+  const delay = state.running ? 15000 : 30000;
+  state.progressTimer = setTimeout(async () => {
+    state.progressTimer = null;
+    await loadProgress().catch(() => {});
+    armProgressPoll();
+  }, delay);
+}
+
+function renderCommunity(src, binaries) {
+  const sumBinaries = (keys) =>
+    binaries
+      ? binaries.reduce((acc, b) => {
+          for (const k of keys) {
+            const v = b && typeof b === "object" ? b[k] : undefined;
+            if (typeof v === "number" && Number.isFinite(v)) return acc + v;
+          }
+          return acc;
+        }, 0)
+      : NaN;
+
+  const funcsMatched = pickFinite(src, ["functions_matched", "matched_functions", "functionsMatched", "funcs_matched", "matched"])
+    ?? sumBinaries(["verified", "units_verified", "functions_matched"]);
+  const funcsTotal = pickFinite(src, ["functions_total", "total_functions", "functionsTotal", "funcs_total", "total"])
+    ?? sumBinaries(["units", "functions_total", "total"]);
+  const bytesMatched = pickFinite(src, ["bytes_matched", "matched_bytes", "bytesMatched"])
+    ?? sumBinaries(["verified_bytes", "bytes", "bytes_matched"]);
+  const bytesTotal = pickFinite(src, ["bytes_total", "total_bytes", "bytesTotal"])
+    ?? sumBinaries(["bytes_total", "bytes"]);
+
+  let pct = pickFinite(src, ["pct", "percent", "percentage", "progress_pct", "completion_pct", "progress_percent"]);
+  if (pct === undefined) {
+    if (Number.isFinite(bytesTotal) && bytesTotal > 0 && Number.isFinite(bytesMatched)) pct = (bytesMatched / bytesTotal) * 100;
+    else if (Number.isFinite(funcsTotal) && funcsTotal > 0 && Number.isFinite(funcsMatched)) pct = (funcsMatched / funcsTotal) * 100;
+    else pct = NaN;
+  }
+
+  if (Number.isFinite(pct)) {
+    const shown = pct >= 99.95 ? "100%" : `${pct.toFixed(1).replace(/\.0$/, "")}%`;
+    els.communityPct.textContent = shown;
+    setBar(els.communityBar, els.communityFill, pct);
+    const parts = [];
+    if (Number.isFinite(funcsTotal) && funcsTotal > 0) parts.push(`${fmtInt(funcsMatched)} of ${fmtInt(funcsTotal)} functions`);
+    if (Number.isFinite(bytesTotal) && bytesTotal > 0) parts.push(`${formatBytes(bytesMatched)} of ${formatBytes(bytesTotal)} recovered`);
+    els.communityDetail.textContent = parts.length ? parts.join(" · ") : "Recovery in progress — thank you, helpers!";
+  } else {
+    els.communityPct.textContent = "Underway";
+    els.communityDetail.textContent = "The community is restoring NWN2 function by function.";
+  }
+}
+
 async function loadProgress() {
   try {
-    const payload = await apiAny(["/aesir/progress", "/api/v1/progress"], { timeoutMs: 15000 });
+    const payload = await apiAny(["/aesir/progress", "/api/v1/progress"], { timeoutMs: 15000, cache: "no-store" });
     const d = unwrap(payload);
     const src = (d && typeof d === "object" && (d.progress ?? d.community ?? d.stats)) || d;
 
@@ -1176,59 +1319,30 @@ async function loadProgress() {
     // flat counters, but if a raw coordinator shape ever reaches the UI
     // again, sum it here instead of rendering NaN/"Underway".
     const binaries = Array.isArray(src && src.binaries) ? src.binaries : null;
-    const sumBinaries = (keys) =>
-      binaries
-        ? binaries.reduce((acc, b) => {
-            for (const k of keys) {
-              const v = b && typeof b === "object" ? b[k] : undefined;
-              if (typeof v === "number" && Number.isFinite(v)) return acc + v;
-            }
-            return acc;
-          }, 0)
-        : NaN;
 
-    const funcsMatched =
-      Number(pick(src, ["functions_matched", "matched_functions", "functionsMatched", "funcs_matched", "matched"])) ||
-      sumBinaries(["verified", "units_verified", "functions_matched"]);
-    const funcsTotal =
-      Number(pick(src, ["functions_total", "total_functions", "functionsTotal", "funcs_total", "total"])) ||
-      sumBinaries(["units", "functions_total", "total"]);
-    const bytesMatched =
-      Number(pick(src, ["bytes_matched", "matched_bytes", "bytesMatched"])) ||
-      sumBinaries(["verified_bytes", "bytes", "bytes_matched"]);
-    const bytesTotal =
-      Number(pick(src, ["bytes_total", "total_bytes", "bytesTotal"])) || sumBinaries(["bytes_total", "bytes"]);
-    const helpers = pick(src, ["active_helpers", "helpers_online", "online_helpers", "activeHelpers", "helpers", "contributors_online"]);
+    const helpers = pickFinite(src, ["active_helpers", "helpers_online", "online_helpers", "activeHelpers", "helpers", "contributors_online"]);
+    const serverHelpers = pickFinite(src, ["server_active_helpers"]);
+    const localHelpers = pickFinite(src, ["local_active_helpers"]);
+    if (serverHelpers !== undefined) state.serverHelpers = Math.max(0, Math.round(serverHelpers));
+    if (localHelpers !== undefined) state.localHelpers = Math.max(0, Math.round(localHelpers));
+    if (helpers !== undefined) state.helpers = Math.max(0, Math.round(helpers));
+    else if (serverHelpers !== undefined) state.helpers = serverHelpers;
+    else if (state.helpers === null && state.running) state.helpers = 0; // displayedHelpers() floors at local count
 
-    let pct = Number(pick(src, ["pct", "percent", "percentage", "progress_pct", "completion_pct", "progress_percent"]));
-    if (!(pct >= 0)) {
-      if (bytesTotal > 0) pct = (bytesMatched / bytesTotal) * 100;
-      else if (funcsTotal > 0) pct = (funcsMatched / funcsTotal) * 100;
-      else pct = NaN;
-    }
+    state.progressUpdatedAt = Date.now();
 
-    if (Number.isFinite(helpers)) {
-      state.helpers = Number(helpers);
-      updateTiles();
+    renderCommunity(src, binaries);
+    if (helpers !== undefined || serverHelpers !== undefined) {
+      const shown = displayedHelpers();
+      els.communityHelpers.textContent = shown === null ? "" : `${fmtInt(shown)} helpers online now`;
     }
-
-    if (Number.isFinite(pct)) {
-      const shown = pct >= 99.95 ? "100%" : `${pct.toFixed(1).replace(/\.0$/, "")}%`;
-      els.communityPct.textContent = shown;
-      setBar(els.communityBar, els.communityFill, pct);
-      const parts = [];
-      if (funcsTotal > 0) parts.push(`${fmtInt(funcsMatched)} of ${fmtInt(funcsTotal)} functions`);
-      if (bytesTotal > 0) parts.push(`${formatBytes(bytesMatched)} of ${formatBytes(bytesTotal)} recovered`);
-      els.communityDetail.textContent = parts.length ? parts.join(" · ") : "Recovery in progress — thank you, helpers!";
-    } else {
-      els.communityPct.textContent = "Underway";
-      els.communityDetail.textContent = "The community is restoring NWN2 function by function.";
-    }
-    if (Number.isFinite(helpers)) {
-      els.communityHelpers.textContent = `${fmtInt(helpers)} helpers online now`;
-    }
+    updateTiles();
   } catch (e) {
-    els.communityDetail.textContent = "Community progress will appear when the helper connects.";
+    // Keep "—" rather than a fake "0" until the first successful load lands.
+    if (!state.progressUpdatedAt) {
+      els.communityDetail.textContent = "Community progress will appear when the helper connects.";
+    }
+    updateProgressFreshness();
     logTech("info", `Community progress unavailable: ${e.message}`);
   }
 }
@@ -1424,10 +1538,22 @@ async function browseForGame() {
 
 /* ------------------------------------------------------------- kit setup */
 
+/** Which pieces are still missing (“VC8 compiler (cl.exe)”, “DirectX … SDK”). */
+function missingKitPieces(setup) {
+  const missing = [];
+  if (setup.cl_ready === false) missing.push("VC8 compiler (cl.exe)");
+  if (setup.dxsdk_ready === false) missing.push("DirectX Apr 2006 SDK");
+  return missing;
+}
+
 function renderKit(setup) {
   if (!setup || typeof setup !== "object") return;
   const pct = Number(setup.pct ?? setup.percent ?? 0) || 0;
   const stage = String(setup.stage ?? "idle");
+  const toolchainOk = setup.toolchain_ok === true;
+
+  // Accent the downloads path whenever the server tells us where it is.
+  if (setup.downloads_dir) setDownloadsDir(setup.downloads_dir);
 
   if (stage === "running") {
     setPill(els.kitBadge, "Setting up…", "gold");
@@ -1436,34 +1562,56 @@ function renderKit(setup) {
     if (setup.message) setMsg(els.kitMsg, setup.message);
     return;
   }
-  if (stage === "done") {
-    const ok = setup.toolchain_ok === true || (setup.doctor && setup.doctor.ok === true);
-    setPill(els.kitBadge, ok ? "Ready ✓" : "Almost — check details", ok ? "ok" : "warn");
-    setBar(els.kitBar, els.kitFill, ok ? 100 : pct);
-    els.kitPct.textContent = ok ? "100%" : `${Math.round(pct)}%`;
-    setMsg(els.kitMsg, setup.message || (ok ? "Compiler & checker kit ready." : "Setup finished — see the Technical Log if anything looks off."), ok ? "ok" : "warn");
-    stopSetupPoll();
-    return;
-  }
   if (stage === "failed") {
     setPill(els.kitBadge, "Setup hit a snag", "err");
     setBar(els.kitBar, els.kitFill, pct);
     els.kitPct.textContent = `${Math.round(pct)}%`;
-    setMsg(els.kitMsg, setup.message || "Setup didn't finish — press the button to try again, or open the Technical Log.", "err");
+    setMsg(els.kitMsg, setup.message || "Setup didn't finish — press Set Up Automatically to try again (partial downloads resume automatically), or open the manual import panel below.", "err");
+    // Downloads that time out deserve the manual panel up front.
+    const msg = String(setup.message || "");
+    if (/download|timed?\s*out|throttl|archive\.org|ECONN|network|fetch/i.test(msg)) openManualInstallers();
     stopSetupPoll();
     return;
   }
-  // idle
-  if (setup.toolchain_ok === true) {
+  if (stage === "done") {
+    // "Ready ✓" is only honest when the toolchain genuinely verifies —
+    // a leftover kit_version with toolchain_ok=false is still incomplete.
+    const ok = toolchainOk;
+    if (ok) {
+      setPill(els.kitBadge, "Ready ✓", "ok");
+      setBar(els.kitBar, els.kitFill, 100);
+      els.kitPct.textContent = "100%";
+      setMsg(els.kitMsg, setup.message || "Compiler & checker kit ready.", "ok");
+    } else {
+      const missing = missingKitPieces(setup);
+      setPill(els.kitBadge, "Incomplete", "warn");
+      setBar(els.kitBar, els.kitFill, pct);
+      els.kitPct.textContent = pct > 0 ? `${Math.round(pct)}%` : "—";
+      const hint = missing.length
+        ? `Still missing: ${missing.join(" + ")}. Press “Set Up Automatically” below to finish — partial downloads resume automatically.`
+        : "Setup finished but the toolchain isn't verified yet — press “Set Up Automatically” to finish.";
+      setMsg(els.kitMsg, setup.message ? `${setup.message} ${hint}` : hint, "warn");
+    }
+    stopSetupPoll();
+    return;
+  }
+  // idle — toolchain_ok (not kit presence) decides readiness.
+  if (toolchainOk) {
     setPill(els.kitBadge, "Ready ✓", "ok");
     setBar(els.kitBar, els.kitFill, 100);
     els.kitPct.textContent = "100%";
     if (setup.message) setMsg(els.kitMsg, setup.message, "ok");
   } else if (!els.kitBadge.textContent.includes("Setting up")) {
-    setPill(els.kitBadge, "Not set up yet", "");
+    setPill(els.kitBadge, "Not set up", "");
     if (!state.setupPoll) {
       setBar(els.kitBar, els.kitFill, pct);
       els.kitPct.textContent = pct > 0 ? `${Math.round(pct)}%` : "—";
+    }
+    const missing = missingKitPieces(setup);
+    if (missing.length) {
+      setMsg(els.kitMsg, `Still missing: ${missing.join(" + ")}. Press “Set Up Automatically” to download & finish — or open “Slow download? Resume or import installers manually” below.`, "warn");
+    } else if (!els.kitMsg.textContent) {
+      setMsg(els.kitMsg, "Press “Set Up Automatically” and we’ll take care of the rest.");
     }
   }
 }
@@ -1482,6 +1630,216 @@ function stopSetupPoll() {
   if (state.setupPoll) {
     clearInterval(state.setupPoll);
     state.setupPoll = null;
+  }
+}
+
+function openManualInstallers() {
+  if (els.manualInstallersDetails) els.manualInstallersDetails.open = true;
+}
+
+/* ------------------------------------------------ manual installer import */
+
+/** The three pinned toolchain installers (mirrors the server manifest). */
+const TOOLCHAIN_INSTALLER_NAMES = ["VC.iso", "VS80sp1-KB926748-X86-INTL.exe", "dxsdk_apr2006.exe"];
+const DXSDK_ARCHIVE_URL = "https://archive.org/details/dxsdk_apr2006";
+
+function safeInstallerUrl(u) {
+  try {
+    const url = new URL(String(u));
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+function setDownloadsDir(dir) {
+  const text = String(dir ?? "").trim();
+  if (!text || !els.downloadsDirPath) return;
+  els.downloadsDirPath.value = scrub(text);
+}
+
+function installerStatusBadge(row) {
+  const ready = row.ready === true;
+  const part = Number(row.part_bytes) || 0;
+  const bytes = Number(row.bytes) || 0;
+  if (ready) return `<span class="pill pill-ok">Ready ✓</span>`;
+  if (part > 0) return `<span class="pill pill-warn">Partial ${formatBytes(part)}</span>`;
+  if (bytes > 0) return `<span class="pill pill-warn">Partial ${formatBytes(bytes)}</span>`;
+  return `<span class="pill">Missing</span>`;
+}
+
+function renderDownloads(payload) {
+  const d = unwrap(payload);
+  if (d.downloads_dir) setDownloadsDir(d.downloads_dir);
+  const rows = Array.isArray(d.installers) ? d.installers : [];
+  if (!els.installerList) return;
+  els.installerList.replaceChildren();
+  if (rows.length === 0) {
+    const li = document.createElement("li");
+    li.className = "installer-row";
+    li.textContent = "Installer status unavailable right now — press Set Up Automatically, or check back shortly.";
+    els.installerList.appendChild(li);
+    return;
+  }
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || !row.name) continue;
+    const li = document.createElement("li");
+    li.className = "installer-row";
+    const name = document.createElement("span");
+    name.className = "installer-name";
+    name.textContent = scrub(String(row.name));
+    const badge = document.createElement("span");
+    badge.innerHTML = installerStatusBadge(row);
+    li.append(name, badge);
+    const url = safeInstallerUrl(row.url);
+    if (url) {
+      const a = document.createElement("a");
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.className = "installer-link";
+      a.textContent = "Download ↗";
+      li.appendChild(a);
+    }
+    if (String(row.name).toLowerCase() === "dxsdk_apr2006.exe") {
+      const a = document.createElement("a");
+      a.href = DXSDK_ARCHIVE_URL;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.className = "installer-link";
+      a.textContent = "Archive.org page ↗";
+      li.appendChild(a);
+    }
+    els.installerList.appendChild(li);
+  }
+}
+
+/** GET /aesir/setup/downloads — best-effort; never blocks the page. */
+async function loadDownloads() {
+  try {
+    const payload = await api("/aesir/setup/downloads", { timeoutMs: 15000, cache: "no-store" });
+    renderDownloads(payload);
+    return payload;
+  } catch (e) {
+    logTech("info", `Installer status unavailable: ${e.message}`);
+    return null;
+  }
+}
+
+function setImportMsg(text, kind = "") {
+  setMsg(els.importInstallerMsg, text, kind);
+}
+
+/** Map a user-chosen file onto a pinned installer name. */
+function resolveImportTarget(fileName, chosen) {
+  const target = (chosen || "").trim();
+  if (target) return target;
+  const name = String(fileName || "").trim();
+  if (!name) return "";
+  if (TOOLCHAIN_INSTALLER_NAMES.includes(name)) return name;
+  const lower = name.toLowerCase();
+  // Browser-renamed Archive.org downloads, e.g.
+  // "vs80sp1-VC-kb926748-x86-intl_8b9a0172….exe" → VS80sp1-KB926748-X86-INTL.exe.
+  if (lower.includes("kb926748")) return "VS80sp1-KB926748-X86-INTL.exe";
+  if (lower.includes("dxsdk")) return "dxsdk_apr2006.exe";
+  if (lower.endsWith(".iso")) return "VC.iso";
+  return "";
+}
+
+function importSuccessMsg(name) {
+  return `Imported ${name} ✓ — now press “Set Up Automatically” to finish unpacking.`;
+}
+
+/**
+ * Stream a picked file to the server in 512 KiB chunks (the server enforces
+ * a 1 MiB body limit), then refresh the installer list on the verified copy.
+ */
+async function importFileChunked(file) {
+  const target = resolveImportTarget(file ? file.name : "", els.importInstallerTarget.value);
+  if (!file) throw new Error("Choose a file first (Choose File… above).");
+  if (!target) {
+    throw new Error("Couldn't tell which installer that is — pick the target installer above, then try again.");
+  }
+  const CHUNK = 512 * 1024;
+  const total = file.size;
+  if (!Number.isFinite(total) || total <= 0) throw new Error("That file looks empty — pick the full installer file.");
+
+  setImportMsg(`Importing ${target}: 0%…`);
+  let offset = 0;
+  while (offset < total) {
+    const end = Math.min(total, offset + CHUNK);
+    const finish = end >= total ? 1 : 0;
+    const slice = file.slice(offset, end);
+    const qs = new URLSearchParams({
+      filename: target,
+      offset: String(offset),
+      total: String(total),
+      finish: String(finish),
+    });
+    let res;
+    try {
+      res = await fetch(`/aesir/setup/import-installer?${qs.toString()}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: slice,
+      });
+    } catch {
+      throw new Error("Couldn't reach the local helper to import — is Project Aesir running?");
+    }
+    const text = await res.text().catch(() => "");
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+    if (!res.ok) {
+      const errObj = json && typeof json === "object" ? (json.error ?? json) : null;
+      const serverMsg = scrub((errObj && (errObj.message || errObj.error)) || json?.message || `Import failed (${res.status})`);
+      const code = (errObj && (errObj.code || errObj.error_code)) || "";
+      if (code === "hash_mismatch" || /mismatch/i.test(serverMsg)) {
+        throw new Error(`Hash mismatch for ${target} — the file changed or downloaded incompletely. Please download it again and import the fresh copy.`);
+      }
+      throw new Error(serverMsg);
+    }
+    offset = end;
+    setImportMsg(`Importing ${target}: ${Math.round((offset / total) * 100)}%…`);
+  }
+  await loadDownloads();
+  setMsg(els.importInstallerMsg, importSuccessMsg(target), "ok");
+  addActivity(`Installer imported: ${target} ✓`, "match");
+  logTech("info", `Installer ${target} imported via chunked upload (${formatBytes(total)})`);
+}
+
+/** Instant server-side copy of a file already on this disk (JSON body). */
+async function importPathLocal() {
+  const rawPath = (els.importInstallerPath.value || "").trim();
+  if (!rawPath) {
+    setImportMsg("Paste the full path to the installer on this computer first.", "warn");
+    els.importInstallerPath.focus();
+    return;
+  }
+  const chosen = (els.importInstallerTarget.value || "").trim();
+  const body = { path: rawPath };
+  if (chosen) body.filename = chosen;
+  setImportMsg("Importing from disk…");
+  try {
+    const payload = await api("/aesir/setup/import-installer", { method: "POST", body, timeoutMs: 120000 });
+    const d = unwrap(payload);
+    const name = scrub(String(d.name || chosen || rawPath.split(/[\\/]/).pop() || "installer"));
+    await loadDownloads();
+    setMsg(
+      els.importInstallerMsg,
+      `${importSuccessMsg(name)} (copied in under a second ✓)`,
+      "ok",
+    );
+    addActivity(`Installer imported from disk: ${name} ✓`, "match");
+    logTech("info", `Installer ${name} imported by local path`);
+  } catch (e) {
+    const msgText = String(e.message || "");
+    if ((e instanceof ApiError && e.code === "hash_mismatch") || /mismatch/i.test(msgText)) {
+      setImportMsg(`Hash mismatch — that file isn't the exact pinned installer. Download it again (or pick the right target above) and import the fresh copy.`, "err");
+    } else {
+      setImportMsg(msgText, "err");
+    }
+    logTech("error", `Local-path import failed: ${msgText}`);
   }
 }
 
@@ -1776,11 +2134,75 @@ function applyLiveModels(provider, ids, source = "live") {
   return true;
 }
 
+/**
+ * Per-provider onboarding guide (neutral, signup links + expected prefix).
+ * Rendered whenever ANY provider is selected; no provider is promoted.
+ */
+const PROVIDER_GUIDES = {
+  openrouter: {
+    url: "https://openrouter.ai/keys", label: "openrouter.ai/keys",
+    text: "One account for many models (both free & paid options). Your key starts with sk-or-… — paste it below, then press Test Key to load live models.",
+  },
+  opencode_go: {
+    url: "https://opencode.ai", label: "opencode.ai",
+    text: "Use your OpenCode Go subscription API key from your OpenCode workspace — paste it below, then press Test Key.",
+  },
+  gemini: {
+    url: "https://aistudio.google.com/app/apikey", label: "Google AI Studio",
+    text: "Free key from Google AI Studio (starts with AIza…) — paste it below and press Test Key to load live Gemini models (including gemini-3.8-flash), or type any model in Custom model.",
+  },
+  anthropic: {
+    url: "https://console.anthropic.com/settings/keys", label: "Anthropic Console",
+    text: "Anthropic Console API key (starts with sk-ant-…, needs API credits) — paste it below, then press Test Key.",
+  },
+  openai: {
+    url: "https://platform.openai.com/api-keys", label: "OpenAI Platform",
+    text: "OpenAI Platform API key (starts with sk-…, needs API credits) — paste it below, then press Test Key.",
+  },
+  deepseek: {
+    url: "https://platform.deepseek.com/api_keys", label: "DeepSeek Platform",
+    text: "DeepSeek API key (starts with sk-…) from the DeepSeek API platform — paste it below, then press Test Key.",
+  },
+  meta_ember: {
+    url: "https://dev.meta.ai", label: "dev.meta.ai",
+    text: "Paste your Meta API key below when you're ready, then press Test Key to confirm it works.",
+  },
+  custom: {
+    url: "http://127.0.0.1:11434/v1", label: "your endpoint",
+    text: "Any OpenAI-compatible endpoint (e.g. Ollama http://127.0.0.1:11434/v1, LM Studio, vLLM, or a proxy) — enter the Base URL + Model name below, then press Test Key.",
+  },
+};
+
+function renderProviderGuide(p) {
+  const box = els.providerGuide;
+  if (!box) return;
+  if (!p) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const guide = PROVIDER_GUIDES[p.id] || null;
+  box.hidden = false;
+  box.replaceChildren();
+  const lead = document.createElement("span");
+  lead.textContent = guide
+    ? `${p.name}: ${guide.text} Get a key at `
+    : `${p.name} — paste your API key below (saved securely on this computer, never sent to Project Aesir), then press Test Key. Get a key at `;
+  box.appendChild(lead);
+  if (guide) {
+    const a = document.createElement("a");
+    a.href = guide.url;
+    a.target = "_blank";
+    a.rel = "noopener";
+    a.textContent = `${guide.label} ↗`;
+    box.appendChild(a);
+  }
+}
+
 function updateProviderChrome() {
   const p = currentProvider();
-  // Provider-specific quick tips ONLY when that provider is selected.
-  const isMeta = Boolean(p && p.id === "meta_ember");
-  if (els.metaHelp) els.metaHelp.hidden = !isMeta;
+  // Per-provider guide ONLY when that provider is selected (neutral box).
+  renderProviderGuide(p);
 
   const showBase = Boolean(p && (p.custom.base_url_editable || p.id === "custom"));
   els.customBaseRow.hidden = !showBase;
@@ -2084,6 +2506,13 @@ function renderPool(pool, identity) {
     if (state.sessionStartAt) state.sessionAccumMs += Date.now() - state.sessionStartAt;
     state.sessionStartAt = 0;
   }
+  // Community polling cadence + ACTIVE HELPERS floor follow the run edge:
+  // 15s while helping / 30s idle, and the tile refreshes the very moment
+  // Start/Stop flips so it never disagrees with what we just did.
+  if (running !== wasRunning) {
+    armProgressPoll();
+    updateTiles();
+  }
 
   if (typeof p.matches === "number") state.counters.matches = p.matches;
   if (typeof p.bytes === "number") state.counters.bytes = p.bytes;
@@ -2209,7 +2638,17 @@ function renderAccount(account) {
 function renderSnapshot(status) {
   if (!status || typeof status !== "object") return;
   if (status.setup) {
-    renderKit(status.setup);
+    // /aesir/setup/status carries cl_ready / dxsdk_ready / downloads_dir at
+    // the top level; merge them onto the nested setup view when present so
+    // renderKit's missing-piece hints stay accurate on every path.
+    const merged = { ...status.setup };
+    for (const k of ["cl_ready", "dxsdk_ready", "downloads_dir", "toolchain_ok"]) {
+      if (merged[k] === undefined && status[k] !== undefined) merged[k] = status[k];
+    }
+    if (merged.downloads_dir === undefined && status.setup.downloads_dir !== undefined) merged.downloads_dir = status.setup.downloads_dir;
+    if (merged.toolchain_ok === undefined && status.setup.toolchainOk !== undefined) merged.toolchain_ok = status.setup.toolchainOk;
+    if (merged.toolchain_ok === undefined && merged.ok !== undefined) merged.toolchain_ok = merged.ok === true && merged.stage === "done";
+    renderKit(merged);
     if (status.setup.game) renderGame(status.setup.game);
   }
   if (status.pairing || status.account) renderPairing(status.pairing, status.account);
@@ -2393,6 +2832,7 @@ function routeEvent(ev, eventType = "") {
       setPill(els.kitBadge, "Setting up…", "gold");
       setBar(els.kitBar, els.kitFill, pct);
       els.kitPct.textContent = `${Math.round(pct)}%`;
+      // Live download lines ([download] …) land verbatim in #kit-msg.
       if (message) setMsg(els.kitMsg, message);
       logTech("info", message || `Setup ${Math.round(pct)}%`);
       break;
@@ -2401,18 +2841,28 @@ function routeEvent(ev, eventType = "") {
       stopSetupPoll();
       els.setupKit.disabled = false;
       els.setupKit.textContent = "Set Up Automatically";
-      if (ev.ok) {
-        setPill(els.kitBadge, "Ready ✓", "ok");
-        setBar(els.kitBar, els.kitFill, 100);
-        els.kitPct.textContent = "100%";
-        setMsg(els.kitMsg, message || "Compiler & checker kit ready.", "ok");
-        addActivity("Compiler & checker kit ready ✓", "match");
+      const failed = ev.ok === false || ev.stage === "failed";
+      if (!failed && ev.ok) {
+        // Never claim ready when the server says the toolchain is incomplete.
+        if (ev.toolchain_ok === false) {
+          setPill(els.kitBadge, "Incomplete", "warn");
+          setMsg(els.kitMsg, message || "Setup finished but the toolchain isn't verified yet — press Set Up Automatically to finish (partial downloads resume automatically).", "warn");
+          addActivity("Setup finished but incomplete — press Set Up Automatically to finish.", "progress");
+        } else {
+          setPill(els.kitBadge, "Ready ✓", "ok");
+          setBar(els.kitBar, els.kitFill, 100);
+          els.kitPct.textContent = "100%";
+          setMsg(els.kitMsg, message || "Compiler & checker kit ready.", "ok");
+          addActivity("Compiler & checker kit ready ✓", "match");
+        }
       } else {
         setPill(els.kitBadge, "Setup hit a snag", "err");
-        setMsg(els.kitMsg, message || "Setup didn't finish — press the button to try again.", "err");
+        setMsg(els.kitMsg, message || "Setup didn't finish — press Set Up Automatically to try again (partial downloads resume automatically), or open the manual import panel below.", "err");
+        if (/download|timed?\s*out|throttl|archive\.org|ECONN|network|fetch/i.test(message)) openManualInstallers();
         addActivity(`Setup hit a snag${message ? `: ${message}` : ""}`, "error");
       }
       logTech(ev.ok ? "info" : "error", `Setup done (ok=${Boolean(ev.ok)}): ${message}`);
+      loadDownloads().catch(() => {});
       loadStatus().catch(() => {});
       break;
     }
@@ -2478,6 +2928,7 @@ function routeEvent(ev, eventType = "") {
       if (graph) { try { graph.pulse(1); } catch { /* decorative */ } }
       updateTiles();
       pushGraph();
+      scheduleProgressRefresh();
       addActivity(
         message || `Matched ${ev.fn_name || "a function"}${ev.unit_size ? ` (${fmtInt(ev.unit_size)} bytes)` : ""} — byte-perfect ✓`,
         "match",
@@ -2712,6 +3163,65 @@ function wireEvents() {
 
   els.setupKit.addEventListener("click", () => { startSetup().catch(() => {}); });
 
+  if (els.manualInstallersDetails) {
+    els.manualInstallersDetails.addEventListener("toggle", () => {
+      if (els.manualInstallersDetails.open) loadDownloads().catch(() => {});
+    });
+  }
+  if (els.copyDownloadsPath) {
+    els.copyDownloadsPath.addEventListener("click", async () => {
+      const path = els.downloadsDirPath ? els.downloadsDirPath.value : "";
+      if (!path) {
+        setImportMsg("Downloads folder path isn't known yet — press Set Up Automatically once, or open this panel again in a moment.", "warn");
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(path);
+        setImportMsg(`Copied ${path} ✓`, "ok");
+      } catch {
+        els.downloadsDirPath.select();
+        setImportMsg("Select the path above and copy it (Ctrl+C).", "warn");
+      }
+    });
+  }
+  if (els.importInstallerFileBtn) {
+    els.importInstallerFileBtn.addEventListener("click", async () => {
+      const file = els.importInstallerFile && els.importInstallerFile.files
+        ? els.importInstallerFile.files[0]
+        : null;
+      if (!file) {
+        setImportMsg("Choose a file first (the file picker above), then press Upload File….", "warn");
+        els.importInstallerFile?.focus();
+        return;
+      }
+      els.importInstallerFileBtn.disabled = true;
+      try {
+        await importFileChunked(file);
+      } catch (e) {
+        setImportMsg(String(e.message || e), "err");
+        logTech("error", `File import failed: ${e.message}`);
+      } finally {
+        els.importInstallerFileBtn.disabled = false;
+      }
+    });
+  }
+  if (els.importInstallerPathBtn) {
+    els.importInstallerPathBtn.addEventListener("click", () => {
+      els.importInstallerPathBtn.disabled = true;
+      importPathLocal()
+        .catch(() => {})
+        .finally(() => { els.importInstallerPathBtn.disabled = false; });
+    });
+  }
+  if (els.importInstallerPath) {
+    els.importInstallerPath.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        importPathLocal().catch(() => {});
+      }
+    });
+  }
+
   els.pairStart.addEventListener("click", () => { pairStart().catch(() => {}); });
   els.pairCancel.addEventListener("click", () => { pairCancel().catch(() => {}); });
   els.saveAesirKey.addEventListener("click", () => { saveManualKey().catch(() => {}); });
@@ -2833,6 +3343,9 @@ async function init() {
   renderTokenMeter();
   setPill(els.gameBadge, "Checking…", "");
   setPill(els.kitBadge, "Not checked yet", "");
+  updateProgressFreshness();
+  // Installer status is non-blocking (never delays the first paint).
+  loadDownloads().catch(() => {});
 
   logTech("info", "Project Aesir Contributor UI ready");
 
@@ -2849,7 +3362,7 @@ async function init() {
   }
 
   connectSSE();
-  setInterval(() => { loadProgress().catch(() => {}); }, 30000);
+  armProgressPoll();
   updateLiveStatus();
   renderHelperCards();
   // Re-sync after the first status snapshot: the pool may already be running

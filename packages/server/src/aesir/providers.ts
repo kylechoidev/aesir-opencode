@@ -107,7 +107,7 @@ export const AESIR_PROVIDERS: readonly AesirProviderPreset[] = [
     canonicalProviderId: null,
     baseURL: "https://generativelanguage.googleapis.com/v1beta",
     defaultModel: "gemini-2.5-flash",
-    models: ["gemini-2.5-flash", "gemini-2.5-pro"],
+    models: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.8-flash"],
     modelNames: {},
     npm: "@ai-sdk/google",
     package: "@opencode/ai/providers/google",

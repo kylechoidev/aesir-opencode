@@ -15,8 +15,11 @@ import {
   verifyGameFolder,
 } from "../../src/aesir/gog_detect"
 import {
+  TOOLCHAIN_INSTALLERS,
   ensureKit,
   ensureToolchain,
+  getToolchainDownloadsStatus,
+  importToolchainInstaller,
   resolvePythonCommand,
   runReportCaps,
   safeExtractTarGz,
@@ -684,6 +687,245 @@ describe("ensureToolchain and runReportCaps", () => {
     await expect(ensureToolchain(ws, py, { signal: controller.signal })).rejects.toThrow(/abort/i)
   })
 
+  /**
+   * Doctor state machine in `nwn2check.py`: first call reports the toolchain
+   * unverified (cl.exe on disk but e.g. DirectX SDK missing), setup repairs
+   * it, and the post-setup doctor passes. `setup_toolchain.py` stamps the
+   * marker the doctor inspects, exactly like the real scripts.
+   */
+  async function fakeWorkspaceDoctorFixAfterSetup(): Promise<string> {
+    const ws = join(await tmpRoot(), "ws")
+    await writeDeep(
+      join(ws, "scripts", "setup_toolchain.py"),
+      [
+        "import sys, pathlib",
+        "dest = sys.argv[sys.argv.index('--dest') + 1]",
+        "p = pathlib.Path(dest)",
+        "p.mkdir(parents=True, exist_ok=True)",
+        "(p / 'marker.txt').write_text('toolchain-installed')",
+        "print('setup_toolchain ok')",
+        "",
+      ].join("\n"),
+    )
+    await writeDeep(
+      join(ws, "scripts", "nwn2check.py"),
+      [
+        "import sys, json, pathlib",
+        "argv = sys.argv[1:]",
+        "if '--doctor' in argv:",
+        // cl.exe exists on disk, but the DirectX SDK has not been staged yet:
+        // the marker only appears once setup_toolchain.py has run, so the
+        // first doctor verdict is NOT verified.
+        "    ws = pathlib.Path(__file__).resolve().parent.parent",
+        "    fixed = (ws / '.tools' / 'marker.txt').exists()",
+        "    ok = fixed",
+        "    verified = ['vc8_sp1'] if fixed else []",
+        "    problems = [] if fixed else ['DirectX SDK April 2006 headers are missing (dxsdk_apr2006/sdk/Include/d3dx9.h)']",
+        "    print(json.dumps({'ok': ok, 'verified_toolchains': verified, 'problems': problems}))",
+        "elif '--report-caps' in argv:",
+        "    agent = argv[argv.index('--agent-id') + 1] if '--agent-id' in argv else ''",
+        "    print(json.dumps({'agent_id': agent, 'verified_binaries': ['nwn2main.exe'], 'verified_toolchains': ['vc8_sp1']}))",
+        "else:",
+        "    print(json.dumps({'ok': False}))",
+        "",
+      ].join("\n"),
+    )
+    return ws
+  }
+
+  test("runs setup_toolchain when cl.exe exists but doctor reports unverified, then succeeds once post-setup doctor passes", async () => {
+    const ws = await fakeWorkspaceDoctorFixAfterSetup()
+    const py = resolvePythonCommand(join(ws, "no-such-app-dir"))
+    expect(py).not.toBeNull()
+    const clPath = join(
+      ws,
+      ".tools",
+      "msvc8",
+      "vc80sp1",
+      "Program Files",
+      "Microsoft Visual Studio 8",
+      "VC",
+      "bin",
+      "cl.exe",
+    )
+    await writeDeep(clPath, "fake cl.exe")
+
+    const doctor = await ensureToolchain(ws, py)
+    expect(doctor.ok).toBe(true)
+    expect(doctor.verified_toolchains).toEqual(["vc8_sp1"])
+    // Proof setup ran even though cl.exe pre-existed (old code wrongly
+    // skipped setup on cl.exe-presence alone, leaving dxsdk unstaged).
+    expect(await readFile(join(ws, ".tools", "marker.txt"), "utf8")).toBe("toolchain-installed")
+  })
+
+  async function fakeWorkspaceDoctorAlwaysFails(failBody: string): Promise<string> {
+    const ws = join(await tmpRoot(), "ws")
+    await writeDeep(
+      join(ws, "scripts", "setup_toolchain.py"),
+      [
+        "import sys, pathlib",
+        "dest = sys.argv[sys.argv.index('--dest') + 1]",
+        "p = pathlib.Path(dest)",
+        "p.mkdir(parents=True, exist_ok=True)",
+        "(p / 'marker.txt').write_text('toolchain-installed')",
+        "print('setup_toolchain ok')",
+        "",
+      ].join("\n"),
+    )
+    await writeDeep(
+      join(ws, "scripts", "nwn2check.py"),
+      [
+        "import sys, json, pathlib",
+        "argv = sys.argv[1:]",
+        "if '--doctor' in argv:",
+        failBody,
+        "else:",
+        "    print(json.dumps({'ok': False}))",
+        "",
+      ].join("\n"),
+    )
+    return ws
+  }
+
+  test("throws an Error containing doctor.problems when post-setup doctor still fails", async () => {
+    const ws = await fakeWorkspaceDoctorAlwaysFails(
+      [
+        "    print(json.dumps({'ok': False, 'verified_toolchains': [], 'problems': ['DirectX SDK April 2006 headers are missing', 'cl.exe hash mismatch at .tools/msvc8/vc80sp1']}))",
+      ].join("\n"),
+    )
+    const py = resolvePythonCommand(join(ws, "no-such-app-dir"))
+    await expect(ensureToolchain(ws, py)).rejects.toThrow(/DirectX SDK April 2006 headers are missing/)
+    await expect(ensureToolchain(ws, py)).rejects.toThrow(/cl\.exe hash mismatch/)
+    await expect(ensureToolchain(ws, py)).rejects.toThrow(/ok=false/)
+    await expect(ensureToolchain(ws, py)).rejects.toThrow(/verified_toolchains=\[\]/)
+  })
+
+  test("throws when post-setup doctor reports verified_toolchains: [] even with ok: true", async () => {
+    const ws = await fakeWorkspaceDoctorAlwaysFails(
+      [
+        "    print(json.dumps({'ok': True, 'verified_toolchains': [], 'problems': ['vc8_sp1 did not verify against pinned hashes']}))",
+      ].join("\n"),
+    )
+    const py = resolvePythonCommand(join(ws, "no-such-app-dir"))
+    await expect(ensureToolchain(ws, py)).rejects.toThrow(/vc8_sp1 did not verify against pinned hashes/)
+    await expect(ensureToolchain(ws, py)).rejects.toThrow(/ok=true/)
+    await expect(ensureToolchain(ws, py)).rejects.toThrow(/verified_toolchains=\[\]/)
+  })
+
+  test("parses [download] lines into interpolated onProgress and resets the inactivity timer as output arrives", async () => {
+    const ws = join(await tmpRoot(), "ws")
+    await writeDeep(
+      join(ws, "scripts", "setup_toolchain.py"),
+      [
+        "import sys, time, pathlib",
+        "dest = sys.argv[sys.argv.index('--dest') + 1]",
+        "p = pathlib.Path(dest)",
+        "p.mkdir(parents=True, exist_ok=True)",
+        "(p / 'marker.txt').write_text('toolchain-installed')",
+        // Real `setup_toolchain.py` download cadence: an initial line, then
+        // steady [download] lines well beyond one inactivity window apart.
+        // With inactivityTimeoutMs un-reset this process would be killed
+        // mid-download; output arriving must keep re-arming the stall timer.
+        "print('[download] VC.iso: 12.5% (50.0 / 400.0 MB) @ 200 KB/s', flush=True)",
+        "time.sleep(0.6)",
+        "print('[download] dxsdk_apr2006.exe: 50.0% (204.6 / 409.1 MB) @ 180 KB/s', flush=True)",
+        "time.sleep(0.6)",
+        "print('[download] dxsdk_apr2006.exe: 99.0% (405.0 / 409.1 MB) @ 180 KB/s', flush=True)",
+        "print('setup_toolchain ok')",
+        "",
+      ].join("\n"),
+    )
+    await writeDeep(
+      join(ws, "scripts", "nwn2check.py"),
+      [
+        "import sys, json",
+        "argv = sys.argv[1:]",
+        "if '--doctor' in argv:",
+        "    print(json.dumps({'ok': True, 'verified_toolchains': ['vc8_sp1'], 'problems': []}))",
+        "elif '--report-caps' in argv:",
+        "    print(json.dumps({'verified_binaries': ['nwn2main.exe'], 'verified_toolchains': ['vc8_sp1']}))",
+        "else:",
+        "    print(json.dumps({'ok': False}))",
+        "",
+      ].join("\n"),
+    )
+    const py = resolvePythonCommand(join(ws, "no-such-app-dir"))
+    expect(py).not.toBeNull()
+
+    const progress: Array<{ percent: number; stage: string; message: string }> = []
+    const doctor = await ensureToolchain(ws, py, {
+      // 900 ms: each idle gap (600 ms) is well inside the window, and the
+      // process runs >900 ms in total — survival proves every chunk reset
+      // the inactivity timer (a fixed start-armed timer would stall-kill).
+      inactivityTimeoutMs: 900,
+      onProgress: (info) => progress.push(info),
+    })
+    expect(doctor.ok).toBe(true)
+    expect(doctor.verified_toolchains).toEqual(["vc8_sp1"])
+
+    const dl = progress.filter((p) => String(p.message).includes("[download]"))
+    expect(dl.length).toBeGreaterThanOrEqual(3)
+    for (const entry of dl) expect(entry.stage).toBe("installing-toolchain")
+    // Every [download] progress emission stays inside the 38..85 band.
+    for (const entry of dl) {
+      expect(entry.percent).toBeGreaterThanOrEqual(38)
+      expect(entry.percent).toBeLessThanOrEqual(85)
+    }
+    // The parsed-line interpolation for the 50.0% line:
+    // 38 + 0.50 * (85 - 38) = 61.5 -> 62 (the raw-chunk forwarder also emits
+    // the same line at its 50 base percent; the interpolated value must be
+    // present alongside it, strictly between 38 and 85).
+    const mid = dl.filter((p) => String(p.message).includes("dxsdk_apr2006.exe: 50.0%"))
+    expect(mid.length).toBeGreaterThanOrEqual(1)
+    expect(mid.some((p) => p.percent === 62)).toBe(true)
+    const first = dl.filter((p) => String(p.message).includes("VC.iso: 12.5%"))
+    expect(first.some((p) => p.percent === 44)).toBe(true)
+    // Interpolated percents (per-line max) climb monotonically with the lines.
+    const lineMax = [
+      Math.max(...first.map((p) => p.percent)),
+      Math.max(...mid.map((p) => p.percent)),
+      Math.max(
+        ...dl
+          .filter((p) => String(p.message).includes("dxsdk_apr2006.exe: 99.0%"))
+          .map((p) => p.percent),
+      ),
+    ]
+    expect(lineMax).toEqual([...lineMax].sort((a, b) => a - b))
+    expect(progress.some((p) => p.stage === "installing-toolchain")).toBe(true)
+  })
+
+  test("kills a silently stalled setup process after inactivityTimeoutMs", async () => {
+    const ws = join(await tmpRoot(), "ws")
+    await writeDeep(
+      join(ws, "scripts", "setup_toolchain.py"),
+      [
+        "import time",
+        "print('[download] VC.iso: 1.0% (0 / 400 MB)', flush=True)",
+        "time.sleep(30)",
+        "print('should never print')",
+        "",
+      ].join("\n"),
+    )
+    await writeDeep(
+      join(ws, "scripts", "nwn2check.py"),
+      [
+        "import sys, json",
+        "argv = sys.argv[1:]",
+        "if '--doctor' in argv:",
+        "    print(json.dumps({'ok': True, 'verified_toolchains': ['vc8_sp1']}))",
+        "else:",
+        "    print(json.dumps({'ok': False}))",
+        "",
+      ].join("\n"),
+    )
+    const py = resolvePythonCommand(join(ws, "no-such-app-dir"))
+    const t0 = Date.now()
+    await expect(
+      ensureToolchain(ws, py, { inactivityTimeoutMs: 300, timeoutMs: 60_000 }),
+    ).rejects.toThrow(/stalled|no output/i)
+    expect(Date.now() - t0).toBeLessThan(15_000)
+  })
+
   test("runReportCaps passes agent-id and kit-version and parses JSON caps", async () => {
     const ws = await fakeWorkspace()
     const py = resolvePythonCommand(join(ws, "no-such-app-dir"))
@@ -691,5 +933,189 @@ describe("ensureToolchain and runReportCaps", () => {
     expect(caps.agent_id).toBe("host-abcd1234-w1")
     expect(caps.kit_version).toBe("9.9.9")
     expect(caps.verified_binaries).toEqual(["nwn2main.exe"])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// kit_setup: manual toolchain-installer import (§3.5 downloads)
+// ---------------------------------------------------------------------------
+
+describe("getToolchainDownloadsStatus + importToolchainInstaller", () => {
+  function downloadsDirOf(ws: string): string {
+    return join(ws, ".tools", "downloads")
+  }
+
+  test("reports downloads_dir, .part byte counts, and cached verified status", async () => {
+    const ws = join(await tmpRoot(), "ws")
+    await mkdir(downloadsDirOf(ws), { recursive: true })
+    // A partial upload in flight and a corrupt/stale final file on disk.
+    await writeFile(join(downloadsDirOf(ws), "VC.iso.part"), "partial-bytes-here", "utf8")
+    await writeFile(join(downloadsDirOf(ws), "dxsdk_apr2006.exe"), "corrupt-final-not-pinned", "utf8")
+
+    const status = await getToolchainDownloadsStatus(ws)
+    expect(status.downloads_dir).toBe(downloadsDirOf(ws))
+    expect(status.installers.map((i) => i.name)).toEqual([
+      "VC.iso",
+      "VS80sp1-KB926748-X86-INTL.exe",
+      "dxsdk_apr2006.exe",
+    ])
+    const vc = status.installers.find((i) => i.name === "VC.iso")!
+    expect(vc.ready).toBe(false)
+    expect(vc.bytes).toBe(0)
+    expect(vc.part_bytes).toBe(Buffer.byteLength("partial-bytes-here"))
+    expect(vc.hash_algo).toBe("sha256")
+    expect(vc.hash).toBe(TOOLCHAIN_INSTALLERS.find((s) => s.name === "VC.iso")!.hash)
+    const sp1 = status.installers.find((i) => i.name === "VS80sp1-KB926748-X86-INTL.exe")!
+    expect(sp1.hash_algo).toBe("sha1")
+    expect(sp1.ready).toBe(false)
+    expect(sp1.part_bytes).toBe(0)
+    const dx = status.installers.find((i) => i.name === "dxsdk_apr2006.exe")!
+    expect(dx.hash_algo).toBe("sha1")
+    expect(dx.ready).toBe(false)
+    expect(dx.bytes).toBe(Buffer.byteLength("corrupt-final-not-pinned"))
+
+    // Second poll hits the (path,size,mtime) verified-hash cache — same
+    // verdict, no crash, and the .part size is a fresh O(1) stat.
+    await writeFile(join(downloadsDirOf(ws), "VC.iso.part"), "partial-bytes-here-plus-more", "utf8")
+    const again = await getToolchainDownloadsStatus(ws)
+    expect(again.installers.find((i) => i.name === "VC.iso")!.part_bytes).toBe(
+      Buffer.byteLength("partial-bytes-here-plus-more"),
+    )
+  })
+
+  test("rejects path traversal and unknown filenames (local + chunked)", async () => {
+    const ws = join(await tmpRoot(), "ws")
+    const src = join(await tmpRoot(), "VC.iso")
+    await writeFile(src, "fake iso bytes", "utf8")
+
+    await expect(importToolchainInstaller(ws, { path: src, filename: "../VC.iso" })).rejects.toThrow(
+      /Invalid toolchain installer filename|Unknown toolchain installer filename/,
+    )
+    await expect(importToolchainInstaller(ws, { path: src, filename: "foo/bar.exe" })).rejects.toThrow(
+      /Invalid toolchain installer filename|Unknown toolchain installer filename/,
+    )
+    await expect(importToolchainInstaller(ws, { path: src, filename: "evil.exe" })).rejects.toThrow(
+      /Unknown toolchain installer filename/,
+    )
+    // Chunked form carries the same validation.
+    await expect(
+      importToolchainInstaller(ws, {
+        filename: "../VC.iso",
+        offset: 0,
+        total: 4,
+        chunk: new Uint8Array([1, 2, 3, 4]),
+        finish: false,
+      }),
+    ).rejects.toThrow(/Invalid toolchain installer filename|Unknown toolchain installer filename/)
+    await expect(
+      importToolchainInstaller(ws, {
+        filename: "foo/bar.exe",
+        offset: 0,
+        total: 4,
+        chunk: new Uint8Array([1, 2, 3, 4]),
+        finish: false,
+      }),
+    ).rejects.toThrow(/Invalid toolchain installer filename|Unknown toolchain installer filename/)
+    await expect(
+      importToolchainInstaller(ws, {
+        filename: "not-a-pinned-installer.exe",
+        offset: 0,
+        total: 4,
+        chunk: new Uint8Array([1, 2, 3, 4]),
+        finish: false,
+      }),
+    ).rejects.toThrow(/Unknown toolchain installer filename/)
+    // Nothing escaped the single downloads dir, and no stray .part was made.
+    expect(await exists(join(ws, "VC.iso"))).toBe(false)
+    expect(await exists(join(downloadsDirOf(ws), "evil.exe.part"))).toBe(false)
+  })
+
+  test("rejects SHA-256 mismatch on a local copy and deletes the corrupt .part", async () => {
+    const ws = join(await tmpRoot(), "ws")
+    const src = join(await tmpRoot(), "VC.iso")
+    await writeFile(src, "not the pinned VC.iso bytes", "utf8")
+
+    await expect(importToolchainInstaller(ws, { path: src })).rejects.toThrow(/sha256_mismatch/)
+    await expect(importToolchainInstaller(ws, { path: src })).rejects.toThrow(/VC\.iso/)
+    expect(await exists(join(downloadsDirOf(ws), "VC.iso.part"))).toBe(false)
+    expect(await exists(join(downloadsDirOf(ws), "VC.iso"))).toBe(false)
+  })
+
+  test("rejects SHA-1 mismatch on a local copy (VS80sp1 + dxsdk) and deletes corrupt .part files", async () => {
+    const ws = join(await tmpRoot(), "ws")
+    for (const name of ["VS80sp1-KB926748-X86-INTL.exe", "dxsdk_apr2006.exe"]) {
+      const src = join(await tmpRoot(), name)
+      await writeFile(src, "definitely not the pinned bytes", "utf8")
+      await expect(importToolchainInstaller(ws, { path: src })).rejects.toThrow(/sha1_mismatch/)
+      expect(await exists(join(downloadsDirOf(ws), `${name}.part`))).toBe(false)
+      expect(await exists(join(downloadsDirOf(ws), name))).toBe(false)
+    }
+  })
+
+  test("chunked upload: partial writes report progress before finish, mismatch on finish deletes .part", async () => {
+    const ws = join(await tmpRoot(), "ws")
+    const total = 64
+    // First chunk: not finished — .part holds exactly the received bytes.
+    const first = await importToolchainInstaller(ws, {
+      filename: "dxsdk_apr2006.exe",
+      offset: 0,
+      total,
+      chunk: new Uint8Array(Buffer.alloc(32, 0x41)),
+      finish: false,
+    })
+    expect(first.ready).toBe(false)
+    expect(first.bytes).toBe(32)
+    expect(first.path.endsWith("dxsdk_apr2006.exe.part")).toBe(true)
+    expect((await readFile(join(downloadsDirOf(ws), "dxsdk_apr2006.exe.part"))).length).toBe(32)
+
+    // Second chunk at the correct offset, but the assembled bytes do not
+    // match the pinned SHA-1: finish must reject AND remove the .part.
+    await expect(
+      importToolchainInstaller(ws, {
+        filename: "dxsdk_apr2006.exe",
+        offset: 32,
+        total,
+        chunk: new Uint8Array(Buffer.alloc(32, 0x42)),
+        finish: true,
+      }),
+    ).rejects.toThrow(/sha1_mismatch/)
+    expect(await exists(join(downloadsDirOf(ws), "dxsdk_apr2006.exe.part"))).toBe(false)
+    expect(await exists(join(downloadsDirOf(ws), "dxsdk_apr2006.exe"))).toBe(false)
+    const status = await getToolchainDownloadsStatus(ws)
+    const dx = status.installers.find((i) => i.name === "dxsdk_apr2006.exe")!
+    expect(dx.ready).toBe(false)
+    expect(dx.part_bytes).toBe(0)
+  })
+
+  test("chunked upload: SHA-256 mismatch on finish deletes the corrupt .part (VC.iso)", async () => {
+    const ws = join(await tmpRoot(), "ws")
+    const first = await importToolchainInstaller(ws, {
+      filename: "VC.iso",
+      offset: 0,
+      total: 8,
+      chunk: new Uint8Array([1, 2, 3, 4]),
+      finish: false,
+    })
+    expect(first.ready).toBe(false)
+    expect(first.bytes).toBe(4)
+    await expect(
+      importToolchainInstaller(ws, {
+        filename: "VC.iso",
+        offset: 4,
+        total: 8,
+        chunk: new Uint8Array([5, 6, 7, 8]),
+        finish: true,
+      }),
+    ).rejects.toThrow(/sha256_mismatch/)
+    expect(await exists(join(downloadsDirOf(ws), "VC.iso.part"))).toBe(false)
+    expect(await exists(join(downloadsDirOf(ws), "VC.iso"))).toBe(false)
+  })
+
+  test("local copy of a missing source file is rejected cleanly", async () => {
+    const ws = join(await tmpRoot(), "ws")
+    await expect(
+      importToolchainInstaller(ws, { path: join(await tmpRoot(), "no-such-VC.iso"), filename: "VC.iso" }),
+    ).rejects.toThrow(/not found/)
+    expect(await exists(join(downloadsDirOf(ws), "VC.iso.part"))).toBe(false)
   })
 })

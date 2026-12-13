@@ -35,7 +35,10 @@
   <section class="card card-accent community-card" aria-labelledby="community-title">
     <div class="community-head">
       <h2 id="community-title" class="sec-title">Community progress</h2>
-      <span id="community-pct" class="community-pct mono">—</span>
+      <span class="community-head-right">
+        <span id="progress-updated" class="progress-updated pill" role="status" aria-live="polite">Live · loading…</span>
+        <span id="community-pct" class="community-pct mono">—</span>
+      </span>
     </div>
     <div class="prog-track prog-track-lg" role="progressbar" aria-label="Community recovery progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="community-bar">
       <div id="community-fill" class="prog-fill prog-fill-bytes" style="width:0%"></div>
@@ -87,6 +90,38 @@
       </div>
       <p id="kit-msg" class="small msg" aria-live="polite">Press the button and we&rsquo;ll take care of the rest.</p>
       <button type="button" id="setup-kit" class="btn btn-primary btn-block">Set Up Automatically</button>
+      <details id="manual-installers-details" class="mini-details">
+        <summary>Slow download? Resume or import installers manually</summary>
+        <p class="small muted">Automatic downloads now <strong>resume automatically</strong> from the partial <span class="mono">.part</span> file across drops or app restarts — even when Archive.org throttles <span class="mono">dxsdk_apr2006.exe</span>. If you&rsquo;d rather download in a browser, downloader, or torrent client, save the files below into the downloads folder and you&rsquo;ll be ready to finish instantly.</p>
+        <div class="row row-gap-top">
+          <input type="text" id="downloads-dir-path" class="grow mono" readonly autocomplete="off" spellcheck="false" placeholder="…\.tools\downloads" aria-label="Downloads folder">
+          <button type="button" id="copy-downloads-path" class="btn btn-sm">Copy Path</button>
+        </div>
+        <ul id="installer-list" class="installer-list" aria-live="polite">
+          <li class="installer-row"><span class="muted small">Loading installer status…</span></li>
+        </ul>
+        <p class="small muted">For <span class="mono">dxsdk_apr2006.exe</span>, you can also use its <a href="https://archive.org/details/dxsdk_apr2006" target="_blank" rel="noopener">Archive.org item page ↗</a> (direct file, browser download manager, or the <span class="mono">.torrent</span> linked there) — then import it below. Renamed downloads (e.g. <span class="mono">vs80sp1-VC-kb926748-x86-intl_….exe</span>) are fine: pick the target below.</p>
+        <fieldset class="import-box">
+          <legend>Import an installer on this computer</legend>
+          <div class="row">
+            <input type="file" id="import-installer-file" class="grow" accept=".exe,.iso">
+            <select id="import-installer-target" aria-label="Target installer">
+              <option value="">Auto-detect from filename</option>
+              <option value="VC.iso">VC.iso</option>
+              <option value="VS80sp1-KB926748-X86-INTL.exe">VS80sp1-KB926748-X86-INTL.exe</option>
+              <option value="dxsdk_apr2006.exe">dxsdk_apr2006.exe</option>
+            </select>
+          </div>
+          <div class="row row-gap-top">
+            <button type="button" id="import-installer-file-btn" class="btn btn-sm">Upload File…</button>
+          </div>
+          <div class="row row-gap-top">
+            <input type="text" id="import-installer-path" class="grow mono" autocomplete="off" spellcheck="false" placeholder="C:\Users\You\Downloads\dxsdk_apr2006.exe" aria-label="Local installer file path">
+            <button type="button" id="import-installer-path-btn" class="btn btn-sm">Import Path</button>
+          </div>
+          <p id="import-installer-msg" class="small msg" aria-live="polite"></p>
+        </fieldset>
+      </details>
     </article>
 
     <!-- (3) Connect & provider -->
@@ -99,6 +134,7 @@
       <p>First connect your community account with GitHub, then choose any AI provider you like. Switch freely anytime — your choice, your key.</p>
 
       <button type="button" id="pair-start" class="btn btn-block">Connect with GitHub</button>
+      <p class="small muted">Clicking <strong>Connect with GitHub</strong> opens your browser to approve — after approval your free <span class="mono">ak_…</span> contributor token is created and saved <strong>automatically in this app</strong>. You don&rsquo;t need to copy or paste a token manually (only do that if you already generated one at <a href="https://nwn2.dnd35tools.top/account" target="_blank" rel="noopener">your community account ↗</a>).</p>
       <div id="pair-box" class="pair-box" hidden>
         <p class="small muted">Enter this code on the approval page:</p>
         <p id="pair-code" class="pair-code mono" aria-live="polite">····</p>
@@ -120,11 +156,18 @@
         <option value="">Choose an AI provider…</option>
       </select>
 
-      <div id="meta-help" class="alert alert-gold small" hidden>
-        Meta Ember 1.1 — paste a Meta API key below when you&rsquo;re ready.
-        Get one at <a href="https://dev.meta.ai" target="_blank" rel="noopener">dev.meta.ai ↗</a>.
-      </div>
+      <div id="provider-guide" class="alert alert-gold small" hidden></div>
       <p id="provider-help" class="small muted" aria-live="polite"></p>
+
+      <details class="mini-details help-drawer">
+        <summary>New to API keys? Quick guide</summary>
+        <p class="small muted">There are <strong>two different keys</strong>, and they do different jobs:</p>
+        <ul class="guide-list small">
+          <li><strong>Project Aesir Account Token (<span class="mono">ak_…</span>, free)</strong> — your contributor identity. Connecting with GitHub above creates and saves it for you automatically; it&rsquo;s how the community knows who helped recover a function. You never type this into an AI provider.</li>
+          <li><strong>AI Provider API Key</strong> — a key from the AI company you picked (OpenRouter, Google, Anthropic, OpenAI, DeepSeek, …) that pays for the AI calls your helper makes. It&rsquo;s stored <strong>strictly locally on this computer</strong> and is never sent to Project Aesir.</li>
+        </ul>
+        <p class="small muted">Paste your AI key below, press <strong>Save key</strong>, then <strong>Test Connection</strong> — that verifies the key <em>and</em> fetches the live model list from your provider. No key handy yet? Get one from the provider guide that appears when you pick a provider above.</p>
+      </details>
 
       <label class="field-label" for="model-select">Model</label>
       <div class="row">
@@ -239,8 +282,8 @@
       </div>
       <div class="kpi-card">
         <span class="kpi-label">Active Helpers</span>
-        <span id="tile-helpers" class="kpi-val steel">—</span>
-        <span class="kpi-sub">in the community right now</span>
+        <span id="tile-helpers" class="kpi-val steel" title="Active helper workers across the community (15-min window) + your local running helpers">—</span>
+        <span class="kpi-sub" title="Active helper workers across the community (15-min window) + your local running helpers">community (15-min window) + your local helpers</span>
       </div>
     </div>
   </section>

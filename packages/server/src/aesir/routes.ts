@@ -36,6 +36,7 @@
 import { spawn } from "node:child_process"
 import { createHash, timingSafeEqual as nodeTimingSafeEqual } from "node:crypto"
 import { EventEmitter } from "node:events"
+import { existsSync } from "node:fs"
 import { mkdir, readFile, realpath, stat } from "node:fs/promises"
 import { hostname } from "node:os"
 import { dirname, extname, join, resolve, sep } from "node:path"
@@ -53,7 +54,16 @@ import {
   verifyGameFolder,
   type VerifyResult as GogVerifyResult,
 } from "./gog_detect"
-import { ensureKit, ensureToolchain, resolvePythonCommand, type ProgressInfo } from "./kit_setup"
+import {
+  clExePath,
+  dxsdkHeaderExists,
+  ensureKit,
+  ensureToolchain,
+  getToolchainDownloadsStatus,
+  importToolchainInstaller,
+  resolvePythonCommand,
+  type ProgressInfo,
+} from "./kit_setup"
 import { PairingManager, type PairingManagerOptions, type PairingState } from "./pairing"
 import {
   AESIR_PROVIDERS,
@@ -719,14 +729,19 @@ export interface DiskSetupProbe {
   kitReady: boolean
   toolchainReady: boolean
   checkerReady: boolean
+  clReady: boolean
+  dxsdkReady: boolean
   kitVersion: string | null
   pythonDisplay: string | null
 }
 
 /**
  * Probe an already-installed workspace so returning users see green badges
- * without redoing setup: `kit_manifest.json` + `scripts/nwn2check.py` and
- * `.tools/msvc8/vc80sp1/cl.exe` (or the checker) on disk.
+ * without redoing setup: `kit_manifest.json` + `scripts/nwn2check.py` (the
+ * checker kit), AND the real compiler `cl.exe` (at the `clExePath` layout)
+ * plus a DirectX SDK header on disk. The kit alone is NOT a ready toolchain:
+ * `ensureKit` extracts the checker before `setup_toolchain.py` runs, so
+ * `toolchainReady` requires both `clExists && dxsdkExists`.
  */
 export async function probeDiskSetup(workspace: string): Promise<DiskSetupProbe> {
   const ws = resolve(workspace)
@@ -737,10 +752,11 @@ export async function probeDiskSetup(workspace: string): Promise<DiskSetupProbe>
       return false
     }
   }
-  const [manifestExists, checkerExists, clExists] = await Promise.all([
+  const [manifestExists, checkerExists, clExists, dxsdkExists] = await Promise.all([
     isFile(join(ws, "kit_manifest.json")),
     isFile(join(ws, "scripts", "nwn2check.py")),
-    isFile(join(ws, ".tools", "msvc8", "vc80sp1", "cl.exe")),
+    isFile(clExePath(ws)),
+    dxsdkHeaderExists(ws),
   ])
   let kitVersion: string | null = null
   if (manifestExists) {
@@ -761,8 +777,10 @@ export async function probeDiskSetup(workspace: string): Promise<DiskSetupProbe>
   }
   return {
     kitReady: manifestExists && checkerExists,
-    toolchainReady: clExists || checkerExists,
+    toolchainReady: clExists && dxsdkExists,
     checkerReady: checkerExists,
+    clReady: clExists,
+    dxsdkReady: dxsdkExists,
     kitVersion,
     pythonDisplay,
   }
@@ -872,39 +890,58 @@ export class AesirController {
   async refreshDiskSetup(): Promise<DiskSetupProbe> {
     const probe = await probeDiskSetup(this.workspace)
     if (this.setup.running) return probe
-    if (probe.kitReady || probe.toolchainReady) {
-      let gameOk = this.setup.game?.ok === true
-      if (!gameOk) {
-        try {
-          const cfg = await this.configStore.load()
-          if (cfg.gameDir) {
-            const verified = await verifyGameFolder(cfg.gameDir).catch(() => null)
-            if (verified?.ok) {
-              this.setup.game = verified
-              gameOk = true
-            }
-          }
-        } catch {
-          /* best effort */
-        }
+    const bothReady = probe.kitReady && probe.toolchainReady
+    if (this.setup.stage === "failed") {
+      if (!bothReady) {
+        // Never let a status poll overwrite a failed setup with "done":
+        // the kit can be extracted while the toolchain install failed.
+        this.setup = { ...this.setup, toolchainOk: false }
+        return probe
       }
-      if (gameOk || probe.kitReady) {
-        const already = this.setup.stage === "done" && this.setup.toolchainOk
-        this.setup = {
-          ...this.setup,
-          stage: "done",
-          pct: 100,
-          message: this.setup.message || "Compiler & checker kit ready.",
-          python: probe.pythonDisplay ?? this.setup.python,
-          kitVersion: probe.kitVersion ?? this.setup.kitVersion,
-          toolchainOk: probe.toolchainReady || this.setup.toolchainOk,
-          running: false,
+      // A genuinely complete on-disk install (e.g. finished manually after
+      // a failed run) may clear the failure.
+    } else if (probe.kitReady && !probe.toolchainReady) {
+      this.setup = {
+        ...this.setup,
+        toolchainOk: false,
+        python: probe.pythonDisplay ?? this.setup.python,
+        kitVersion: probe.kitVersion ?? this.setup.kitVersion,
+        message:
+          "Checker kit is extracted, but Visual C++ 2005 / DirectX SDK is not installed yet — run Set Up Automatically.",
+      }
+      return probe
+    }
+    if (!bothReady) return probe
+    let gameOk = this.setup.game?.ok === true
+    if (!gameOk) {
+      try {
+        const cfg = await this.configStore.load()
+        if (cfg.gameDir) {
+          const verified = await verifyGameFolder(cfg.gameDir).catch(() => null)
+          if (verified?.ok) {
+            this.setup.game = verified
+            gameOk = true
+          }
         }
-        if (!already) {
-          this.hub.publish({ kind: "snapshot", status: this.getStatus() })
-        }
+      } catch {
+        /* best effort */
       }
     }
+    const already = this.setup.stage === "done" && this.setup.toolchainOk
+    this.setup = {
+      ...this.setup,
+      stage: "done",
+      pct: 100,
+      message: this.setup.message || "Compiler & checker kit ready.",
+      python: probe.pythonDisplay ?? this.setup.python,
+      kitVersion: probe.kitVersion ?? this.setup.kitVersion,
+      toolchainOk: true,
+      running: false,
+    }
+    if (!already) {
+      this.hub.publish({ kind: "snapshot", status: this.getStatus() })
+    }
+    void gameOk
     return probe
   }
 
@@ -1541,6 +1578,13 @@ export class AesirController {
       toolchain_ok: s.toolchainOk,
       doctor: s.doctor,
       game: s.game ? toGogResult(s.game) : null,
+      // Lightweight download state for fast status polls; full (cached)
+      // hash checks live on GET /aesir/setup/downloads.
+      downloads_dir: join(this.workspace, ".tools", "downloads"),
+      cl_ready: existsSync(clExePath(this.workspace)),
+      dxsdk_ready:
+        existsSync(join(this.workspace, ".tools", "dxsdk_apr2006", "sdk", "Include", "d3dx9.h")) ||
+        existsSync(join(this.workspace, ".tools", "dxsdk_apr2006", "sdk", "Include", "d3d9.h")),
     } as unknown as { stage: string; pct: number; message: string; ok: boolean; running: boolean; setup: SetupRuntime; toolchain_ok: boolean; python: string | null; kit_version: string | null; doctor: Record<string, unknown> | null; game: unknown }
   }
 
@@ -1620,18 +1664,32 @@ export class AesirController {
           gameDir: gameDir ?? join(this.workspace, "game_data", "bin"),
         })
         this.setup.doctor = doctor
-        this.setup.toolchainOk = doctor?.ok === true
+        // Never mark ready on a failed/empty doctor verdict.
+        const doctorReady =
+          doctor?.ok === true &&
+          (Array.isArray(doctor.verified_toolchains) ? doctor.verified_toolchains.length > 0 : true)
+        if (!doctorReady) {
+          const problems = Array.isArray(doctor?.problems)
+            ? (doctor.problems as unknown[]).map((p) => String(p)).join("; ")
+            : "doctor did not verify the toolchain"
+          throw new Error(`Toolchain not ready: ${problems}`)
+        }
+        this.setup.toolchainOk = true
         // Re-stage after toolchain install as well (idempotent; covers the
         // case where ensureToolchain expected game_data/bin to exist).
         if (gameDir) {
           await this.stageVerifiedIntoWorkspace(gameDir, onProgress).catch(() => undefined)
         }
       }
-      this.setup = { ...this.setup, stage: "done", pct: 100, running: false, toolchainOk: this.setup.toolchainOk || this.setup.doctor?.ok === true, message: "Compiler & checker kit ready." }
+      if (this.opts.runSetupFn) {
+        // Injected runner (tests): completing without throwing = ready.
+        this.setup.toolchainOk = true
+      }
+      this.setup = { ...this.setup, stage: "done", pct: 100, running: false, toolchainOk: true, message: "Compiler & checker kit ready." }
       this.hub.publish({ kind: "setup_done", ok: true, stage: "done", message: "Compiler & checker kit ready." })
     } catch (err) {
       const message = scrub(errorMessageOf(err))
-      this.setup = { ...this.setup, stage: "failed", running: false, message }
+      this.setup = { ...this.setup, stage: "failed", running: false, toolchainOk: false, message }
       this.hub.publish({ kind: "setup_done", ok: false, stage: "failed", message })
       this.hub.publish({ kind: "error", message: `Setup failed: ${message}` })
     }
@@ -1891,7 +1949,8 @@ export class AesirController {
   async startWorker(body: Record<string, unknown>): Promise<{ ok: true; pool: WorkerPoolState; identity: PoolIdentity }> {
     if (this.running) throw new HttpProblem(409, "already_running", "Already helping — press Stop Helping if you'd like a break.")
     const cfg = await this.configStore.load()
-    const setupOk = this.setup.stage === "done" || this.setup.toolchainOk || this.setup.game?.ok === true
+    const setupOk =
+      this.setup.stage === "done" && this.setup.toolchainOk && this.setup.game?.ok === true
     // Persist any freshly typed selection first (UI already does this, but
     // accept provider_id/model_id/base_url here too for direct API callers).
     const providerId =
@@ -1919,15 +1978,23 @@ export class AesirController {
     const maxApiCalls = intInRange(body.max_api_calls_session ?? body.maxApiCalls, 1, 100_000, Math.max(1, cfg.maxApiCalls))
     const maxMatches = intInRange(body.max_matches_session ?? body.maxMatches, 1, 100_000, Math.max(1, cfg.maxMatches))
 
-    // Setup gating: the UI expects a 409 mentioning "setup" when steps 1-2
-    // are unfinished. Game verified + toolchain ready are the two gates;
-    // a configured game dir with a verified game also passes.
-    if (!setupOk && !this.setup.game?.ok) {
-      throw new HttpProblem(409, "setup_incomplete", "Please finish setup first: pick your GoG NWN2 folder (step 1) and run the one-click kit setup (step 2).")
-    }
-    if (!setupOk && this.setup.game?.ok) {
-      // Game verified but kit not run yet — still a setup gate.
-      throw new HttpProblem(409, "setup_incomplete", "Please finish setup first: run the one-click kit setup (step 2), then press Start Helping.")
+    // Setup gating (strict AND): done + toolchain verified + game verified.
+    // A verified game folder alone no longer opens the gate.
+    if (!setupOk) {
+      const missing: string[] = []
+      if (this.setup.game?.ok !== true) missing.push("verified GoG NWN2 folder (step 1)")
+      if (!(this.setup.stage === "done" && this.setup.toolchainOk)) {
+        missing.push(
+          this.setup.stage === "failed"
+            ? `compiler & checker kit setup (step 2) — last setup failed: ${this.setup.message}`
+            : "compiler & checker kit setup (step 2)",
+        )
+      }
+      throw new HttpProblem(
+        409,
+        "setup_incomplete",
+        `Please finish setup first — still missing: ${missing.join(", ")}.`,
+      )
     }
 
     // Remember caps + selection for next time (keys untouched here).
@@ -2064,13 +2131,42 @@ export class AesirController {
     const pct =
       firstNum(["pct", "percent", "percentage"]) ??
       (bytesTotal > 0 ? (bytesMatched / bytesTotal) * 100 : functionsTotal > 0 ? (functionsMatched / functionsTotal) * 100 : 0)
+    // Local pool counts towards ACTIVE HELPERS so an older coordinator that
+    // omits `active_helpers` still shows this machine's live helpers (>=1).
+    let localRunning = false
+    let localActiveWorkers = 0
+    try {
+      const state = this.pool.getState()
+      localRunning = state.running === true
+      const workers = Array.isArray(state.workers) ? state.workers : []
+      localActiveWorkers = localRunning
+        ? Math.max(
+            0,
+            workers.filter((w: WorkerSlot) => (w as { state?: string }).state !== "stopped").length,
+          )
+        : 0
+    } catch {
+      localRunning = false
+      localActiveWorkers = 0
+    }
+    const serverActiveHelpers = activeHelpers ?? null
+    const resolvedActiveHelpers =
+      activeHelpers === undefined
+        ? localRunning
+          ? localActiveWorkers
+          : 0
+        : localRunning
+          ? Math.max(activeHelpers, localActiveWorkers)
+          : activeHelpers
     return {
       ...record,
       functions_matched: functionsMatched,
       functions_total: functionsTotal,
       bytes_matched: bytesMatched,
       bytes_total: bytesTotal,
-      active_helpers: activeHelpers ?? 0,
+      active_helpers: resolvedActiveHelpers,
+      server_active_helpers: serverActiveHelpers,
+      local_active_helpers: localActiveWorkers,
       pct,
     }
   }
@@ -2095,6 +2191,9 @@ export class AesirController {
           bytes_matched: numberOr0(cached?.bytes_matched),
           bytes_total: numberOr0(cached?.bytes_total),
           active_helpers: numberOr0(cached?.active_helpers),
+          server_active_helpers:
+            typeof cached?.server_active_helpers === "number" ? cached.server_active_helpers : null,
+          local_active_helpers: numberOr0(cached?.local_active_helpers),
           pct: numberOr0(cached?.pct),
         }
       }
@@ -2404,6 +2503,7 @@ export function createAesirRouter(controller: AesirController): Hono {
 
   app.get("/progress", async (c) => {
     const progress = await controller.getProgress()
+    c.header("Cache-Control", "no-store")
     return c.json(progress)
   })
 
@@ -2510,6 +2610,7 @@ export function createAesirRouter(controller: AesirController): Hono {
   const setupStatusHandler = async (c: Context) => {
     const status = controller.getStatus()
     const setup = controller.getSetupRuntime()
+    const setupView = controller.getSetupStatus() as unknown as Record<string, unknown>
     return c.json({
       stage: status.setup.stage,
       pct: status.setup.pct,
@@ -2523,6 +2624,9 @@ export function createAesirRouter(controller: AesirController): Hono {
       toolchain_ok: status.setup.toolchain_ok,
       doctor: status.setup.doctor,
       game: status.setup.game,
+      downloads_dir: setupView.downloads_dir ?? join(controller.workspace, ".tools", "downloads"),
+      cl_ready: setupView.cl_ready ?? false,
+      dxsdk_ready: setupView.dxsdk_ready ?? false,
       // Full snapshot for clients that poll this shape.
       status,
     } as unknown as Record<string, unknown>)
@@ -2537,6 +2641,66 @@ export function createAesirRouter(controller: AesirController): Hono {
   }
   app.post("/setup/run", setupRunHandler)
   app.post("/setup", setupRunHandler)
+
+  // Manual installer import (Issue 2): full cached-hash status lives here so
+  // /aesir/setup/status stays fast enough for rapid polling.
+  app.get("/setup/downloads", async (c) => {
+    try {
+      const status = await getToolchainDownloadsStatus(controller.workspace)
+      return c.json(status)
+    } catch (err) {
+      return jsonError(c, 500, "downloads_status_failed", scrub(errorMessageOf(err)))
+    }
+  })
+
+  app.post("/setup/import-installer", async (c) => {
+    const contentType = (c.req.header("content-type") ?? "").toLowerCase()
+    try {
+      if (contentType.includes("application/json")) {
+        const body = await readJsonBody(c)
+        const path = str(body.path)
+        const filename = str(body.filename)
+        if (!path) return jsonError(c, 400, "missing_path", "Provide the local installer path to import.")
+        const result = await importToolchainInstaller(controller.workspace, {
+          path,
+          ...(filename ? { filename } : {}),
+        })
+        return c.json({ ok: true, ...result })
+      }
+      const filename = c.req.query("filename")
+      const offsetRaw = c.req.query("offset")
+      const totalRaw = c.req.query("total")
+      const finishRaw = c.req.query("finish")
+      if (!filename) {
+        return jsonError(c, 400, "missing_filename", "Provide ?filename=<installer name> for a chunked upload.")
+      }
+      const offset = offsetRaw === undefined ? 0 : Number(offsetRaw)
+      const total = totalRaw === undefined ? NaN : Number(totalRaw)
+      if (!Number.isFinite(offset) || offset < 0) {
+        return jsonError(c, 400, "invalid_offset", "Chunk offset must be a non-negative number.")
+      }
+      if (!Number.isFinite(total) || total <= 0) {
+        return jsonError(c, 400, "invalid_total", "Chunk total must be a positive number.")
+      }
+      if (offset > total) {
+        return jsonError(c, 400, "invalid_offset", "Chunk offset exceeds total size.")
+      }
+      const buf = new Uint8Array(await c.req.arrayBuffer())
+      const finish = finishRaw === "1" || finishRaw === "true"
+      const result = await importToolchainInstaller(controller.workspace, {
+        filename,
+        offset,
+        total,
+        chunk: buf,
+        finish,
+      })
+      return c.json({ ok: true, ...result })
+    } catch (err) {
+      const message = scrub(errorMessageOf(err))
+      const code = /mismatch/.test(message) ? "hash_mismatch" : "import_failed"
+      return jsonError(c, 400, code, message)
+    }
+  })
 
   // -- Pairing -----------------------------------------------------------------
 

@@ -675,6 +675,61 @@ describe("worker start/stop", () => {
     const stopAlias = await h2.app.request("/aesir/stop", jsonInit({}))
     expect(stopAlias.status).toBe(200)
   })
+
+  test("verified GoG folder alone does NOT open the gate: start 409s while toolchain/setup is not ready", async () => {
+    // Regression: an older gate keyed only on `game.ok`. With a verified GoG
+    // folder but setup never marked done/toolchainOk, Start must still 409.
+    const h = await makeHarness({
+      withGame: true,
+      runSetupFn: async (_g, onProgress) => {
+        onProgress({ percent: 100, stage: "done", message: "ready" })
+      },
+    })
+    expect(h.controller.getStatus().setup.game?.ok).toBe(true)
+    expect(h.controller.getSetupRuntime().stage).not.toBe("done")
+    expect(h.controller.getSetupRuntime().toolchainOk).toBe(false)
+
+    const res = await h.app.request(
+      "/aesir/worker/start",
+      jsonInit({ workers: 1, max_api_calls_session: 200, max_matches_session: 50, provider_id: "meta_ember", model_id: "muse-ember-1.1" }),
+    )
+    expect(res.status).toBe(409)
+    const body = (await res.json()) as { error: { code: string; message: string } }
+    expect(body.error.code).toBe("setup_incomplete")
+    expect(body.error.message.toLowerCase()).toContain("setup")
+    expect(body.error.message).toContain("compiler & checker kit setup (step 2)")
+    // The verified game must NOT be listed as missing.
+    expect(body.error.message).not.toContain("verified GoG NWN2 folder (step 1)")
+    expect(h.controller.running).toBe(false)
+  })
+
+  test("start 409s after a failed setup even with a verified GoG folder, naming the failure", async () => {
+    const h = await makeHarness({
+      withGame: true,
+      runSetupFn: async () => {
+        throw new Error("toolchain install exploded (fake route test)")
+      },
+    })
+    expect(h.controller.getStatus().setup.game?.ok).toBe(true)
+    await h.app.request("/aesir/setup/run", jsonInit({}))
+    for (let i = 0; i < 100; i++) {
+      if (h.controller.getSetupRuntime().stage === "failed") break
+      await Bun.sleep(20)
+    }
+    expect(h.controller.getSetupRuntime().stage).toBe("failed")
+    expect(h.controller.getSetupRuntime().toolchainOk).toBe(false)
+
+    const res = await h.app.request(
+      "/aesir/worker/start",
+      jsonInit({ workers: 1, max_api_calls_session: 200, max_matches_session: 50, provider_id: "meta_ember", model_id: "muse-ember-1.1" }),
+    )
+    expect(res.status).toBe(409)
+    const body = (await res.json()) as { error: { code: string; message: string } }
+    expect(body.error.code).toBe("setup_incomplete")
+    expect(body.error.message).toContain("last setup failed")
+    expect(body.error.message).toContain("toolchain install exploded")
+    expect(h.controller.running).toBe(false)
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -751,6 +806,118 @@ describe("GET /aesir/progress", () => {
     expect(fbBody.cached).toBe(true)
     expect(fbBody.functions_matched).toBe(10)
   })
+
+  test("progress responses carry Cache-Control: no-store", async () => {
+    const h = await makeHarness()
+    const res = await h.app.request("/aesir/progress", authGet)
+    expect(res.status).toBe(200)
+    expect(res.headers.get("cache-control")).toBe("no-store")
+  })
+
+  test("coordinator omitting active_helpers: local running pool supplies the count; stopped pool reports 0", async () => {
+    const coordFetch = (async (url: string | URL | Request) => {
+      const href = typeof url === "string" ? url : url instanceof URL ? url.href : url.url
+      if (href.includes("/api/v1/progress")) {
+        // Real coordinator shape: { binaries, at } — NO active_helpers at all.
+        return new Response(
+          JSON.stringify({
+            at: "2026-12-13T00:00:00Z",
+            binaries: [{ binary: "nwn2main", verified: 3, units: 10, bytes: 100, bytes_total: 1000 }],
+          }),
+          { headers: { "content-type": "application/json" } },
+        )
+      }
+      return new Response("{}", { headers: { "content-type": "application/json" } })
+    }) as typeof fetch
+    const h = await makeHarness({
+      withGame: true,
+      coordFetch: coordFetch as never,
+      runSetupFn: async (_g, onProgress) => {
+        onProgress({ percent: 100, stage: "done", message: "ready" })
+      },
+    })
+    const { CoordClient } = await import("../../src/aesir/coord_client")
+    h.controller.setCoordClient(
+      new CoordClient({ baseUrl: "https://coord.example", fetchImpl: coordFetch }),
+    )
+    await h.app.request("/aesir/setup/run", jsonInit({}))
+    for (let i = 0; i < 100; i++) {
+      if (h.controller.getSetupRuntime().stage === "done") break
+      await Bun.sleep(10)
+    }
+    expect(h.controller.getSetupRuntime().stage).toBe("done")
+
+    const start = await h.app.request(
+      "/aesir/worker/start",
+      jsonInit({ workers: 2, max_api_calls_session: 200, max_matches_session: 50, provider_id: "meta_ember", model_id: "muse-ember-1.1" }),
+    )
+    expect(start.status).toBe(200)
+
+    const running = await h.app.request("/aesir/progress", authGet)
+    expect(running.status).toBe(200)
+    expect(running.headers.get("cache-control")).toBe("no-store")
+    const runningBody = (await running.json()) as Record<string, unknown>
+    expect(runningBody.server_active_helpers).toBeNull()
+    expect(runningBody.local_active_helpers).toBe(2)
+    expect(runningBody.active_helpers as number).toBeGreaterThanOrEqual(2)
+    expect(runningBody.active_helpers).toBe(2)
+
+    await h.app.request("/aesir/worker/stop", jsonInit({}))
+    const stopped = await h.app.request("/aesir/progress", authGet)
+    expect(stopped.status).toBe(200)
+    const stoppedBody = (await stopped.json()) as Record<string, unknown>
+    expect(stoppedBody.server_active_helpers).toBeNull()
+    expect(stoppedBody.local_active_helpers).toBe(0)
+    expect(stoppedBody.active_helpers).toBe(0)
+  })
+
+  test("coordinator active_helpers below the local pool: resolved count is max(server, local)", async () => {
+    const coordFetch = (async (url: string | URL | Request) => {
+      const href = typeof url === "string" ? url : url instanceof URL ? url.href : url.url
+      if (href.includes("/api/v1/progress")) {
+        return new Response(
+          JSON.stringify({
+            functions_matched: 5,
+            functions_total: 50,
+            bytes_matched: 100,
+            bytes_total: 1000,
+            active_helpers: 1,
+          }),
+          { headers: { "content-type": "application/json" } },
+        )
+      }
+      return new Response("{}", { headers: { "content-type": "application/json" } })
+    }) as typeof fetch
+    const h = await makeHarness({
+      withGame: true,
+      coordFetch: coordFetch as never,
+      runSetupFn: async (_g, onProgress) => {
+        onProgress({ percent: 100, stage: "done", message: "ready" })
+      },
+    })
+    const { CoordClient } = await import("../../src/aesir/coord_client")
+    h.controller.setCoordClient(
+      new CoordClient({ baseUrl: "https://coord.example", fetchImpl: coordFetch }),
+    )
+    await h.app.request("/aesir/setup/run", jsonInit({}))
+    for (let i = 0; i < 100; i++) {
+      if (h.controller.getSetupRuntime().stage === "done") break
+      await Bun.sleep(10)
+    }
+    const start = await h.app.request(
+      "/aesir/worker/start",
+      jsonInit({ workers: 3, max_api_calls_session: 200, max_matches_session: 50, provider_id: "meta_ember", model_id: "muse-ember-1.1" }),
+    )
+    expect(start.status).toBe(200)
+
+    const res = await h.app.request("/aesir/progress", authGet)
+    expect(res.status).toBe(200)
+    expect(res.headers.get("cache-control")).toBe("no-store")
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body.active_helpers).toBe(3)
+    expect(body.server_active_helpers).toBe(1)
+    expect(body.local_active_helpers).toBe(3)
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -795,6 +962,142 @@ describe("pairing routes", () => {
 // ---------------------------------------------------------------------------
 
 describe("launcher token guard", () => {
+  test("GET /aesir/setup/downloads returns downloads_dir + the 3 pinned installers", async () => {
+    const h = await makeHarness()
+    const res = await h.app.request("/aesir/setup/downloads", authGet)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body.downloads_dir).toBe(join(h.workspace, ".tools", "downloads"))
+    const installers = body.installers as Array<Record<string, unknown>>
+    expect(Array.isArray(installers)).toBe(true)
+    expect(installers.map((i) => i.name)).toEqual([
+      "VC.iso",
+      "VS80sp1-KB926748-X86-INTL.exe",
+      "dxsdk_apr2006.exe",
+    ])
+    for (const entry of installers) {
+      expect(typeof entry.url).toBe("string")
+      expect(typeof entry.hash).toBe("string")
+      expect(entry.ready).toBe(false)
+      expect(typeof entry.bytes).toBe("number")
+      expect(typeof entry.part_bytes).toBe("number")
+    }
+    expect(installers.find((i) => i.name === "VC.iso")?.hash_algo).toBe("sha256")
+    expect(installers.find((i) => i.name === "dxsdk_apr2006.exe")?.hash_algo).toBe("sha1")
+  })
+
+  test("POST /aesir/setup/import-installer: 400 on missing path/filename, traversal, and hash mismatch (JSON + chunk modes)", async () => {
+    const h = await makeHarness()
+    const { readFile: readFileFs } = await import("node:fs/promises")
+    void readFileFs
+
+    // JSON mode: missing path.
+    const missingPath = await h.app.request("/aesir/setup/import-installer", jsonInit({}))
+    expect(missingPath.status).toBe(400)
+    expect(((await missingPath.json()) as { error: { code: string } }).error.code).toBe("missing_path")
+
+    // JSON mode: create the source first so the filename validation (not the
+    // source-existence check) is what rejects these requests.
+    const traversalSrc = join(h.workspace, "src-VC.iso")
+    await writeFile(traversalSrc, "fake iso bytes", "utf8")
+    const traversal = await h.app.request(
+      "/aesir/setup/import-installer",
+      jsonInit({ path: traversalSrc, filename: "../VC.iso" }),
+    )
+    expect(traversal.status).toBe(400)
+    expect(((await traversal.json()) as { error: { message: string } }).error.message).toMatch(
+      /Invalid toolchain installer filename|Unknown toolchain installer filename/,
+    )
+
+    // JSON mode: unknown filename.
+    const unknownSrc = join(h.workspace, "evil.exe")
+    await writeFile(unknownSrc, "evil bytes", "utf8")
+    const unknown = await h.app.request(
+      "/aesir/setup/import-installer",
+      jsonInit({ path: unknownSrc, filename: "evil.exe" }),
+    )
+    expect(unknown.status).toBe(400)
+    expect(((await unknown.json()) as { error: { message: string } }).error.message).toMatch(
+      /Unknown toolchain installer filename/,
+    )
+
+    // JSON mode: real local file, wrong bytes -> hash mismatch (corrupt .part removed).
+    const fakeSrc = join(h.workspace, "VC.iso")
+    await writeFile(fakeSrc, "not the pinned VC.iso bytes", "utf8")
+    const mismatch = await h.app.request("/aesir/setup/import-installer", jsonInit({ path: fakeSrc }))
+    expect(mismatch.status).toBe(400)
+    const mismatchBody = (await mismatch.json()) as { error: { code: string; message: string } }
+    expect(mismatchBody.error.code).toBe("hash_mismatch")
+    expect(mismatchBody.error.message).toMatch(/sha256_mismatch/)
+
+    // Chunk mode: missing ?filename=.
+    const missingFilename = await h.app.request("/aesir/setup/import-installer?offset=0&total=4", {
+      method: "POST",
+      headers: { Authorization: "Bearer harness-token", "content-type": "application/octet-stream" },
+      body: new Uint8Array([1, 2, 3, 4]),
+    })
+    expect(missingFilename.status).toBe(400)
+    expect(((await missingFilename.json()) as { error: { code: string } }).error.code).toBe("missing_filename")
+
+    // Chunk mode: traversal filename.
+    const chunkTraversal = await h.app.request(
+      "/aesir/setup/import-installer?filename=..%2FVC.iso&offset=0&total=4",
+      {
+        method: "POST",
+        headers: { Authorization: "Bearer harness-token", "content-type": "application/octet-stream" },
+        body: new Uint8Array([1, 2, 3, 4]),
+      },
+    )
+    expect(chunkTraversal.status).toBe(400)
+
+    // Chunk mode: unknown filename.
+    const chunkUnknown = await h.app.request(
+      "/aesir/setup/import-installer?filename=foo%2Fbar.exe&offset=0&total=4",
+      {
+        method: "POST",
+        headers: { Authorization: "Bearer harness-token", "content-type": "application/octet-stream" },
+        body: new Uint8Array([1, 2, 3, 4]),
+      },
+    )
+    expect(chunkUnknown.status).toBe(400)
+
+    // Chunk mode: partial chunk succeeds (ready:false), finish with bad
+    // bytes -> 400 hash mismatch and the .part is deleted.
+    const partial = await h.app.request(
+      "/aesir/setup/import-installer?filename=dxsdk_apr2006.exe&offset=0&total=8",
+      {
+        method: "POST",
+        headers: { Authorization: "Bearer harness-token", "content-type": "application/octet-stream" },
+        body: new Uint8Array([1, 2, 3, 4]),
+      },
+    )
+    expect(partial.status).toBe(200)
+    const partialBody = (await partial.json()) as Record<string, unknown>
+    expect(partialBody.ok).toBe(true)
+    expect(partialBody.ready).toBe(false)
+    expect(partialBody.bytes).toBe(4)
+
+    const finishBad = await h.app.request(
+      "/aesir/setup/import-installer?filename=dxsdk_apr2006.exe&offset=4&total=8&finish=1",
+      {
+        method: "POST",
+        headers: { Authorization: "Bearer harness-token", "content-type": "application/octet-stream" },
+        body: new Uint8Array([5, 6, 7, 8]),
+      },
+    )
+    expect(finishBad.status).toBe(400)
+    const finishBody = (await finishBad.json()) as { error: { code: string; message: string } }
+    expect(finishBody.error.code).toBe("hash_mismatch")
+    expect(finishBody.error.message).toMatch(/sha1_mismatch/)
+
+    const downloads = (await (await h.app.request("/aesir/setup/downloads", authGet)).json()) as {
+      installers: Array<Record<string, unknown>>
+    }
+    const dx = downloads.installers.find((i) => i.name === "dxsdk_apr2006.exe")!
+    expect(dx.ready).toBe(false)
+    expect(dx.part_bytes).toBe(0)
+  })
+
   test("requests without a token are rejected when AESIR_LAUNCHER_TOKEN is set", async () => {
     const token = "test-launcher-token-xyz"
     const h = await makeHarness({ token })
