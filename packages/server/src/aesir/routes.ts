@@ -738,10 +738,12 @@ export interface DiskSetupProbe {
 /**
  * Probe an already-installed workspace so returning users see green badges
  * without redoing setup: `kit_manifest.json` + `scripts/nwn2check.py` (the
- * checker kit), AND the real compiler `cl.exe` (at the `clExePath` layout)
- * plus a DirectX SDK header on disk. The kit alone is NOT a ready toolchain:
- * `ensureKit` extracts the checker before `setup_toolchain.py` runs, so
- * `toolchainReady` requires both `clExists && dxsdkExists`.
+ * checker kit), AND the real compiler `cl.exe` (at the `clExePath` layout).
+ * The kit alone is NOT a ready toolchain (`ensureKit` extracts the checker
+ * before `setup_toolchain.py` runs), so `toolchainReady` requires `clExists`
+ * (never `clExists || checkerExists`). DirectX SDK headers (`dxsdkReady`) are
+ * reported informatively, since `nwn2check.py --doctor` verifies `vc8_sp1`
+ * cleanly from `cl.exe` + `c2.dll` even when DirectX SDK is absent.
  */
 export async function probeDiskSetup(workspace: string): Promise<DiskSetupProbe> {
   const ws = resolve(workspace)
@@ -777,7 +779,7 @@ export async function probeDiskSetup(workspace: string): Promise<DiskSetupProbe>
   }
   return {
     kitReady: manifestExists && checkerExists,
-    toolchainReady: clExists && dxsdkExists,
+    toolchainReady: clExists,
     checkerReady: checkerExists,
     clReady: clExists,
     dxsdkReady: dxsdkExists,
@@ -890,6 +892,24 @@ export class AesirController {
   async refreshDiskSetup(): Promise<DiskSetupProbe> {
     const probe = await probeDiskSetup(this.workspace)
     if (this.setup.running) return probe
+    // Always hydrate a saved GoG game folder on startup even if the compiler
+    // kit is still incomplete, so Step 1 shows Ready ✓ independently of Step 2.
+    let gameOk = this.setup.game?.ok === true
+    if (!gameOk) {
+      try {
+        const cfg = await this.configStore.load()
+        if (cfg.gameDir) {
+          const verifyFn = this.opts.verifyFn ?? ((f: string) => verifyGameFolder(f))
+          const verified = await verifyFn(cfg.gameDir).catch(() => null)
+          if (verified?.ok) {
+            this.setup.game = verified
+            gameOk = true
+          }
+        }
+      } catch {
+        /* best effort */
+      }
+    }
     const bothReady = probe.kitReady && probe.toolchainReady
     if (this.setup.stage === "failed") {
       if (!bothReady) {
@@ -907,26 +927,11 @@ export class AesirController {
         python: probe.pythonDisplay ?? this.setup.python,
         kitVersion: probe.kitVersion ?? this.setup.kitVersion,
         message:
-          "Checker kit is extracted, but Visual C++ 2005 / DirectX SDK is not installed yet — run Set Up Automatically.",
+          "Checker kit is extracted, but Visual C++ 2005 SP1 (cl.exe) is not installed yet — run Set Up Automatically.",
       }
       return probe
     }
     if (!bothReady) return probe
-    let gameOk = this.setup.game?.ok === true
-    if (!gameOk) {
-      try {
-        const cfg = await this.configStore.load()
-        if (cfg.gameDir) {
-          const verified = await verifyGameFolder(cfg.gameDir).catch(() => null)
-          if (verified?.ok) {
-            this.setup.game = verified
-            gameOk = true
-          }
-        }
-      } catch {
-        /* best effort */
-      }
-    }
     const already = this.setup.stage === "done" && this.setup.toolchainOk
     this.setup = {
       ...this.setup,
@@ -1949,6 +1954,13 @@ export class AesirController {
   async startWorker(body: Record<string, unknown>): Promise<{ ok: true; pool: WorkerPoolState; identity: PoolIdentity }> {
     if (this.running) throw new HttpProblem(409, "already_running", "Already helping — press Stop Helping if you'd like a break.")
     const cfg = await this.configStore.load()
+    if (
+      !this.setup.running &&
+      this.setup.stage !== "failed" &&
+      !(this.setup.stage === "done" && this.setup.toolchainOk && this.setup.game?.ok === true)
+    ) {
+      await this.refreshDiskSetup()
+    }
     const setupOk =
       this.setup.stage === "done" && this.setup.toolchainOk && this.setup.game?.ok === true
     // Persist any freshly typed selection first (UI already does this, but
@@ -2781,6 +2793,10 @@ export function createAesirRouter(controller: AesirController): Hono {
   app.post("/stop", workerStopHandler)
 
   const statusHandler = async (c: Context) => {
+    const rt = controller.getSetupRuntime()
+    if (!rt.running && !(rt.stage === "done" && rt.toolchainOk && rt.game?.ok === true)) {
+      await controller.refreshDiskSetup()
+    }
     return c.json(controller.getStatus())
   }
   app.get("/worker/status", statusHandler)

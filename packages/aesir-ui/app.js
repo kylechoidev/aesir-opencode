@@ -1538,11 +1538,10 @@ async function browseForGame() {
 
 /* ------------------------------------------------------------- kit setup */
 
-/** Which pieces are still missing (“VC8 compiler (cl.exe)”, “DirectX … SDK”). */
+/** Which required pieces are still missing (“VC8 compiler (cl.exe)”). */
 function missingKitPieces(setup) {
   const missing = [];
   if (setup.cl_ready === false) missing.push("VC8 compiler (cl.exe)");
-  if (setup.dxsdk_ready === false) missing.push("DirectX Apr 2006 SDK");
   return missing;
 }
 
@@ -2749,19 +2748,27 @@ async function startHelping() {
     logTech("info", `Started helping (${pid}${mid ? `:${mid}` : ""}, ${workers} worker${workers === 1 ? "" : "s"})`);
     loadProgress().catch(() => {});
   } catch (e) {
+    let startErrBanner = "";
     if (e instanceof ApiError && e.status === 409 && /setup/i.test(e.message)) {
-      setMsg(els.kitMsg, "Finish steps 1–2 above, then press Start Helping.", "warn");
-      addActivity("Almost there — finish the game folder & kit setup first (steps 1–2).", "error");
+      startErrBanner = e.message || "Finish steps 1–2 above, then press Start Helping.";
+      setMsg(els.kitMsg, startErrBanner, "warn");
+      addActivity(`Almost there — ${startErrBanner}`, "error");
     } else if (e instanceof ApiError && e.status === 409) {
       setMsg(els.providerMsg, e.message, "warn");
       addActivity("Already helping — press Stop Helping if you'd like a break.", "progress");
-      await loadStatus();
     } else {
+      startErrBanner = `Couldn't start: ${e.message}`;
       setMsg(els.providerMsg, e.message, "err");
-      addActivity(`Couldn't start: ${e.message}`, "error");
+      addActivity(startErrBanner, "error");
     }
     logTech("error", `Start failed: ${e.message}`);
     await loadStatus();
+    // Surface the rejection right next to Start Helping (never silently
+    // scrolled off-screen in Step 2) and keep it visible past loadStatus().
+    if (startErrBanner) {
+      showFatalBanner(startErrBanner);
+      if (els.startHint) els.startHint.textContent = startErrBanner;
+    }
   } finally {
     state.pendingStart = false;
     els.startStop.disabled = false;

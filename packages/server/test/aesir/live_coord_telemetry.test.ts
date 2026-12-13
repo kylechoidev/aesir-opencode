@@ -350,7 +350,7 @@ describe("defaultWorkspace uses <dataDir>/workspace (never cwd)", () => {
     expect(status.toolchain_ok).toBe(true)
   })
 
-  test("probeDiskSetup: kit alone (wrong cl path / cl without DirectX SDK) is NOT toolchain-ready; failed setup never flips green", async () => {
+  test("probeDiskSetup: kit alone or wrong cl path is NOT toolchain-ready; failed setup never flips green; real cl.exe without dxsdk IS ready", async () => {
     const ws = await tmpDir()
     await mkdir(join(ws, "scripts"), { recursive: true })
     await mkdir(join(ws, ".tools", "msvc8", "vc80sp1"), { recursive: true })
@@ -365,27 +365,6 @@ describe("defaultWorkspace uses <dataDir>/workspace (never cwd)", () => {
     expect(wrongPathProbe.clReady).toBe(false)
     expect(wrongPathProbe.dxsdkReady).toBe(false)
     expect(wrongPathProbe.toolchainReady).toBe(false)
-
-    // Even the REAL cl.exe without the DirectX SDK headers is not ready:
-    // `ensureKit` extracts the checker before the toolchain installs, so a
-    // kit-only extract must never flip the badges green on its own.
-    const clDir = join(
-      ws,
-      ".tools",
-      "msvc8",
-      "vc80sp1",
-      "Program Files",
-      "Microsoft Visual Studio 8",
-      "VC",
-      "bin",
-    )
-    await mkdir(clDir, { recursive: true })
-    await writeFile(join(clDir, "cl.exe"), "fake-cl", "utf8")
-    const clOnlyProbe = await probeDiskSetup(ws)
-    expect(clOnlyProbe.kitReady).toBe(true)
-    expect(clOnlyProbe.clReady).toBe(true)
-    expect(clOnlyProbe.dxsdkReady).toBe(false)
-    expect(clOnlyProbe.toolchainReady).toBe(false)
 
     const controller = new AesirController({
       configStore: new AesirConfigStore({ dir: join(ws, "data") }),
@@ -414,6 +393,30 @@ describe("defaultWorkspace uses <dataDir>/workspace (never cwd)", () => {
     expect(status.toolchain_ok).toBe(false)
     expect(controller.getStatus().setup.stage).toBe("failed")
     expect(controller.getStatus().setup.toolchain_ok).toBe(false)
+
+    // Once the REAL cl.exe is installed (even without optional DirectX SDK
+    // headers, matching `nwn2check.py --doctor` on VC8 rigs), the toolchain
+    // probe flips ready and clears the prior failure cleanly.
+    const clDir = join(
+      ws,
+      ".tools",
+      "msvc8",
+      "vc80sp1",
+      "Program Files",
+      "Microsoft Visual Studio 8",
+      "VC",
+      "bin",
+    )
+    await mkdir(clDir, { recursive: true })
+    await writeFile(join(clDir, "cl.exe"), "fake-cl", "utf8")
+    const clOnlyProbe = await probeDiskSetup(ws)
+    expect(clOnlyProbe.kitReady).toBe(true)
+    expect(clOnlyProbe.clReady).toBe(true)
+    expect(clOnlyProbe.dxsdkReady).toBe(false)
+    expect(clOnlyProbe.toolchainReady).toBe(true)
+    await controller.refreshDiskSetup()
+    expect(controller.getSetupRuntime().stage).toBe("done")
+    expect(controller.getSetupRuntime().toolchainOk).toBe(true)
   })
 })
 
