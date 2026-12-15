@@ -200,6 +200,8 @@ function sanitizeAccountStatus(raw: unknown): (AesirStatusAccount & { max_claims
   const strikes = isRecord(raw.strikes_7d) ? raw.strikes_7d.strike_count : raw.strikes_7d
   const quotas = isRecord(raw.quotas) ? raw.quotas : {}
   const maxClaims = finiteCount(quotas.max_claims) ?? finiteCount(raw.max_claims)
+  const verifiedBytes = finiteCount(raw.verified_bytes)
+  const coCredited = finiteCount(raw.co_credited)
   return {
     handle: typeof raw.handle === "string" ? scrub(raw.handle) : "",
     tier: typeof raw.tier === "string" ? scrub(raw.tier) : "",
@@ -216,6 +218,8 @@ function sanitizeAccountStatus(raw: unknown): (AesirStatusAccount & { max_claims
     strikes_7d: finiteCount(strikes) ?? 0,
     paused_until: typeof raw.paused_until === "string" ? scrub(raw.paused_until) : null,
     max_claims: maxClaims ?? null,
+    ...(verifiedBytes !== undefined ? { verified_bytes: verifiedBytes } : {}),
+    ...(coCredited !== undefined ? { co_credited: coCredited } : {}),
   }
 }
 
@@ -282,7 +286,7 @@ function emptyPoolState(caps?: { max_api_calls_session: number; max_matches_sess
     api_calls: 0,
     attempts: 0,
     // F-04: single defaults shared with config.ts / hybrid_pool.ts / app.js.
-    caps: caps ?? { max_api_calls_session: 200, max_matches_session: 50 },
+    caps: caps ?? { max_api_calls_session: 2000, max_matches_session: 50 },
     tokens_input: 0,
     tokens_output: 0,
     tokens_reasoning: 0,

@@ -101,7 +101,7 @@ export const DEFAULT_CONFIG: AesirConfig = {
   instanceId: "",
   // Single source of truth for caps defaults (F-04): pool (hybrid_pool.ts)
   // and the UI (app.js / index.html) use these same values.
-  maxApiCalls: 200,
+  maxApiCalls: 2000,
   maxMatches: 50,
   workerCount: 1,
 };

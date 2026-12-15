@@ -341,6 +341,8 @@ export interface WorkerPoolState {
   latest_quip?: AesirQuip | null
   /** Pool-wide fatal error (e.g. rejected API key); null/undefined while healthy. */
   fatal?: string | null
+  /** Friendly non-fatal stop reason (e.g. session cap reached); null while running/idle. */
+  stop_reason?: string | null
 }
 
 // ---------------------------------------------------------------------------
@@ -691,6 +693,10 @@ export interface AesirStatusAccount {
   verified_7d: number
   strikes_7d: number
   paused_until: string | null
+  /** All-time verified bytes on coordinator (when reported by /api/v1/status). */
+  verified_bytes?: number
+  /** All-time co-credits on coordinator (when reported by /api/v1/status). */
+  co_credited?: number
 }
 
 export interface AesirStatus {

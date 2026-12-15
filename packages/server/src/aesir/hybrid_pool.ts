@@ -2892,6 +2892,7 @@ export class AesirHybridPool {
   private lastAccountStatus: CoordStatus | null = null
   private fatalReported = false
   private fatalError: string | null = null
+  private stopReason: string | null = null
   private promptsCache: PromptsCache = { mod: null, loaded: false }
   private eventSeq = 0
   // -- Live token meter + latest quip (aggregated across workers) --
@@ -3040,7 +3041,7 @@ export class AesirHybridPool {
     this.maxApiCallsCap =
       pickNumber(flat, "maxApiCalls", "max_api_calls_session") ??
       pickNumber(cfg as AnyRecord, "maxApiCalls", "max_api_calls_session") ??
-      200
+      2000
     this.maxAttemptsPerUnit =
       pickNumber(flat, "maxAttemptsPerUnit", "max_attempts_per_unit") ??
       pickNumber(cfg as AnyRecord, "max_attempts_per_unit") ??
@@ -3317,6 +3318,7 @@ export class AesirHybridPool {
       total_tokens: meter.total_tokens,
       tokens_per_sec: meter.tokens_per_sec,
       latest_quip: this.latestQuip ? { ...this.latestQuip } : null,
+      ...(this.stopReason ? { stop_reason: this.stopReason } : {}),
     } as unknown as Record<string, unknown>)
     this.emit({ kind: "snapshot", status: this.snapshotStatus() })
     return slot
@@ -3343,6 +3345,7 @@ export class AesirHybridPool {
       total_tokens: meter.total_tokens,
       tokens_per_sec: meter.tokens_per_sec,
       latest_quip: this.latestQuip ? { ...this.latestQuip } : null,
+      ...(this.stopReason ? { stop_reason: this.stopReason } : {}),
     }
     return {
       ...base,
@@ -3454,7 +3457,12 @@ export class AesirHybridPool {
     void Promise.allSettled(this.workerPromises).then(() => {
       if (this.phase === "running") {
         this.phase = "paused"
-        this.emit({ kind: "status", state: "paused", message: "pool paused" })
+        const reason = this.capsHitReason()
+        if (reason) {
+          this.stopReason = reason
+          this.emitInfo(reason)
+        }
+        this.emit({ kind: "status", state: "paused", message: reason ?? "pool paused" })
         this.emit({ kind: "snapshot", status: this.snapshotStatus() })
       }
     })
@@ -4191,6 +4199,16 @@ export class AesirHybridPool {
     if (this.maxMatches > 0 && this.matches >= this.maxMatches) return true
     if (this.maxApiCallsCap > 0 && this.apiCalls >= this.maxApiCallsCap) return true
     return false
+  }
+
+  private capsHitReason(): string | null {
+    if (this.maxMatches > 0 && this.matches >= this.maxMatches) {
+      return `Session match limit reached (${this.matches}/${this.maxMatches}) — raise "Max matches / session" under Helpers & session limits (or set 0 for unlimited) and press Start Helping to continue.`
+    }
+    if (this.maxApiCallsCap > 0 && this.apiCalls >= this.maxApiCallsCap) {
+      return `Session AI call limit reached (${this.apiCalls}/${this.maxApiCallsCap}) — raise "Max AI calls / session" under Helpers & session limits (or set 0 for unlimited) and press Start Helping to continue.`
+    }
+    return null
   }
 
   // -- worker loop ---------------------------------------------------------------------
@@ -5492,7 +5510,13 @@ export class AesirHybridPool {
         !signal.aborted &&
         (hasExplicitFailure || !madeToolProgress) &&
         (providerStatus === 429 ||
-          /rate.?limit|resource_exhausted|quota|too many requests/i.test(errorBlob))
+          providerStatus === 502 ||
+          providerStatus === 503 ||
+          providerStatus === 504 ||
+          providerStatus === 529 ||
+          /rate.?limit|resource_exhausted|quota|too many requests|throttl|overloaded|capacity|temporarily unavailable|bad gateway|service unavailable|gateway timeout/i.test(
+            errorBlob,
+          ))
 
       const isConfigOrModelFailure =
         !isAuthFailure &&
@@ -5609,9 +5633,15 @@ export class AesirHybridPool {
         )
       } else if (isInstantFailure && !matched) {
         this.consecutiveInstantFailures++
+        // Scale threshold by active worker count so one simultaneous gateway blip
+        // across N parallel helpers doesn't kill the whole session before backoff runs.
+        const effectiveInstantLimit =
+          this.maxConsecutiveInstantFailures > 0
+            ? this.maxConsecutiveInstantFailures + Math.max(0, this.slots.length - 1)
+            : 0
         if (
-          this.maxConsecutiveInstantFailures > 0 &&
-          this.consecutiveInstantFailures >= this.maxConsecutiveInstantFailures
+          effectiveInstantLimit > 0 &&
+          this.consecutiveInstantFailures >= effectiveInstantLimit
         ) {
           const statusTag = providerStatus !== undefined ? ` (HTTP ${providerStatus})` : ""
           const detail = scrubSecrets(

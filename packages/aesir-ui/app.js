@@ -265,9 +265,14 @@ const els = {
   quipText: $("quip-text"),
 
   tileFunctions: $("tile-functions"),
+  tileFunctionsSub: $("tile-functions-sub"),
   tileBytes: $("tile-bytes"),
+  tileBytesSub: $("tile-bytes-sub"),
   tileAssists: $("tile-assists"),
+  tileAssistsSub: $("tile-assists-sub"),
   tileHelpers: $("tile-helpers"),
+  accountRecordBar: $("account-record-bar"),
+  accountRecordSummary: $("account-record-summary"),
 
   graphCanvas: $("progress-graph"),
   activityFeed: $("activity-feed"),
@@ -293,7 +298,9 @@ const state = globalThis.__aesirTokenMeterState || {
   progressDebounce: null,      // debounced loadProgress() after a match event
   gameFolder: "",              // last verified folder (if any)
   gameOk: false,
+  account: null,               // last sanitized coordinator account snapshot
   accountSig: "",
+  stopReason: "",              // non-fatal pause/stop reason (e.g. session cap hit)
   setupPoll: null,
   seenEvents: new Set(),       // SSE id dedupe
   applyingRemote: false,       // guards persist-on-change loops
@@ -483,6 +490,31 @@ function updateTiles() {
   if (els.tileFunctions) els.tileFunctions.textContent = fmtInt(state.counters.matches);
   if (els.tileBytes) els.tileBytes.textContent = formatBytes(state.counters.bytes);
   if (els.tileAssists) els.tileAssists.textContent = fmtInt(state.counters.assists);
+  const acct = state.account && typeof state.account === "object" ? state.account : null;
+  if (els.tileFunctionsSub) {
+    const allFuncs = acct && typeof acct.verified_7d === "number" && Number.isFinite(acct.verified_7d)
+      ? Math.max(0, Math.round(acct.verified_7d))
+      : null;
+    els.tileFunctionsSub.textContent = allFuncs !== null
+      ? `this session · ${fmtInt(allFuncs)} all-time on server`
+      : "byte-perfect this session";
+  }
+  if (els.tileBytesSub) {
+    const allBytes = acct && typeof acct.verified_bytes === "number" && Number.isFinite(acct.verified_bytes)
+      ? Math.max(0, Math.round(acct.verified_bytes))
+      : null;
+    els.tileBytesSub.textContent = allBytes !== null
+      ? `this session · ${formatBytes(allBytes)} all-time on server`
+      : "of original code recovered";
+  }
+  if (els.tileAssistsSub) {
+    const allCo = acct && typeof acct.co_credited === "number" && Number.isFinite(acct.co_credited)
+      ? Math.max(0, Math.round(acct.co_credited))
+      : null;
+    els.tileAssistsSub.textContent = allCo !== null
+      ? `this session · ${fmtInt(allCo)} co-credits all-time`
+      : "close drafts shared to help others";
+  }
   if (els.tileHelpers) {
     const shown = displayedHelpers();
     els.tileHelpers.textContent = shown === null ? "—" : fmtInt(shown);
@@ -490,6 +522,26 @@ function updateTiles() {
   }
   updateProgressFreshness();
   updateLiveStatus();
+}
+
+function updateHelpersHint() {
+  if (!els.helpersHint) return;
+  const acct = state.account && typeof state.account === "object" ? state.account : null;
+  const maxClaims = acct && typeof acct.max_claims === "number" && Number.isFinite(acct.max_claims) && acct.max_claims > 0
+    ? Math.round(acct.max_claims)
+    : null;
+  const tier = acct && acct.tier ? String(acct.tier) : "";
+  const chosen = readWorkerCount();
+  if (maxClaims !== null) {
+    const tierLabel = tier ? ` (${tier} tier)` : "";
+    if (chosen > maxClaims) {
+      els.helpersHint.textContent = `Up to ${maxClaims} active at once${tierLabel} — extra helpers will wait for slots`;
+    } else {
+      els.helpersHint.textContent = `Parallel helpers (1–12; your account${tierLabel} allows up to ${maxClaims} active claims)`;
+    }
+  } else {
+    els.helpersHint.textContent = "Parallel helpers (1–12, up to your account tier cap)";
+  }
 }
 
 function pushGraph() {
@@ -829,6 +881,7 @@ function syncWorkerCountInputs(sourceEl) {
   const disabled = Boolean(state.running || state.phase === "pausing" || state.pendingStart);
   if (els.helpersCount) els.helpersCount.disabled = disabled;
   if (els.workerCount) els.workerCount.disabled = disabled;
+  updateHelpersHint();
   return value;
 }
 
@@ -2530,6 +2583,11 @@ function renderPool(pool, identity) {
   // status/snapshot too — surface it in the loud banner, not just zeros.
   const poolFatal = typeof p.fatal === "string" ? p.fatal : "";
   if (poolFatal.trim()) showFatalBanner(poolFatal);
+  if (running) {
+    state.stopReason = "";
+  } else if (typeof p.stop_reason === "string" && p.stop_reason.trim()) {
+    state.stopReason = p.stop_reason.trim();
+  }
   // "Just matched / just assisted" flashes for the velocity commentary.
   if (typeof p.matches === "number") {
     if (p.matches > state.lastMatchCount) state.matchFlashUntil = Date.now() + 8000;
@@ -2603,7 +2661,9 @@ function renderPool(pool, identity) {
     els.startStop.disabled = false;
     els.startStop.textContent = "▶ Start Helping";
     els.startStop.className = "btn btn-primary btn-xl";
-    els.startHint.textContent = "One button does the rest. You can stop anytime — unfinished work is always handed back cleanly, no penalty.";
+    els.startHint.textContent = state.stopReason
+      ? state.stopReason
+      : "One button does the rest. You can stop anytime — unfinished work is always handed back cleanly, no penalty.";
   }
 
   // Sync provider/model selects from the running identity (without persisting).
@@ -2621,15 +2681,43 @@ function renderPool(pool, identity) {
 
 function renderAccount(account) {
   if (!account || typeof account !== "object") return;
+  state.account = account;
   const claims = Array.isArray(account.claims) ? account.claims.length : 0;
-  const verified7d = Number(account.verified_7d ?? 0) || 0;
-  const sig = [account.handle, account.tier, claims, account.paused_until].join("|");
+  const verifiedTotal = Number(account.verified_7d ?? 0) || 0;
+  const verifiedBytes = typeof account.verified_bytes === "number" && Number.isFinite(account.verified_bytes)
+    ? Math.max(0, Math.round(account.verified_bytes))
+    : null;
+  const coCredited = typeof account.co_credited === "number" && Number.isFinite(account.co_credited)
+    ? Math.max(0, Math.round(account.co_credited))
+    : null;
+  if (els.accountRecordBar && (account.handle || account.tier)) {
+    const parts = [];
+    if (account.handle) parts.push(`@${account.handle}`);
+    if (account.tier) {
+      const cap = typeof account.max_claims === "number" && account.max_claims > 0
+        ? ` (up to ${account.max_claims} helpers)`
+        : "";
+      parts.push(`${account.tier} tier${cap}`);
+    }
+    const totals = [`${fmtInt(verifiedTotal)} verified`];
+    if (verifiedBytes !== null) totals.push(formatBytes(verifiedBytes));
+    if (coCredited !== null && coCredited > 0) totals.push(`${fmtInt(coCredited)} co-credits`);
+    if (els.accountRecordSummary) {
+      els.accountRecordSummary.textContent = `${parts.join(" · ")} — All-time on server: ${totals.join(" · ")}`;
+    }
+    els.accountRecordBar.hidden = false;
+  }
+  updateTiles();
+  updateHelpersHint();
+  const sig = [account.handle, account.tier, claims, account.paused_until, verifiedTotal, verifiedBytes, coCredited].join("|");
   if (sig !== state.accountSig) {
     state.accountSig = sig;
     const bits = [];
     if (account.handle) bits.push(`@${account.handle}`);
     if (account.tier) bits.push(String(account.tier));
-    if (verified7d > 0) bits.push(`${fmtInt(verified7d)} matched (7d)`);
+    if (verifiedTotal > 0) bits.push(`${fmtInt(verifiedTotal)} verified all-time`);
+    if (verifiedBytes !== null && verifiedBytes > 0) bits.push(formatBytes(verifiedBytes));
+    if (coCredited !== null && coCredited > 0) bits.push(`${fmtInt(coCredited)} co-credits`);
     if (bits.length) logTech("info", `Community account: ${bits.join(" · ")}`);
   }
 }
@@ -2710,10 +2798,11 @@ async function startHelping() {
   const workers = readWorkerCount();
   // Instantly alive: cards, pill, graph heartbeat and feed respond to the
   // click itself — before the server snapshot / first SSE event arrives.
+  state.stopReason = "";
   beginSessionUI(workers);
   addActivity("Starting your helpers — claiming your first function…", "progress");
-  const maxApiCalls = parseCount(els.capApiCalls, 200, 1, 100000);
-  const maxMatches = parseCount(els.capMatches, 50, 1, 100000);
+  const maxApiCalls = parseCount(els.capApiCalls, 2000, 0, 1000000);
+  const maxMatches = parseCount(els.capMatches, 50, 0, 100000);
 
   try {
     // Remember the choice (and a freshly typed key) before starting.
@@ -2738,12 +2827,7 @@ async function startHelping() {
 
     await apiAny(["/aesir/worker/start"], { method: "POST", body, timeoutMs: 60000 });
 
-    // Fresh session → fresh graph and tiles (server counters confirm them).
-    state.counters = { matches: 0, bytes: 0, assists: 0 };
-    updateTiles();
-    if (graph) { try { graph.reset(); } catch { /* noop */ } }
-    pushGraph();
-    renderPool({ running: true, phase: "running", matches: 0, bytes: 0, assists: 0 }, { provider_id: pid, model_id: mid });
+    renderPool({ running: true, phase: "running" }, { provider_id: pid, model_id: mid });
     addActivity("You're helping now — recovered functions will appear live below. Thank you!", "match");
     logTech("info", `Started helping (${pid}${mid ? `:${mid}` : ""}, ${workers} worker${workers === 1 ? "" : "s"})`);
     loadProgress().catch(() => {});
@@ -2909,8 +2993,11 @@ function routeEvent(ev, eventType = "") {
       } else if (st === "paused") {
         state.matchFlashUntil = 0;
         state.assistFlashUntil = 0;
-        renderPool({ running: false, phase: "paused" }, null);
-        if (message) addActivity(message, "progress");
+        const descriptive = message && !/^pool paused$/i.test(message.trim()) ? message.trim() : "";
+        if (descriptive) state.stopReason = descriptive;
+        renderPool({ running: false, phase: "paused", ...(descriptive ? { stop_reason: descriptive } : {}) }, null);
+        if (descriptive) addActivity(descriptive, "progress");
+        else if (message) addActivity(message, "progress");
         else addActivity("Paused — press Start Helping whenever you're ready.", "progress");
       }
       logTech("info", message || `Pool ${st}`);

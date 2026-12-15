@@ -498,6 +498,8 @@ export function createProgressGraph(canvas, opts = {}) {
   function push(point = {}) {
     if (destroyed) return;
     const now = performance.now();
+    const prevBytes = lastBytes;
+    const prevFuncs = lastFuncs;
     if (typeof point.bytes === "number" && Number.isFinite(point.bytes)) lastBytes = Math.max(0, point.bytes);
     if (typeof point.functions === "number" && Number.isFinite(point.functions)) lastFuncs = Math.max(0, point.functions);
 
@@ -536,7 +538,7 @@ export function createProgressGraph(canvas, opts = {}) {
 
     // Throttle high-frequency SSE pushes so the 1200-point buffer covers long
     // sessions smoothly without blanking the left side of the plot.
-    if (lastPointAt === 0 || now - lastPointAt >= 1000 || nextBytes > lastBytes || nextFuncs > lastFuncs) {
+    if (lastPointAt === 0 || now - lastPointAt >= 1000 || lastBytes > prevBytes || lastFuncs > prevFuncs) {
       appendPoint(now);
     }
     if (running) startLoop();

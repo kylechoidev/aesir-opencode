@@ -211,15 +211,15 @@
             <input type="number" id="worker-count" class="full-width" min="1" max="12" step="1" value="1">
           </div>
           <div>
-            <label class="field-label" for="cap-api-calls">Max AI calls / session</label>
-            <input type="number" id="cap-api-calls" class="full-width" min="1" step="1" value="200">
+            <label class="field-label" for="cap-api-calls">Max AI calls / session (0 = unlimited)</label>
+            <input type="number" id="cap-api-calls" class="full-width" min="0" step="1" value="2000">
           </div>
           <div>
-            <label class="field-label" for="cap-matches">Max matches / session</label>
-            <input type="number" id="cap-matches" class="full-width" min="1" step="1" value="50">
+            <label class="field-label" for="cap-matches">Max matches / session (0 = unlimited)</label>
+            <input type="number" id="cap-matches" class="full-width" min="0" step="1" value="50">
           </div>
         </div>
-        <p class="small muted">The number of parallel helpers (1–12) is chosen right next to <strong>Start Helping</strong> below. Not sure? Leave these session limits at their defaults — they&rsquo;re a friendly place to start.</p>
+        <p class="small muted">The number of parallel helpers (1–12) is chosen right next to <strong>Start Helping</strong> below. Set either session limit to <strong>0</strong> for unlimited unattended runs (or leave at 2000 calls / 50 matches).</p>
       </details>
     </article>
   </section>
@@ -268,22 +268,33 @@
       <div class="kpi-card">
         <span class="kpi-label">Functions Matched</span>
         <span id="tile-functions" class="kpi-val gold">0</span>
-        <span class="kpi-sub">byte-perfect this session</span>
+        <span id="tile-functions-sub" class="kpi-sub">byte-perfect this session</span>
       </div>
       <div class="kpi-card">
         <span class="kpi-label">Bytes Matched</span>
         <span id="tile-bytes" class="kpi-val">0 B</span>
-        <span class="kpi-sub">of original code recovered</span>
+        <span id="tile-bytes-sub" class="kpi-sub">of original code recovered</span>
       </div>
       <div class="kpi-card">
         <span class="kpi-label">Near-Miss Assists</span>
         <span id="tile-assists" class="kpi-val ok">0</span>
-        <span class="kpi-sub">close drafts shared to help others</span>
+        <span id="tile-assists-sub" class="kpi-sub">close drafts shared to help others</span>
       </div>
       <div class="kpi-card">
         <span class="kpi-label">Active Helpers</span>
         <span id="tile-helpers" class="kpi-val steel" title="Active helper workers across the community (15-min window) + your local running helpers">—</span>
         <span class="kpi-sub" title="Active helper workers across the community (15-min window) + your local running helpers">community (15-min window) + your local helpers</span>
+      </div>
+    </div>
+
+    <div id="account-record-bar" class="account-record-bar" hidden>
+      <div class="account-record-meta">
+        <strong id="account-record-summary">All-time contributions are saved permanently on the server.</strong>
+        <span class="small muted">Tiles above reset each session — your full match history, verified bytes, co-credits &amp; leaderboard name setting live on your online Account Dashboard.</span>
+      </div>
+      <div class="account-record-links">
+        <a class="btn btn-sm" href="https://nwn2.dnd35tools.top/account" target="_blank" rel="noopener">My Account Dashboard ↗</a>
+        <a class="btn btn-sm btn-ghost" href="https://nwn2.dnd35tools.top" target="_blank" rel="noopener">Live Leaderboard ↗</a>
       </div>
     </div>
   </section>

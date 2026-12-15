@@ -1235,4 +1235,58 @@ describe("AesirHybridPool anti-churn provider failure guards", () => {
     expect(pool.fatal).toContain("HTTP 500")
     expect(events.some((e) => e.kind === "error" && e.fatal === true)).toBe(true)
   })
+
+  test("reaching maxApiCalls emits an explicit stop_reason instead of silent pool paused", async () => {
+    const coord = makeCoord()
+    coord.state.units = manyUnits(5)
+    const events: Array<{ kind?: string; state?: string; message?: string }> = []
+    const driver: SessionDriver = {
+      async run(): Promise<SessionRunResult> {
+        return { sessionId: "ses_cap", outcome: "completed", attempts: 1, apiCalls: 2 }
+      },
+    }
+    const { pool } = await makePool({ coord, driver, events, maxApiCalls: 2, maxMatches: 50 })
+    await pool.start()
+    await waitFor(() => pool.getState().phase === "paused", "pool pauses at maxApiCalls")
+    await pool.stop()
+
+    const state = pool.getState()
+    expect(state.stop_reason).toMatch(/Session AI call limit reached/i)
+    expect(events.some((e) => e.kind === "status" && e.state === "paused" && /Session AI call limit reached/i.test(e.message ?? ""))).toBe(true)
+  })
+
+  test("transient HTTP 503 gateway errors back off instead of triggering fatal stop", async () => {
+    const coord = makeCoord()
+    coord.state.units = manyUnits(6)
+    const events: Array<{ kind?: string; fatal?: boolean; message?: string }> = []
+    let runs = 0
+    const driver: SessionDriver = {
+      async run(): Promise<SessionRunResult> {
+        runs++
+        if (runs <= 3) {
+          return {
+            sessionId: `ses_503_${runs}`,
+            outcome: "failed",
+            attempts: 0,
+            apiCalls: 1,
+            error: { status: 503, message: "Service Unavailable" },
+          }
+        }
+        return { sessionId: `ses_ok_${runs}`, outcome: "completed", attempts: 1, apiCalls: 1 }
+      },
+    }
+    const { pool } = await makePool({
+      coord,
+      driver,
+      events,
+      maxApiCalls: 4,
+      extra: { rateLimitBackoffMs: 5, rateLimitBackoffMaxMs: 20 },
+    })
+    await pool.start()
+    await waitFor(() => runs >= 4, "recovered past 3x 503s")
+    await pool.stop()
+
+    expect(pool.fatal).toBeNull()
+    expect(runs).toBeGreaterThanOrEqual(4)
+  })
 })

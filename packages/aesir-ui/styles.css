@@ -705,6 +705,36 @@ details.mini-details > *:not(summary) { margin-top: 0.5rem; }
 .activity-feed li .act-text { color: var(--text-dim); }
 .activity-feed li.kind-match .act-text { color: var(--text); }
 
+/* Account permanent record bar under session KPI tiles */
+.account-record-bar {
+  margin-top: 0.85rem;
+  padding: 0.7rem 0.95rem;
+  border-radius: var(--radius);
+  border: 1px solid rgba(217, 164, 65, 0.28);
+  background: rgba(217, 164, 65, 0.06);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+}
+.account-record-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 240px;
+  flex: 1 1 320px;
+}
+.account-record-meta strong {
+  color: var(--gold-bright);
+  font-size: 0.92rem;
+}
+.account-record-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .live-status.is-running .live-dot,
   .helper-card.is-active .helper-dot,
