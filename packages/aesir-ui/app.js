@@ -1846,7 +1846,7 @@ async function importFileChunked(file) {
         });
       } catch (e) {
         if (timedOut || ctrl.signal.aborted) {
-          throw new Error(`Import timed out. Check the local helper and try again.`);
+          throw new Error("Import timed out. Try again.");
         }
         throw new Error("Couldn't reach the local helper to import — is Project Aesir running?");
       }
@@ -1855,7 +1855,7 @@ async function importFileChunked(file) {
         text = await res.text();
       } catch (e) {
         if (timedOut || ctrl.signal.aborted) {
-          throw new Error(`Import timed out. Check the local helper and try again.`);
+          throw new Error("Import timed out. Try again.");
         }
         text = "";
       }
@@ -1871,7 +1871,7 @@ async function importFileChunked(file) {
         throw new Error(serverMsg);
       }
       if (timedOut || ctrl.signal.aborted) {
-        throw new Error(`Import timed out. Check the local helper and try again.`);
+        throw new Error("Import timed out. Try again.");
       }
       offset = end;
       setImportMsg(`Importing ${target}: ${Math.round((offset / total) * 100)}%…`);
