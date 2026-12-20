@@ -485,6 +485,7 @@ export function createAesirStaticRouter(options: AesirRouterOptions = {}) {
         url === undefined ||
         url.pathname === "/api" ||
         url.pathname.startsWith("/api/") ||
+        url.pathname === "/auth" ||
         url.pathname.startsWith("/auth/") ||
         url.pathname === "/ssh" ||
         url.pathname.startsWith("/ssh/") ||
