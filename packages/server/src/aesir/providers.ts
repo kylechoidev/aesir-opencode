@@ -357,6 +357,11 @@ function validateBaseURL(raw: string, providerId: string): string {
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error(`Base URL for provider "${providerId}" must be http(s): ${raw}`);
   }
+  if (url.username || url.password) {
+    throw new Error(
+      `Base URL for provider "${providerId}" must not embed credentials (URL userinfo is not allowed)`,
+    );
+  }
   return raw.replace(/\/+$/, "");
 }
 

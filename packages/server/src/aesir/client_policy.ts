@@ -167,7 +167,7 @@ export function parseClientPolicy(
 ): ParsedPolicy | null {
   if (!isObj(raw)) return null
   try {
-    if (JSON.stringify(raw).length > MAX_POLICY_JSON_BYTES) {
+    if (new TextEncoder().encode(JSON.stringify(raw)).byteLength > MAX_POLICY_JSON_BYTES) {
       opts.onWarning?.("ignoring oversized client_policy (>16 KiB)")
       return null
     }
@@ -297,19 +297,23 @@ export function renderCoordinatorNotes(notes?: { global?: readonly string[]; uni
  * `2026-12-10.10 > 2026-12-10.9`. Unparseable versions sort lowest.
  */
 export function compareKitVersions(a: string | undefined | null, b: string | undefined | null): number {
-  const parse = (v: string | undefined | null): [number, number, number, number] | null => {
+  const parse = (v: string | undefined | null): [number, number, number, string] | null => {
     if (typeof v !== "string") return null
     const m = VERSION_RE.exec(v.trim())
     if (!m) return null
-    return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])]
+    return [Number(m[1]), Number(m[2]), Number(m[3]), m[4]!.replace(/^0+/, "") || "0"]
   }
   const pa = parse(a)
   const pb = parse(b)
   if (!pa && !pb) return 0
   if (!pa) return -1
   if (!pb) return 1
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 3; i++) {
     if (pa[i]! !== pb[i]!) return pa[i]! < pb[i]! ? -1 : 1
   }
+  const sa = pa[3]!
+  const sb = pb[3]!
+  if (sa.length !== sb.length) return sa.length < sb.length ? -1 : 1
+  if (sa !== sb) return sa < sb ? -1 : 1
   return 0
 }

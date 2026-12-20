@@ -837,6 +837,13 @@ async function parseTarGz(
   let members = 0
   let files = 0
   let totalBytes = 0
+  // Budget accounting: every tar header (regular, directory AND metadata
+  // pseudo-entries L/x/g) consumes one unit of headerCount, and every
+  // metadata payload byte (L/x/g bodies and directory-entry payloads)
+  // consumes metaBytes. Both are checked against the caller-supplied limits
+  // during the validation pass so nothing is written for a rejected archive.
+  let headerCount = 0
+  let metaBytes = 0
   let longName: string | null = null
   let paxPath: string | null = null
 
@@ -853,6 +860,14 @@ async function parseTarGz(
       if (header === null) break // clean EOF at a block boundary
       if (header.every((b) => b === 0)) break // end-of-archive blocks
 
+      // Archive-header budget: maxMembers caps the TOTAL number of tar
+      // headers, including metadata pseudo-entries (L/x/g), so an unbounded
+      // stream of tiny metadata headers cannot bypass the member limit.
+      headerCount++
+      if (headerCount > limits.maxMembers) {
+        throw new Error(`Kit archive exceeds maximum member count (${limits.maxMembers}): unsafe archive`)
+      }
+
       const headerName = readNulTerminated(header, 0, 100)
       const prefix = readNulTerminated(header, 345, 155)
       const size = parseOctalField(header, 124, 12)
@@ -863,6 +878,19 @@ async function parseTarGz(
 
       if (!Number.isFinite(size) || size < 0) {
         throw new Error(`Unsafe kit archive member size for '${headerName}': ${size}`)
+      }
+
+      // Metadata byte budget: pseudo-entry payloads (L/x/g) and directory
+      // entry payloads count toward maxTotalBytes even though they are not
+      // regular-file content; regular-file bytes are tracked separately in
+      // totalBytes so the returned semantic `bytes` field stays unchanged.
+      if (typeflag === "L" || typeflag === "x" || typeflag === "g" || typeflag === "5") {
+        if (size > 0) {
+          metaBytes += size
+          if (totalBytes + metaBytes > limits.maxTotalBytes) {
+            throw new Error(`Kit archive exceeds maximum total size (${limits.maxTotalBytes} bytes)`)
+          }
+        }
       }
 
       // Pseudo-entries carrying the real name of the next member.
@@ -910,7 +938,7 @@ async function parseTarGz(
           )
         }
         totalBytes += size
-        if (totalBytes > limits.maxTotalBytes) {
+        if (totalBytes + metaBytes > limits.maxTotalBytes) {
           throw new Error(`Kit archive exceeds maximum total size (${limits.maxTotalBytes} bytes)`)
         }
       }
@@ -992,6 +1020,13 @@ export async function safeExtractTarGz(
     maxMembers: opts.maxMembers ?? MAX_KIT_MEMBERS,
     maxFileBytes: opts.maxFileBytes ?? MAX_KIT_FILE_BYTES,
     maxTotalBytes: opts.maxTotalBytes ?? MAX_KIT_TOTAL_BYTES,
+  }
+  // All limits must be positive finite integers; a NaN/0/negative/float
+  // limit would silently disable or corrupt the budget checks.
+  for (const [key, value] of Object.entries(limits)) {
+    if (!Number.isInteger(value) || value <= 0) {
+      throw new Error(`Invalid extraction limit ${key}: ${String(value)} (must be a positive integer)`)
+    }
   }
   const destResolved = resolve(destDir)
   await mkdir(destResolved, { recursive: true })
@@ -1100,7 +1135,7 @@ async function fetchPinned(
     const location = res.headers?.get?.("location") ?? null
     if (!isRedirect || !location) return res
     // Revalidate the target origin BEFORE following it.
-    current = validateKitUrl(location, baseUrl)
+    current = validateKitUrl(new URL(location, current).href, baseUrl)
     if (hop === 5) throw new Error("Kit download exceeded maximum redirects")
   }
   throw new Error("Kit download exceeded maximum redirects")
