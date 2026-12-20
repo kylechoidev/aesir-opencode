@@ -202,7 +202,7 @@ export function deriveModelAgentId(
  */
 export function matchesMachinePrefix(agentId: string, baseId: string): boolean {
   if (!agentId || !baseId) return false
-  if (agentId === baseId || agentId.startsWith(`${baseId}-w`)) return true
+  if (agentId === baseId || new RegExp(`^${escapeRegExp(baseId)}-w\d+$`).test(agentId)) return true
   const dash = baseId.lastIndexOf("-")
   if (dash <= 0) return false
   const hostPrefix = baseId.slice(0, dash)
