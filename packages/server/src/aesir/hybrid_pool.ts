@@ -1323,12 +1323,15 @@ export function normalizeSessionResult(
   fallbackBytes = 0,
 ): NormalizedSessionResult {
   if (typeof raw === "string") {
-    const matched = /MATCH-BYTES|submitted/i.test(raw)
+    // Legacy unstructured-text heuristic removed: free text mentioning
+    // MATCH-BYTES or "submitted" is never authoritative acceptance. A
+    // string driver result is a completed session with no confirmed
+    // match/submit; the original message is preserved verbatim.
     return {
-      outcome: matched ? "submitted" : "completed",
-      matched,
-      submitted: matched,
-      bytes: matched ? fallbackBytes : 0,
+      outcome: "completed",
+      matched: false,
+      submitted: false,
+      bytes: 0,
       assists: 0,
       attempts: 0,
       apiCalls: 1,
@@ -4482,6 +4485,7 @@ export class AesirHybridPool {
         const claimAttempts: Array<{ candidate?: CoordUnit; run: () => Promise<CoordClaimResponse> }> = []
         for (const cand of candidates.slice(0, 3)) {
           const uid = this.unitAddrOf(cand)
+          const candidateIdempotencyKey = randomUUID()
           claimAttempts.push({
             candidate: cand,
             run: () =>
@@ -4492,10 +4496,11 @@ export class AesirHybridPool {
                 agent_id: agentId,
                 model: identity.claimModel,
                 client_features: [...CLIENT_FEATURES],
-                idempotencyKey: randomUUID(),
+                idempotencyKey: candidateIdempotencyKey,
               }),
           })
         }
+        const fallbackIdempotencyKey = randomUUID()
         claimAttempts.push({
           candidate: undefined,
           run: () =>
@@ -4509,7 +4514,7 @@ export class AesirHybridPool {
               client_features: [...CLIENT_FEATURES],
               excludeUnits: this.triedForBinary(binary),
               exclude_units: this.triedForBinary(binary),
-              idempotencyKey: randomUUID(),
+              idempotencyKey: fallbackIdempotencyKey,
             }),
         })
 
@@ -5347,21 +5352,9 @@ export class AesirHybridPool {
       this.transientUntil = 0
       this.consecutiveInstantFailures = 0
       this.instantFailureUntil = 0
-      this.matches++
-      this.bytes += result.bytes > 0 ? result.bytes : unitSize
       if (result.matchPct !== undefined && slot.current) slot.current.best_pct = result.matchPct
       slot.phase = "submitting"
       slot.current_action = `Matched ${binary} ${unit} — submitting…`
-      this.pushSeriesPoint()
-      this.emit({
-        kind: "match",
-        message: `matched ${fnName || unit} (${binary}, ${this.bytes} bytes total)`,
-        worker: workerIndex,
-        fn_name: fnName || unit,
-        unit_size: unitSize || result.bytes,
-        matches: this.matches,
-        bytes_matched: this.bytes,
-      })
       if (assistsDelta > 0) {
         this.emit({
           kind: "assist",
@@ -5442,6 +5435,23 @@ export class AesirHybridPool {
             workerIndex,
           )
         }
+      }
+      if (acceptedByCoordinator) {
+        this.matches++
+        this.bytes += result.bytes > 0 ? result.bytes : unitSize
+        this.pushSeriesPoint()
+        this.emit({
+          kind: 'match',
+          message: `matched ${fnName || unit} (${binary}, ${this.bytes} bytes total)`,
+          worker: workerIndex,
+          fn_name: fnName || unit,
+          unit_size: unitSize || result.bytes,
+          matches: this.matches,
+          bytes_matched: this.bytes,
+        })
+      } else {
+        // Keep attempt/API telemetry even when submission earns no match credit.
+        this.pushSeriesPoint()
       }
       // Refresh account snapshot after a match.
       try {
