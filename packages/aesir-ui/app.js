@@ -1828,31 +1828,56 @@ async function importFileChunked(file) {
       total: String(total),
       finish: String(finish),
     });
-    let res;
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, 30000);
     try {
-      res = await fetch(`/aesir/setup/import-installer?${qs.toString()}`, {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: slice,
-      });
-    } catch {
-      throw new Error("Couldn't reach the local helper to import — is Project Aesir running?");
-    }
-    const text = await res.text().catch(() => "");
-    let json = null;
-    try { json = text ? JSON.parse(text) : null; } catch { json = null; }
-    if (!res.ok) {
-      const errObj = json && typeof json === "object" ? (json.error ?? json) : null;
-      const serverMsg = scrub((errObj && (errObj.message || errObj.error)) || json?.message || `Import failed (${res.status})`);
-      const code = (errObj && (errObj.code || errObj.error_code)) || "";
-      if (code === "hash_mismatch" || /mismatch/i.test(serverMsg)) {
-        throw new Error(`Hash mismatch for ${target} — the file changed or downloaded incompletely. Please download it again and import the fresh copy.`);
+      let res;
+      try {
+        res = await fetch(`/aesir/setup/import-installer?${qs.toString()}`, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: slice,
+          signal: ctrl.signal,
+        });
+      } catch (e) {
+        if (timedOut || ctrl.signal.aborted) {
+          throw new Error("Import timed out. Try again.");
+        }
+        throw new Error("Couldn't reach the local helper to import — is Project Aesir running?");
       }
-      throw new Error(serverMsg);
+      let text;
+      try {
+        text = await res.text();
+      } catch (e) {
+        if (timedOut || ctrl.signal.aborted) {
+          throw new Error("Import timed out. Try again.");
+        }
+        text = "";
+      }
+      let json = null;
+      try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+      if (!res.ok) {
+        const errObj = json && typeof json === "object" ? (json.error ?? json) : null;
+        const serverMsg = scrub((errObj && (errObj.message || errObj.error)) || json?.message || `Import failed (${res.status})`);
+        const code = (errObj && (errObj.code || errObj.error_code)) || "";
+        if (code === "hash_mismatch" || /mismatch/i.test(serverMsg)) {
+          throw new Error(`Hash mismatch for ${target} — the file changed or downloaded incompletely. Please download it again and import the fresh copy.`);
+        }
+        throw new Error(serverMsg);
+      }
+      if (timedOut || ctrl.signal.aborted) {
+        throw new Error("Import timed out. Try again.");
+      }
+      offset = end;
+      setImportMsg(`Importing ${target}: ${Math.round((offset / total) * 100)}%…`);
+    } finally {
+      clearTimeout(timer);
     }
-    offset = end;
-    setImportMsg(`Importing ${target}: ${Math.round((offset / total) * 100)}%…`);
   }
   await loadDownloads();
   setMsg(els.importInstallerMsg, importSuccessMsg(target), "ok");
