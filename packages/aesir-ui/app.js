@@ -2904,6 +2904,7 @@ let eventSource = null;
 let sseRetry = null;
 let sseDelay = 1000;
 let sseGeneration = 0;
+let sseSuspendedForBfcache = false;
 
 function routeEvent(ev, eventType = "") {
   if (!ev || typeof ev !== "object") return;
@@ -3182,6 +3183,7 @@ function parseSSEData(raw) {
 }
 
 function connectSSE() {
+  if (sseSuspendedForBfcache) return;
   if (sseRetry) {
     clearTimeout(sseRetry);
     sseRetry = null;
@@ -3196,6 +3198,7 @@ function connectSSE() {
     es = new EventSource("/aesir/events");
   } catch (e) {
     logTech("error", `Live stream unavailable: ${e.message}`);
+    eventSource = null;
     scheduleReconnect(gen);
     return;
   }
@@ -3232,14 +3235,41 @@ function connectSSE() {
   };
 }
 
+function handleSSEPageHide() {
+  if (sseSuspendedForBfcache) return;
+  sseSuspendedForBfcache = true;
+  sseGeneration += 1;
+  if (sseRetry) {
+    clearTimeout(sseRetry);
+    sseRetry = null;
+  }
+  try {
+    if (eventSource) eventSource.close();
+  } catch { /* noop */ }
+  eventSource = null;
+}
+
+function handleSSEPageShow(event) {
+  if (!event || event.persisted !== true) return;
+  if (!sseSuspendedForBfcache) return;
+  sseSuspendedForBfcache = false;
+  sseDelay = 1000;
+  connectSSE();
+}
+
 function scheduleReconnect(gen) {
   if (gen !== sseGeneration) return;
+  if (sseSuspendedForBfcache) return;
   if (sseRetry) clearTimeout(sseRetry);
   const wait = Math.min(sseDelay, 15000);
-  sseRetry = setTimeout(() => {
+  const retry = setTimeout(() => {
+    if (sseRetry !== retry) return;
+    sseRetry = null;
+    if (sseSuspendedForBfcache || gen !== sseGeneration) return;
     sseDelay = Math.min(sseDelay * 2, 15000);
     connectSSE();
   }, wait);
+  sseRetry = retry;
 }
 
 /* --------------------------------------------------------------------- init */
@@ -3417,9 +3447,8 @@ function wireEvents() {
     logTech("info", "Technical log cleared");
   });
 
-  window.addEventListener("pagehide", () => {
-    try { if (eventSource) eventSource.close(); } catch { /* noop */ }
-  });
+  window.addEventListener("pagehide", handleSSEPageHide);
+  window.addEventListener("pageshow", handleSSEPageShow);
 }
 
 async function init() {
