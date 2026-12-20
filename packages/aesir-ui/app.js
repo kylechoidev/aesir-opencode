@@ -1516,9 +1516,13 @@ async function autoDetect({ quiet = false } = {}) {
 /* Native folder picker: WebView2 IPC first (launcher), server endpoint
    second (plain browser), manual path always available as the fallback. */
 let pendingPick = null;
+let pendingPickPromise = null;
+let browseInFlight = false;
 
 function pickFolderNative(currentPath) {
-  return new Promise((resolve) => {
+  if (pendingPickPromise) return pendingPickPromise;
+  let pickDone = false;
+  const promise = new Promise((resolve) => {
     let done = false;
     let t1 = 0;
     let t2 = 0;
@@ -1529,6 +1533,8 @@ function pickFolderNative(currentPath) {
       clearTimeout(t1);
       clearTimeout(t2);
       if (pendingPick === finish) pendingPick = null;
+      pendingPickPromise = null;
+      pickDone = true;
       resolve(value || null);
     };
     pendingPick = finish;
@@ -1544,6 +1550,8 @@ function pickFolderNative(currentPath) {
     }
     t1 = setTimeout(() => finish(null), 120000);
   });
+  pendingPickPromise = pickDone ? null : promise;
+  return promise;
 }
 
 /* Launcher replies: window.__aesirFolderPicked("<id>", "<path or null>") */
@@ -1555,6 +1563,10 @@ window.__aesirFolderPicked = (...args) => {
 };
 
 async function browseForGame() {
+  if (browseInFlight) return;
+  browseInFlight = true;
+  try {
+  if (els.browseGame) els.browseGame.disabled = true;
   const current = els.gamePath.value.trim();
   if (window.ipc && typeof window.ipc.postMessage === "function") {
     setMsg(els.gameMsg, "Choose your NWN2 folder in the dialog…");
@@ -1587,6 +1599,10 @@ async function browseForGame() {
   }
   setMsg(els.gameMsg, "Type or paste your NWN2 folder path above, then press Verify.", "warn");
   els.gamePath.focus();
+  } finally {
+    if (els.browseGame) els.browseGame.disabled = false;
+    browseInFlight = false;
+  }
 }
 
 /* ------------------------------------------------------------- kit setup */
