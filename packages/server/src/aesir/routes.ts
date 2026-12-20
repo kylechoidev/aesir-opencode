@@ -139,6 +139,42 @@ function intInRange(value: unknown, min: number, max: number, fallback: number):
   return Math.max(min, Math.min(max, Math.trunc(n)))
 }
 
+/**
+ * Session-cap resolution shared by saveConfig and startWorker.
+ * Explicit null or numeric zero (including '0') means unlimited (0).
+ * A positive finite number truncates to an integer bound clamped to
+ * 1000000. Everything else - negatives, blank or non-numeric strings,
+ * booleans, objects, NaN/Infinity, and fractions truncating to zero -
+ * falls back instead of accidentally becoming unlimited.
+ */
+function parseSessionCap(value: unknown, fallback: number): number {
+  if (value === null) return 0
+  let n: number
+  if (typeof value === 'number') {
+    n = value
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed === '') return fallback
+    const lower = trimmed.toLowerCase()
+    if (lower.startsWith('0x') || lower.startsWith('+0x') || lower.startsWith('-0x')) return fallback
+    n = Number(trimmed)
+  } else {
+    return fallback
+  }
+  if (!Number.isFinite(n) || n < 0) return fallback
+  const truncated = Math.trunc(n)
+  if (truncated === 0) return n === 0 ? 0 : fallback
+  return Math.min(1000000, truncated)
+}
+
+/** First alias actually present on the body, so explicit null is preserved. */
+function pickPresent(body: Record<string, unknown>, ...keys: string[]): unknown {
+  for (const key of keys) {
+    if (Object.hasOwn(body, key) && body[key] !== undefined) return body[key]
+  }
+  return undefined
+}
+
 function errorMessageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
@@ -155,16 +191,27 @@ function jsonError(c: Context, status: number, code: string, message: string): R
   )
 }
 
+class InvalidJsonProblem extends Error {
+  readonly status = 400
+  readonly code = "invalid_json"
+  constructor(message = "Request body must be a JSON object.") {
+    super(message)
+    this.name = "InvalidJsonProblem"
+  }
+}
+
 /** Parse a JSON request body; missing/empty body -> {} (UI often sends {}). */
 async function readJsonBody(c: Context): Promise<Record<string, unknown>> {
+  const text = await c.req.text()
+  if (!text.trim()) return {}
+  let parsed: unknown
   try {
-    const text = await c.req.text()
-    if (!text.trim()) return {}
-    const parsed: unknown = JSON.parse(text)
-    return isRecord(parsed) ? parsed : {}
+    parsed = JSON.parse(text)
   } catch {
-    return {}
+    throw new InvalidJsonProblem()
   }
+  if (!isRecord(parsed)) throw new InvalidJsonProblem()
+  return parsed
 }
 
 /** Hashed constant-time compare (no length leak; same as router.ts/auth.ts). */
@@ -1338,18 +1385,18 @@ export class AesirController {
     const maxWorkers = resolveAesirMaxWorkers()
     if (body.workers !== undefined) patch.workerCount = intInRange(body.workers, 1, maxWorkers, current.workerCount)
     if (body.workerCount !== undefined) patch.workerCount = intInRange(body.workerCount, 1, maxWorkers, current.workerCount)
-    const parseCap = (v: unknown, fallback: number) =>
-      v === null || v === 0 || v === "0" ? 0 : intInRange(v, 0, 1_000_000, fallback)
+    // Alias resolution by presence (not nullish) so an explicit snake_case
+    // null means unlimited instead of falling through to camelCase.
+    // Snake_case wins over camelCase here, matching startWorker.
+    if (Object.hasOwn(body, 'max_api_calls_session') || Object.hasOwn(body, 'maxApiCalls'))
+      patch.maxApiCalls = parseSessionCap(pickPresent(body, 'max_api_calls_session', 'maxApiCalls'), current.maxApiCalls)
+    if (Object.hasOwn(body, 'max_matches_session') || Object.hasOwn(body, 'maxMatches'))
+      patch.maxMatches = parseSessionCap(pickPresent(body, 'max_matches_session', 'maxMatches'), current.maxMatches)
+    // unlimited:true applied last, so it wins consistently with startWorker.
     if (body.unlimited === true) {
       patch.maxApiCalls = 0
       patch.maxMatches = 0
     }
-    if (body.max_api_calls_session !== undefined)
-      patch.maxApiCalls = parseCap(body.max_api_calls_session, current.maxApiCalls)
-    if (body.maxApiCalls !== undefined) patch.maxApiCalls = parseCap(body.maxApiCalls, current.maxApiCalls)
-    if (body.max_matches_session !== undefined)
-      patch.maxMatches = parseCap(body.max_matches_session, current.maxMatches)
-    if (body.maxMatches !== undefined) patch.maxMatches = parseCap(body.maxMatches, current.maxMatches)
 
     if (Object.keys(patch).length > 0) await this.configStore.save(patch)
 
@@ -2091,6 +2138,7 @@ export class AesirController {
   }
 
   private async startWorkerUnlocked(body: Record<string, unknown>): Promise<{ ok: true; pool: WorkerPoolState; identity: PoolIdentity }> {
+    if (this.shutdownRequested) throw new HttpProblem(503, 'shutting_down', 'Server is shutting down - workers cannot be started.')
     if (this.running) throw new HttpProblem(409, "already_running", "Already helping — press Stop Helping if you'd like a break.")
     const cfg = await this.configStore.load()
     if (
@@ -2131,12 +2179,10 @@ export class AesirController {
     const workers = intInRange(body.workers ?? body.workerCount, 1, maxWorkers, cfg.workerCount)
     const parseStartCap = (rawVal: unknown, fallback: number): number => {
       if (body.unlimited === true) return 0
-      if (rawVal === null || rawVal === 0 || rawVal === "0") return 0
-      if (rawVal === undefined) return fallback
-      return intInRange(rawVal, 0, 1_000_000, fallback)
+      return parseSessionCap(rawVal, fallback)
     }
-    const maxApiCalls = parseStartCap(body.max_api_calls_session ?? body.maxApiCalls, cfg.maxApiCalls)
-    const maxMatches = parseStartCap(body.max_matches_session ?? body.maxMatches, cfg.maxMatches)
+    const maxApiCalls = parseStartCap(pickPresent(body, 'max_api_calls_session', 'maxApiCalls'), cfg.maxApiCalls)
+    const maxMatches = parseStartCap(pickPresent(body, 'max_matches_session', 'maxMatches'), cfg.maxMatches)
     const reasoningEffort =
       body.reasoningEffort !== undefined || body.reasoning_effort !== undefined
         ? String(body.reasoningEffort ?? body.reasoning_effort ?? "").trim().toLowerCase()
@@ -2698,10 +2744,15 @@ export function createAesirStaticRouter(uiDirInput?: string, auth?: LauncherAuth
 
   app.get("/*", async (c) => {
     const path = c.req.path
-    if (path.startsWith("/aesir/") || path === "/aesir" || path.startsWith("/api/") || path === "/api" || path.startsWith("/auth/") || path === "/openapi.json") {
+    if (path.startsWith("/aesir/") || path === "/aesir" || path.startsWith("/api/") || path === "/api" || path === "/auth" || path.startsWith("/auth/") || path === "/openapi.json") {
       return c.notFound()
     }
-    const rel = decodeURIComponent(path.replace(/^\//, ""))
+    let rel: string
+    try {
+      rel = decodeURIComponent(path.slice(1))
+    } catch {
+      return jsonError(c, 400, "bad_request", "Malformed request path.")
+    }
     const res = await serveFile(c, rel)
     if (res) return res
     // Asset-looking miss -> clean 404 (never serve HTML for a missing .js).
@@ -2721,6 +2772,15 @@ export function createAesirStaticRouter(uiDirInput?: string, auth?: LauncherAuth
 
 export function createAesirRouter(controller: AesirController): Hono {
   const app = new Hono()
+  app.onError((err, c) => {
+    if (err instanceof InvalidJsonProblem) {
+      return jsonError(c, err.status, err.code, err.message)
+    }
+    if (err instanceof HttpProblem) {
+      return jsonError(c, err.status, err.code, err.message)
+    }
+    return jsonError(c, 500, "internal_error", "Internal server error.")
+  })
   // P0-2: expected token is read PER-REQUEST from the controller (explicit
   // `launcherToken` opt, else AESIR_LAUNCHER_TOKEN env) so hosts/tests that
   // configure the credential after construction still agree; fails closed
@@ -2933,6 +2993,8 @@ export function createAesirRouter(controller: AesirController): Hono {
       })
       return c.json({ ok: true, ...result })
     } catch (err) {
+      if (err instanceof InvalidJsonProblem) return jsonError(c, err.status, err.code, err.message)
+      if (err instanceof HttpProblem) return jsonError(c, err.status, err.code, err.message)
       const message = scrub(errorMessageOf(err))
       const code = /mismatch/.test(message) ? "hash_mismatch" : "import_failed"
       return jsonError(c, 400, code, message)

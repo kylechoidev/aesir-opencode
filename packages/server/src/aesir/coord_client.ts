@@ -360,15 +360,30 @@ export class CoordClient {
 
     let payload: unknown
     if (text.trim() === "") {
+      if (contentType.toLowerCase().includes("text/html")) {
+        throw new CoordError({
+          status: response.status,
+          code: "html_response",
+          message: this.scrub(
+            `coordinator returned an HTML page instead of JSON (${response.status} ${method} ${path}); check the base URL or sign-in state`,
+          ),
+          payload: this.scrub(text.slice(0, 200)),
+        })
+      }
       payload = {}
     } else {
       try {
         payload = JSON.parse(text)
       } catch {
+        const isHtmlResponse = looksHtml || contentType.toLowerCase().includes("text/html")
         throw new CoordError({
           status: response.status,
-          code: "invalid_json",
-          message: this.scrub(`coordinator returned non-JSON (${response.status} ${method} ${path})`),
+          code: isHtmlResponse ? "html_response" : "invalid_json",
+          message: this.scrub(
+            isHtmlResponse
+              ? `coordinator returned an HTML page instead of JSON (${response.status} ${method} ${path}); check the base URL or sign-in state`
+              : `coordinator returned non-JSON (${response.status} ${method} ${path})`,
+          ),
           payload: this.scrub(text.slice(0, 200)),
         })
       }
@@ -484,7 +499,7 @@ export class CoordClient {
 
   /** `POST /api/v1/list_units` -- candidate units; never rate-limited. */
   async listUnits(request: ListUnitsRequest): Promise<CoordUnit[]> {
-    const { signal, timeoutMs: _timeoutMs, ...rest } = request
+    const { signal, timeoutMs, ...rest } = request
     const body: Record<string, unknown> = { ...rest }
     if (request.sizeBand !== undefined && body.size_band === undefined) body.size_band = request.sizeBand
     if (request.toolchainId !== undefined && body.toolchain_id === undefined) body.toolchain_id = request.toolchainId
@@ -493,6 +508,7 @@ export class CoordClient {
     const payload = await this.request<CoordListUnitsResponse>("POST", "/api/v1/list_units", body, {
       auth: true,
       signal,
+      timeoutMs,
     })
     const units = Array.isArray(payload.units) ? payload.units : []
     // Real coordinator (`api.py list_units`): each entry is
@@ -669,11 +685,11 @@ export class CoordClient {
    * Flags are best-effort telemetry and are never rate-limited.
    */
   flag(request: { binary?: string; unit?: string; kind?: string; [key: string]: unknown }): Promise<unknown> {
-    const { signal: _signal, timeoutMs: _timeoutMs, ...body } = request as {
+    const { signal: _signal, timeoutMs, ...body } = request as {
       signal?: AbortSignal
       timeoutMs?: number
       [key: string]: unknown
     }
-    return this.request("POST", "/api/v1/flag", body, { auth: true, signal: _signal })
+    return this.request("POST", "/api/v1/flag", body, { auth: true, signal: _signal, timeoutMs })
   }
 }
