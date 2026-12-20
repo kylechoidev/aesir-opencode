@@ -1636,7 +1636,20 @@ export class OpenCodeSessionDriver implements SessionDriver {
       options.modelReadyTimeoutMs >= 0
         ? options.modelReadyTimeoutMs
         : 1_500
-    this.pollIntervalMs = options.pollIntervalMs ?? 250
+    // Normalize pollIntervalMs: sleepAbortable() returns immediately for
+    // ms <= 0 and setTimeout() cannot schedule NaN/Infinity, so an invalid
+    // value would degenerate the MCP poll loop into a hot spin (or an
+    // invalid schedule). Fall back to the 250 ms default for non-finite or
+    // non-positive values; otherwise truncate to an integer and clamp to
+    // [10, 60_000] ms -- 10 ms mirrors the existing model-poll floor and
+    // caps polling at 100/s, while 60 s is far above any sensible poll
+    // yet well below setTimeout's 2^31-1 overflow.
+    this.pollIntervalMs =
+      typeof options.pollIntervalMs === "number" &&
+      Number.isFinite(options.pollIntervalMs) &&
+      options.pollIntervalMs > 0
+        ? Math.min(60_000, Math.max(10, Math.trunc(options.pollIntervalMs)))
+        : 250
     this.waitRetryDelayMs =
       typeof options.waitRetryDelayMs === "number" &&
       Number.isFinite(options.waitRetryDelayMs) &&
