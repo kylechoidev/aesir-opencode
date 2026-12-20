@@ -1521,36 +1521,25 @@ let browseInFlight = false;
 
 function pickFolderNative(currentPath) {
   if (pendingPickPromise) return pendingPickPromise;
-  let pickDone = false;
-  const promise = new Promise((resolve) => {
-    let done = false;
-    let t1 = 0;
-    let t2 = 0;
-    const pickId = `pick-${Date.now().toString(36)}`;
-    const finish = (value) => {
-      if (done) return;
-      done = true;
-      clearTimeout(t1);
-      clearTimeout(t2);
-      if (pendingPick === finish) pendingPick = null;
-      pendingPickPromise = null;
-      pickDone = true;
-      resolve(value || null);
-    };
-    pendingPick = finish;
+  let resolvePick;
+  const promise = new Promise((resolve) => { resolvePick = resolve; });
+  pendingPickPromise = promise;
+  const finish = (value) => {
+    if (pendingPick !== finish) return;
+    pendingPick = null;
+    pendingPickPromise = null;
+    clearTimeout(timer);
+    resolvePick(value || null);
+  };
+  pendingPick = finish;
+  const timer = setTimeout(() => finish(null), 120000);
 
-    // Send ONE plain-string message (matches aesir-launcher webview.rs); do
-    // NOT fire a second JSON message while the native OS dialog is still open
-    // (sending both caused a second folder picker to pop up right after close).
-    try {
-      window.ipc.postMessage("pick-folder");
-    } catch {
-      finish(null);
-      return;
-    }
-    t1 = setTimeout(() => finish(null), 120000);
-  });
-  pendingPickPromise = pickDone ? null : promise;
+  // Send ONE plain-string message matching the launcher protocol.
+  try {
+    window.ipc.postMessage("pick-folder");
+  } catch {
+    finish(null);
+  }
   return promise;
 }
 
@@ -1566,39 +1555,39 @@ async function browseForGame() {
   if (browseInFlight) return;
   browseInFlight = true;
   try {
-  if (els.browseGame) els.browseGame.disabled = true;
-  const current = els.gamePath.value.trim();
-  if (window.ipc && typeof window.ipc.postMessage === "function") {
-    setMsg(els.gameMsg, "Choose your NWN2 folder in the dialog…");
-    const path = await pickFolderNative(current);
-    if (path) {
-      els.gamePath.value = path;
-      await verifyGame(path);
+    if (els.browseGame) els.browseGame.disabled = true;
+    const current = els.gamePath.value.trim();
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      setMsg(els.gameMsg, "Choose your NWN2 folder in the dialog…");
+      const path = await pickFolderNative(current);
+      if (path) {
+        els.gamePath.value = path;
+        await verifyGame(path);
+        return;
+      }
+      setMsg(els.gameMsg, "No folder chosen — you can paste the path above and press Verify.", "warn");
+      els.gamePath.focus();
       return;
     }
-    setMsg(els.gameMsg, "No folder chosen — you can paste the path above and press Verify.", "warn");
+    // Plain-browser fallback: ask the local server to open the dialog.
+    try {
+      const payload = await api("/aesir/pick-folder", {
+        method: "POST",
+        body: { title: "Browse NWN2 Folder", defaultPath: current || undefined },
+        timeoutMs: 120000,
+      });
+      const d = unwrap(payload);
+      const path = d.path ?? d.folder ?? null;
+      if (path) {
+        els.gamePath.value = String(path);
+        await verifyGame(String(path));
+        return;
+      }
+    } catch (e) {
+      logTech("info", `Server folder picker unavailable: ${e.message}`);
+    }
+    setMsg(els.gameMsg, "Type or paste your NWN2 folder path above, then press Verify.", "warn");
     els.gamePath.focus();
-    return;
-  }
-  // Plain-browser fallback: ask the local server to open the dialog.
-  try {
-    const payload = await api("/aesir/pick-folder", {
-      method: "POST",
-      body: { title: "Browse NWN2 Folder", defaultPath: current || undefined },
-      timeoutMs: 120000,
-    });
-    const d = unwrap(payload);
-    const path = d.path ?? d.folder ?? null;
-    if (path) {
-      els.gamePath.value = String(path);
-      await verifyGame(String(path));
-      return;
-    }
-  } catch (e) {
-    logTech("info", `Server folder picker unavailable: ${e.message}`);
-  }
-  setMsg(els.gameMsg, "Type or paste your NWN2 folder path above, then press Verify.", "warn");
-  els.gamePath.focus();
   } finally {
     if (els.browseGame) els.browseGame.disabled = false;
     browseInFlight = false;
