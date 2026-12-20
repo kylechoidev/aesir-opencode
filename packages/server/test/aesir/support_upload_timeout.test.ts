@@ -6,8 +6,10 @@ import { formatBytes } from "../../../aesir-ui/graph.js";
 
 const CHUNK = 512 * 1024;
 
-type FetchCall = { url: string; init: any };
-type Tracked = { settled: boolean; error: any; value: any };
+type UploadRequest = { method: string; headers: Record<string, string>; body: Blob; signal?: AbortSignal };
+type UploadResponse = { ok: boolean; status: number; text: () => Promise<string> };
+type FetchCall = { url: string; init: UploadRequest };
+type Tracked = { settled: boolean; error: Error | undefined };
 
 function makeAbortError() {
   const error = new Error("The operation was aborted");
@@ -28,11 +30,11 @@ async function waitFor(condition: () => boolean) {
   return condition();
 }
 
-function track(promise: Promise<any>): Tracked {
-  const tracked: Tracked = { settled: false, error: undefined, value: undefined };
+function track(promise: Promise<unknown>): Tracked {
+  const tracked: Tracked = { settled: false, error: undefined };
   promise.then(
-    (value) => { tracked.settled = true; tracked.value = value; },
-    (error) => { tracked.settled = true; tracked.error = error; },
+    () => { tracked.settled = true; },
+    (error: unknown) => { tracked.settled = true; tracked.error = error instanceof Error ? error : new Error(String(error)); },
   );
   return tracked;
 }
@@ -54,7 +56,7 @@ function sliceSource(source: string, startMarker: string, endMarker: string) {
   return source.slice(start, end);
 }
 
-async function makeHarness(fetchImpl: (url: string, init: any) => Promise<any>) {
+async function makeHarness(fetchImpl: (url: string, init: UploadRequest) => Promise<UploadResponse>) {
   const source = await readFile(join(import.meta.dir, "../../../aesir-ui/app.js"), "utf8");
   const toolchainMatch = source.match(/const TOOLCHAIN_INSTALLER_NAMES = \[.*?\];/s);
   if (!toolchainMatch) throw new Error("missing TOOLCHAIN_INSTALLER_NAMES");
@@ -72,12 +74,12 @@ async function makeHarness(fetchImpl: (url: string, init: any) => Promise<any>) 
   const timers = new Map<number, { cb: () => void; ms: number }>();
   let nextTimer = 1;
 
-  const recordingFetch = (url: string, init: any) => {
+  const recordingFetch = (url: string, init: UploadRequest) => {
     calls.push({ url: String(url), init });
     return fetchImpl(String(url), init);
   };
 
-  const sandbox: Record<string, any> = {
+  const sandbox = {
     fetch: recordingFetch,
     setTimeout: (cb: () => void, ms: number) => { const id = nextTimer++; timers.set(id, { cb, ms }); return id; },
     clearTimeout: (id: number) => { timers.delete(id); },
@@ -85,7 +87,7 @@ async function makeHarness(fetchImpl: (url: string, init: any) => Promise<any>) 
     URLSearchParams,
     console,
     els: { importInstallerTarget: { value: "" }, importInstallerMsg: {} },
-    setMsg: (_el: any, text: string, kind = "") => { messages.push({ text: String(text), kind }); },
+    setMsg: (_el: unknown, text: string, kind = "") => { messages.push({ text: String(text), kind }); },
     setImportMsg: (text: string) => { progress.push(String(text)); },
     loadDownloads: async () => { downloadsCalls++; },
     addActivity: (text: string) => { activities.push(String(text)); },
@@ -96,7 +98,7 @@ async function makeHarness(fetchImpl: (url: string, init: any) => Promise<any>) 
   vm.runInContext(code, sandbox, { filename: "app.js-extract" });
 
   return {
-    importFileChunked: sandbox.__uploadFns.importFileChunked as (file: any) => Promise<void>,
+    importFileChunked: (sandbox as typeof sandbox & { __uploadFns: { importFileChunked: (file: ReturnType<typeof makeFile>) => Promise<void> } }).__uploadFns.importFileChunked,
     calls,
     progress,
     messages,
@@ -116,8 +118,8 @@ function okEmpty() {
   return { ok: true, status: 200, text: async () => "" };
 }
 
-function stallOnAbort(init: any) {
-  return new Promise<any>((_resolve, reject) => {
+function stallOnAbort(init: UploadRequest) {
+  return new Promise<never>((_resolve, reject) => {
     const signal = init?.signal;
     if (signal?.aborted) { reject(makeAbortError()); return; }
     signal?.addEventListener?.("abort", () => reject(makeAbortError()), { once: true });
