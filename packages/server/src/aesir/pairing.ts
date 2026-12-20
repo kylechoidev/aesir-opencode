@@ -99,6 +99,7 @@ export class PairingManager {
 
   private gen = 0
   private current: ActiveFlow | null = null
+  private startController: AbortController | null = null
   private state: PairingState = { state: "idle", gen: 0 }
 
   constructor(options: PairingManagerOptions) {
@@ -121,9 +122,39 @@ export class PairingManager {
    * approval page, and begins polling in the background.
    */
   async start(): Promise<DeviceStart & { opened: boolean }> {
-    this.cancel()
-    const s = await this.client.startDevicePairing()
+    this.abortInFlight()
+    if (this.state.state === "awaiting-approval") {
+      this.state = { state: "idle", gen: this.gen }
+    }
+    const gen = ++this.gen
+    const controller = new AbortController()
+    const { signal } = controller
+    this.startController = controller
+    const abortError = (): Error => {
+      const reason: unknown = signal.reason
+      if (reason instanceof Error) return reason
+      const err = new Error("pairing cancelled")
+      err.name = "AbortError"
+      return err
+    }
+    const throwIfObsolete = (): void => {
+      if (signal.aborted || this.gen !== gen || this.startController !== controller) {
+        if (this.startController === controller) this.startController = null
+        throw abortError()
+      }
+    }
+    let s: DeviceStart
+    try {
+      s = await this.client.startDevicePairing({ signal })
+    } catch (e) {
+      const obsolete = signal.aborted || this.gen !== gen || this.startController !== controller
+      if (this.startController === controller) this.startController = null
+      if (obsolete) throw abortError()
+      throw e
+    }
+    throwIfObsolete()
     if (!s.user_code || !s.device_code) {
+      if (this.startController === controller) this.startController = null
       throw new Error("incomplete pairing code — click Connect again")
     }
     const baseUrl = (this.client as { baseUrl?: string }).baseUrl ?? "https://nwn2.dnd35tools.top"
@@ -138,13 +169,14 @@ export class PairingManager {
         opened = false
       }
     }
+    throwIfObsolete()
+    if (this.startController === controller) this.startController = null
 
-    const gen = ++this.gen
     const interval = Math.max(3, s.interval || 5)
     const deadline = this.nowFn() + (s.expires_in || 900) * 1000
     const flow: ActiveFlow = {
       gen,
-      controller: new AbortController(),
+      controller,
       deviceCode: s.device_code,
       interval,
       deadline,
@@ -168,13 +200,29 @@ export class PairingManager {
 
   /** Abort any in-flight polling and return to idle. */
   cancel(): void {
-    if (this.current) {
-      this.current.controller.abort()
-      this.current = null
+    const hadInFlight = this.abortInFlight()
+    if (hadInFlight) this.gen++
+    if (hadInFlight && this.state.state === "idle") {
+      this.state = { state: "idle", gen: this.gen }
     }
     if (this.state.state === "awaiting-approval") {
       this.state = { state: "idle", gen: this.gen }
     }
+  }
+
+  private abortInFlight(): boolean {
+    let aborted = false
+    if (this.startController) {
+      this.startController.abort()
+      this.startController = null
+      aborted = true
+    }
+    if (this.current) {
+      this.current.controller.abort()
+      this.current = null
+      aborted = true
+    }
+    return aborted
   }
 
   private emit(event: PairDoneEvent): void {
@@ -207,7 +255,25 @@ export class PairingManager {
         if (signal.aborted || this.gen !== flow.gen) return
         if (tok.access_token) {
           const key = tok.access_token
-          await this.persistKey(key)
+          try {
+            await this.persistKey(key)
+          } catch {
+            // Persistence failures are local errors, not transient network
+            // errors: fail the flow once with a generic message. The raw
+            // error is never surfaced because it may echo the full key.
+            // Keep the cancellation/generation guard so an obsolete,
+            // cancelled flow cannot fail a newer flow.
+            if (signal.aborted || this.gen !== flow.gen) return
+            const message = "pairing failed: could not save the pairing key"
+            this.logFn?.(`pairing key persistence failed (gen ${flow.gen})`)
+            this.finish(
+              flow,
+              { state: "failed", gen: flow.gen, user_code: this.state.user_code, message },
+              { kind: "pair_done", gen: flow.gen, ok: false, message },
+            )
+            return
+          }
+          if (signal.aborted || this.gen !== flow.gen) return
           const st = await this.client.withKey(key).status({ signal }).catch(() => null)
           if (signal.aborted || this.gen !== flow.gen) return
           this.finish(
