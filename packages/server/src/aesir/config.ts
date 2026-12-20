@@ -181,6 +181,18 @@ function nonNegativeInt(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
 }
 
+/** Persisted worker preference: intrinsic 1..MAX_MAX_WORKERS bound only (no ambient env). */
+function boundedRequestedWorkerCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
+    ? Math.min(MAX_MAX_WORKERS, Math.floor(value))
+    : DEFAULT_CONFIG.workerCount;
+}
+
+/** Effective runtime worker count: requested preference subject to the current env cap. */
+function effectiveWorkerCount(requestedWorkerCount: number): number {
+  return Math.min(resolveAesirMaxWorkers(), boundedRequestedWorkerCount(requestedWorkerCount));
+}
+
 function normalizeConfig(raw: unknown): AesirConfig {
   const base = createDefaultConfig();
   if (!isRecord(raw)) return base;
@@ -829,6 +841,7 @@ export class AesirConfigStore {
   readonly filePath: string;
   readonly backupPath: string;
   private cached: AesirConfig | undefined;
+  private requestedWorkerCount: number | undefined;
   private saveChain: Promise<unknown> = Promise.resolve();
 
   constructor(options: AesirConfigStoreOptions = {}) {
@@ -853,11 +866,14 @@ export class AesirConfigStore {
     }
     const backup = await this.readConfigFile(this.backupPath);
     if (backup) {
-      // Restore the backup over the corrupt main file.
-      await atomicWriteJson(this.filePath, backup, { preserveExistingBackup: true }).catch(() => undefined);
+      // Restore the backup over the corrupt main file, preserving the
+      // persisted requested worker count (not the env-clamped effective one).
+      const requestedWorkerCount = this.requestedWorkerCount ?? backup.workerCount;
+      await atomicWriteJson(this.filePath, { ...backup, workerCount: requestedWorkerCount }, { preserveExistingBackup: true }).catch(() => undefined);
       this.cached = backup;
       return backup;
     }
+    this.requestedWorkerCount = DEFAULT_CONFIG.workerCount;
     this.cached = createDefaultConfig();
     return this.cached;
   }
@@ -869,7 +885,11 @@ export class AesirConfigStore {
   private async readConfigFile(filePath: string): Promise<AesirConfig | undefined> {
     try {
       const text = await readFile(filePath, "utf8");
-      return normalizeConfig(JSON.parse(text) as unknown);
+      const raw = JSON.parse(text) as unknown;
+      // Remember the persisted preference bounded only by the intrinsic
+      // maximum, even though normalizeConfig returns the effective count.
+      this.requestedWorkerCount = boundedRequestedWorkerCount(isRecord(raw) ? raw.workerCount : undefined);
+      return normalizeConfig(raw);
     } catch {
       return undefined;
     }
@@ -947,14 +967,21 @@ export class AesirConfigStore {
         }
       }
     }
-    const next = normalizeConfig({
+    const hasExplicitWorkerCount = Object.prototype.hasOwnProperty.call(patch, "workerCount");
+    const requestedWorkerCount = hasExplicitWorkerCount
+      ? boundedRequestedWorkerCount(patch.workerCount)
+      : (this.requestedWorkerCount ?? boundedRequestedWorkerCount(current.workerCount));
+    const normalized = normalizeConfig({
       ...current,
       ...patch,
       modelByProvider: mergeRecord(current.modelByProvider, patch.modelByProvider),
       apiKeyByProvider: mergedApiKeyByProvider,
       apiKeysByProvider: mergedApiKeysByProvider,
     });
-    await atomicWriteJson(this.filePath, next);
+    const next: AesirConfig = { ...normalized, workerCount: effectiveWorkerCount(requestedWorkerCount) };
+    const persisted: AesirConfig = { ...next, workerCount: requestedWorkerCount };
+    await atomicWriteJson(this.filePath, persisted);
+    this.requestedWorkerCount = requestedWorkerCount;
     this.cached = next;
     return next;
   }
