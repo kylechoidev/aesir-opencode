@@ -18,9 +18,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function callable(rec: Record<string, unknown>, name: string): (...args: unknown[]) => unknown {
-  const fn: unknown = Reflect.get(rec, name);
+  const fn: unknown = rec[name];
   if (typeof fn !== "function") throw new Error("expected callable member: " + name);
-  return (...args: unknown[]) => Reflect.apply(fn, rec, args);
+  return (...args: unknown[]) => fn.apply(rec, args);
 }
 
 /* ---------------------------------------------------------- extraction */
@@ -167,7 +167,7 @@ function createGraph(canvas: FakeCanvas): GraphLike {
   // instead of asserting a type for the whole module.
   const factory: unknown = createProgressGraph;
   if (typeof factory !== "function") throw new Error("createProgressGraph export missing");
-  const created: unknown = Reflect.apply(factory, undefined, [canvas]);
+  const created: unknown = factory(canvas);
   if (!isRecord(created)) throw new Error("createProgressGraph did not return an object");
   const push = callable(created, "push");
   const setRunning = callable(created, "setRunning");
@@ -194,20 +194,21 @@ interface GraphEnv {
 
 function installGraphEnv(reducedMotion: boolean): GraphEnv {
   const keys = ["window", "requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout", "ResizeObserver"];
-  const saved = new Map<string, unknown>();
-  for (const key of keys) saved.set(key, Reflect.get(globalThis, key));
+  const saved = new Map<string, PropertyDescriptor | undefined>();
+  for (const key of keys) saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  const install = (key: string, value: unknown) => Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
   const win = new FakeWindow(reducedMotion);
   const rafQueue = new Map<number, () => void>();
   let rafId = 0;
   const timers = new Map<number, { fn: () => void; at: number }>();
   let timerId = 0;
   let clock = 0;
-  Reflect.set(globalThis, "window", win);
-  Reflect.set(globalThis, "requestAnimationFrame", (fn: () => void) => { rafId += 1; rafQueue.set(rafId, fn); return rafId; });
-  Reflect.set(globalThis, "cancelAnimationFrame", (id: number) => { rafQueue.delete(id); });
-  Reflect.set(globalThis, "setTimeout", (fn: () => void, ms?: number) => { timerId += 1; timers.set(timerId, { fn, at: clock + (ms || 0) }); return timerId; });
-  Reflect.set(globalThis, "clearTimeout", (id: number) => { timers.delete(id); });
-  Reflect.set(globalThis, "ResizeObserver", undefined);
+  install("window", win);
+  install("requestAnimationFrame", (fn: () => void) => { rafId += 1; rafQueue.set(rafId, fn); return rafId; });
+  install("cancelAnimationFrame", (id: number) => { rafQueue.delete(id); });
+  install("setTimeout", (fn: () => void, ms?: number) => { timerId += 1; timers.set(timerId, { fn, at: clock + (ms || 0) }); return timerId; });
+  install("clearTimeout", (id: number) => { timers.delete(id); });
+  install("ResizeObserver", undefined);
   return {
     win,
     frameCount: () => rafQueue.size,
@@ -228,8 +229,10 @@ function installGraphEnv(reducedMotion: boolean): GraphEnv {
     restore: () => {
       for (const key of keys) {
         const prev = saved.get(key);
-        if (prev === undefined) Reflect.deleteProperty(globalThis, key);
-        else Reflect.set(globalThis, key, prev);
+        if (prev === undefined) {
+          // oxlint-disable-next-line no-restricted-globals -- Remove only globals that did not exist before the test fixture.
+          Reflect.deleteProperty(globalThis, key);
+        } else Object.defineProperty(globalThis, key, prev);
       }
     },
   };
@@ -345,7 +348,7 @@ function buildProviderContext(): ProviderContext {
   };
   vm.createContext(sandbox);
   vm.runInContext(providerCode, sandbox, { filename: "extracted-provider-app.js" });
-  const apiUnknown: unknown = Reflect.get(sandbox, "__api");
+  const apiUnknown: unknown = sandbox.__api;
   if (!isRecord(apiUnknown)) throw new Error("provider vm api record missing");
   const refreshRaw = callable(apiUnknown, "refreshLiveModels");
   const testRaw = callable(apiUnknown, "testConnection");
@@ -464,7 +467,7 @@ function buildStopContext(handler: StopHandler): StopContext {
   };
   vm.createContext(sandbox);
   vm.runInContext(stopCode, sandbox, { filename: "extracted-stop-app.js" });
-  const apiUnknown: unknown = Reflect.get(sandbox, "__api");
+  const apiUnknown: unknown = sandbox.__api;
   if (!isRecord(apiUnknown)) throw new Error("stop vm api record missing");
   const stopRaw = callable(apiUnknown, "stopHelping");
   return { els, state, calls, stopHelping: async () => { await stopRaw(); } };
