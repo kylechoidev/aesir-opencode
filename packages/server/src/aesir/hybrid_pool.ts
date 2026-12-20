@@ -5486,7 +5486,19 @@ export class AesirHybridPool {
       // pool never spins through hundreds of 0-1s claims on auth, model/config,
       // rate-limit, or repeated instant outages.
       const providerError = result.error
-      const providerStatus = providerError?.status
+      const thrownError = asRecord(driverError)
+      const thrownStatus =
+        errorStatusOf(driverError) ?? (typeof thrownError.statusCode === "number" ? thrownError.statusCode : undefined)
+      const thrownAuthFailure =
+        crashed &&
+        !signal.aborted &&
+        !isTimeout &&
+        (thrownStatus === 401 ||
+          thrownStatus === 402 ||
+          thrownStatus === 403 ||
+          thrownError.type === "provider.auth" ||
+          thrownError.code === "provider.auth")
+      const providerStatus = providerError?.status ?? (thrownAuthFailure ? thrownStatus : undefined)
       const providerType = providerError?.type ?? ""
       const providerMessage = providerError?.message ?? ""
       const providerBody = typeof providerError?.response?.body === "string" ? providerError.response.body : ""
@@ -5498,12 +5510,13 @@ export class AesirHybridPool {
         observedToolCalls > 0 || observedAttempts > 0 || (result.checkRuns ?? 0) > 0 || result.attempts > 0
 
       const isAuthFailure =
-        result.outcome === "failed" &&
-        (providerType === "provider.auth" ||
-          providerStatus === 401 ||
-          providerStatus === 402 ||
-          providerStatus === 403 ||
-          /invalid_api_key|Unauthorized|authentication_error/i.test(`${providerMessage} ${providerBody}`))
+        thrownAuthFailure ||
+        (result.outcome === "failed" &&
+          (providerType === "provider.auth" ||
+            providerStatus === 401 ||
+            providerStatus === 402 ||
+            providerStatus === 403 ||
+            /invalid_api_key|Unauthorized|authentication_error/i.test(`${providerMessage} ${providerBody}`)))
 
       const isRateLimitFailure =
         !isAuthFailure &&
