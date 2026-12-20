@@ -491,8 +491,12 @@ export function createProgressGraph(canvas, opts = {}) {
   function pulse(strength = 0.7) {
     if (destroyed) return;
     addPulse(strength);
-    if (running) startLoop();
-    else schedule();
+    if (running) {
+      startLoop();
+      if (reducedMotion) schedule();
+    } else {
+      schedule();
+    }
   }
 
   function push(point = {}) {
@@ -541,8 +545,12 @@ export function createProgressGraph(canvas, opts = {}) {
     if (lastPointAt === 0 || now - lastPointAt >= 1000 || lastBytes > prevBytes || lastFuncs > prevFuncs) {
       appendPoint(now);
     }
-    if (running) startLoop();
-    else schedule();
+    if (running) {
+      startLoop();
+      if (reducedMotion) schedule();
+    } else {
+      schedule();
+    }
   }
 
   function reset() {
@@ -566,6 +574,7 @@ export function createProgressGraph(canvas, opts = {}) {
   }
 
   function resize() {
+    if (destroyed) return;
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(1, Math.round(rect.width));
@@ -592,6 +601,8 @@ export function createProgressGraph(canvas, opts = {}) {
   function destroy() {
     destroyed = true;
     stopLoop();
+    clearTimeout(resizeTimer);
+    resizeTimer = 0;
     if (raf) cancelAnimationFrame(raf);
     raf = 0;
     window.removeEventListener("resize", onResize);
