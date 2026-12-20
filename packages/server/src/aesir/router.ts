@@ -261,17 +261,25 @@ const delegateToController = Effect.fnUntraced(function* (
   // and the controller is constructed with the first secret as its token.
   const rePresented = secretsOf(options)[0]
   if (rePresented !== undefined) headers.set("authorization", `Bearer ${rePresented}`)
-  const body =
-    request.method === "GET" || request.method === "HEAD"
-      ? undefined
-      : Buffer.concat(
-          [...(yield* Stream.runCollect(request.stream.pipe(Stream.take(MAX_DELEGATED_BODY_BYTES + 1))))],
-        )
-  if (body !== undefined && body.length > MAX_DELEGATED_BODY_BYTES) {
-    return HttpServerResponse.jsonUnsafe(
-      { ok: false, error: "request_too_large" },
-      { status: 413, headers: JSON_HEADERS },
+  let body: Buffer<ArrayBuffer> | undefined
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    yield* Stream.runForEachWhile(request.stream, (chunk) =>
+      Effect.sync(() => {
+        totalBytes += chunk.byteLength
+        if (totalBytes > MAX_DELEGATED_BODY_BYTES) return false
+        if (chunk.byteLength > 0) chunks.push(chunk)
+        return true
+      }),
     )
+    if (totalBytes > MAX_DELEGATED_BODY_BYTES) {
+      return HttpServerResponse.jsonUnsafe(
+        { ok: false, error: "request_too_large" },
+        { status: 413, headers: JSON_HEADERS },
+      )
+    }
+    body = Buffer.concat(chunks, totalBytes)
   }
   const webRequest = new Request(`http://localhost${request.url}`, {
     method: request.method,
