@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, test } from "bun:test"
@@ -1121,6 +1121,162 @@ describe("AesirHybridPool anti-churn provider failure guards", () => {
       expect(events.some((e) => e.kind === "error" && e.fatal === true)).toBe(true)
     })
   }
+
+  test("thrown structured Error with status 401 is fatal provider-auth after one release", async () => {
+    const coord = makeCoord()
+    coord.state.units = manyUnits(10)
+    const events: Array<{ kind?: string; fatal?: boolean; message?: string }> = []
+    let runs = 0
+    const driver: SessionDriver = {
+      async run(): Promise<SessionRunResult> {
+        runs++
+        throw Object.assign(new Error("provider rejected credential sk-secret12345678901234567890"), { status: 401 })
+      },
+    }
+    const { pool, workspace } = await makePool({ coord, driver, events, extra: { continuous: false, maxConsecutiveInstantFailures: 3, instantFailureBackoffMs: 10 } })
+    try {
+      await pool.start()
+      await waitFor(() => pool.fatal !== null && coord.calls.giveup.length >= 1, "provider-auth fatal after first release")
+      expect(runs).toBe(1)
+      expect(coord.calls.claim.length).toBe(1)
+      expect(coord.calls.giveup.length).toBe(1)
+      expect(pool.fatal).toMatch(/provider.?auth|authentication|unauthori[sz]ed|HTTP 401|\b401\b/i)
+      expect(pool.fatal).not.toMatch(/3 consecutive instant/i)
+      expect(pool.fatal).not.toContain("sk-secret12345678901234567890")
+      expect(events.some((e) => e.kind === "error" && e.fatal === true)).toBe(true)
+    } finally {
+      await pool.stop()
+      await rm(workspace, { recursive: true, force: true })
+    }
+  })
+
+  test("thrown plain object with statusCode 403 and provider.auth type is fatal provider-auth after one release", async () => {
+    const coord = makeCoord()
+    coord.state.units = manyUnits(10)
+    const events: Array<{ kind?: string; fatal?: boolean; message?: string }> = []
+    let runs = 0
+    const driver: SessionDriver = {
+      async run(): Promise<SessionRunResult> {
+        runs++
+        throw { statusCode: 403, type: "provider.auth", message: "Forbidden: provider authentication failed" }
+      },
+    }
+    const { pool, workspace } = await makePool({ coord, driver, events, extra: { continuous: false, maxConsecutiveInstantFailures: 3, instantFailureBackoffMs: 10 } })
+    try {
+      await pool.start()
+      await waitFor(() => pool.fatal !== null && coord.calls.giveup.length >= 1, "provider-auth fatal after first release")
+      expect(runs).toBe(1)
+      expect(coord.calls.claim.length).toBe(1)
+      expect(coord.calls.giveup.length).toBe(1)
+      expect(pool.fatal).toMatch(/provider.?auth|authentication|unauthori[sz]ed|HTTP 403|\b403\b/i)
+      expect(pool.fatal).not.toMatch(/3 consecutive instant/i)
+      expect(pool.fatal).not.toContain("sk-secret12345678901234567890")
+      expect(events.some((e) => e.kind === "error" && e.fatal === true)).toBe(true)
+    } finally {
+      await pool.stop()
+      await rm(workspace, { recursive: true, force: true })
+    }
+  })
+
+  test("thrown generic crash mentioning 401 in prose retains generic failure semantics, not provider-auth", async () => {
+    const coord = makeCoord()
+    coord.state.units = manyUnits(10)
+    const events: Array<{ kind?: string; fatal?: boolean; message?: string }> = []
+    let runs = 0
+    const driver: SessionDriver = {
+      async run(): Promise<SessionRunResult> {
+        runs++
+        throw new Error("driver crashed at step 4010 handling record 401: unexpected boom")
+      },
+    }
+    const { pool, workspace } = await makePool({ coord, driver, events, extra: { continuous: false, maxConsecutiveInstantFailures: 3, instantFailureBackoffMs: 10 } })
+    try {
+      await pool.start()
+      await waitFor(() => pool.fatal !== null && coord.calls.giveup.length >= 3, "generic instant-failure fatal after three releases")
+      expect(runs).toBe(3)
+      expect(coord.calls.claim.length).toBe(3)
+      expect(coord.calls.giveup.length).toBe(3)
+      expect(pool.fatal).toMatch(/3 consecutive instant/i)
+      expect(pool.fatal).not.toMatch(/provider.?auth|authentication|unauthori[sz]ed/i)
+      expect(events.some((e) => e.kind === "error" && e.fatal === true)).toBe(true)
+    } finally {
+      await pool.stop()
+      await rm(workspace, { recursive: true, force: true })
+    }
+  })
+  test("thrown structured 403 fails over to another key slot", async () => {
+    const coord = makeCoord()
+    coord.state.units = manyUnits(10)
+    const providers: string[] = []
+    const driver: SessionDriver = {
+      async run(req): Promise<SessionRunResult> {
+        providers.push(req.opencodeProviderId)
+        if (req.opencodeProviderId === "meta_ember") throw { statusCode: 403, message: "fixture forbidden" }
+        return { outcome: "submitted", submitted: true, matched: true, bytes: 128 }
+      },
+    }
+    const { pool, workspace } = await makePool({
+      coord, driver, maxMatches: 1,
+      extra: { continuous: false, maxConsecutiveInstantFailures: 3, instantFailureBackoffMs: 10, opencodeProviderIds: ["meta_ember", "meta_ember_k2"] },
+    })
+    try {
+      await pool.start()
+      await waitFor(() => pool.getState().matches >= 1 || pool.fatal !== null, "key failover or fatal")
+      expect(providers).toEqual(["meta_ember", "meta_ember_k2"])
+      expect(pool.fatal).toBeNull()
+      expect(coord.calls.giveup).toHaveLength(1)
+    } finally {
+      await pool.stop()
+      await rm(workspace, { recursive: true, force: true })
+    }
+  })
+
+  test("returned structured provider auth still releases once and stops the pool", async () => {
+    const coord = makeCoord()
+    coord.state.units = manyUnits(10)
+    let runs = 0
+    const driver: SessionDriver = {
+      async run() {
+        runs++
+        return { outcome: "failed", error: { type: "provider.auth", status: 402, message: "fixture billing" } }
+      },
+    }
+    const { pool, workspace } = await makePool({ coord, driver, extra: { continuous: false, instantFailureBackoffMs: 10 } })
+    try {
+      await pool.start()
+      await waitFor(() => pool.fatal !== null && coord.calls.giveup.length >= 1, "returned provider auth fatal")
+      expect(runs).toBe(1)
+      expect(coord.calls.giveup).toHaveLength(1)
+      expect(pool.fatal).toContain("HTTP 402")
+    } finally {
+      await pool.stop()
+      await rm(workspace, { recursive: true, force: true })
+    }
+  })
+
+  test("thrown auth-shaped error on cancellation does not mark the provider fatal", async () => {
+    const coord = makeCoord()
+    coord.state.units = manyUnits(10)
+    let runs = 0
+    const driver: SessionDriver = {
+      async run(req) {
+        runs++
+        if (!req.signal.aborted) await new Promise<void>((resolve) => req.signal.addEventListener("abort", () => resolve(), { once: true }))
+        throw Object.assign(new Error("aborted driver"), { status: 401 })
+      },
+    }
+    const { pool, workspace } = await makePool({ coord, driver, extra: { continuous: false } })
+    try {
+      await pool.start()
+      await waitFor(() => runs === 1, "driver started")
+      await pool.stop()
+      expect(pool.fatal).toBeNull()
+      expect(coord.calls.giveup).toHaveLength(1)
+    } finally {
+      await pool.stop()
+      await rm(workspace, { recursive: true, force: true })
+    }
+  })
 
   test("HTTP 429 rate limit backs off exponentially instead of spinning and resets streak on recovery", async () => {
     const coord = makeCoord()
