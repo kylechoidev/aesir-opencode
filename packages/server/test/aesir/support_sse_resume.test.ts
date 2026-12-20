@@ -208,6 +208,7 @@ function createStubEls(): Record<string, StubElement> {
   const target: Record<string, StubElement> = {};
   return new Proxy(target, {
     get(current, property) {
+      // oxlint-disable-next-line no-restricted-globals -- Forward symbol lookups to the underlying Proxy target.
       if (typeof property !== "string") return Reflect.get(current, property);
       let element = cache.get(property);
       if (!element) {
