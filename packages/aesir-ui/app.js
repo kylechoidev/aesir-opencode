@@ -130,9 +130,17 @@ async function api(path, { method = "GET", body, timeoutMs = 30000, cache } = {}
       e && e.name === "AbortError" ? "timeout" : "network_error",
     );
   }
+  let text;
+  try {
+    text = await res.text();
+  } catch (e) {
+    clearTimeout(timer);
+    if (e && e.name === 'AbortError') {
+      throw new ApiError('That took too long — please try again.', 0, 'timeout');
+    }
+    throw new ApiError('Could not read the response from the local helper — please try again.', 0, 'network_error');
+  }
   clearTimeout(timer);
-
-  const text = await res.text().catch(() => "");
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch { json = null; }
 
