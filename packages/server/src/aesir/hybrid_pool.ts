@@ -1871,16 +1871,28 @@ export class OpenCodeSessionDriver implements SessionDriver {
     const waitLoopAbort = new AbortController()
     let currentWaitController: AbortController | null = null
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
+    let interruptInFlight: Promise<void> | null = null
     const runningEntry: RunningOpenCodeSession = {
       sessionId,
       abortWait: () => {
         waitLoopAbort.abort()
         currentWaitController?.abort()
       },
-      interrupt: async () => {
-        await this.requestJson("POST", `/api/session/${encodeURIComponent(sessionId)}/interrupt`, {}, undefined).catch(
-          () => undefined,
-        )
+      interrupt: () => {
+        if (interruptInFlight) return interruptInFlight
+        const inFlight = (async () => {
+          await this.requestJson(
+            "POST",
+            `/api/session/${encodeURIComponent(sessionId)}/interrupt`,
+            {},
+            AbortSignal.timeout(2_000),
+          ).catch(() => undefined)
+        })()
+        interruptInFlight = inFlight
+        void inFlight.finally(() => {
+          if (interruptInFlight === inFlight) interruptInFlight = null
+        })
+        return inFlight
       },
     }
     this.running.set(sessionId, runningEntry)
