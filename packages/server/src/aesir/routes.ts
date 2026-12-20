@@ -3055,22 +3055,41 @@ export function createAesirRouter(controller: AesirController): Hono {
         await stream.writeSSE({ event: event.kind, data: JSON.stringify(event), id: event.id })
       }
       try {
-        // Initial snapshot first (UI contract), then replay missed events.
+        // Take the replay window and subscribe before any awaited write,
+        // so events published during snapshot/replay are buffered, not lost.
+        const missedEvents = controller.hub.replay(afterTs)
         if (closed) return
+        let live = false
+        const pendingLive: AesirEvent[] = []
+        unsubscribe = controller.hub.subscribe((event) => {
+          if (closed) return
+          if (live) {
+            void writeEvent(event).catch(() => undefined)
+            return
+          }
+          if (pendingLive.length >= RING_BUFFER_SIZE) {
+            abortStream()
+            return
+          }
+          pendingLive.push(event)
+        })
+        // Initial snapshot first (UI contract), then replay missed events.
         await writeEvent({
           id: controller.hub.nextId(),
           ts: Date.now(),
           kind: "snapshot",
           status: controller.getStatus(),
         } as AesirEvent)
-        for (const missed of controller.hub.replay(afterTs)) {
+        for (const missed of missedEvents) {
           if (closed) break
           await writeEvent(missed)
         }
+        while (!closed && pendingLive.length > 0) {
+          const event = pendingLive.shift()!
+          await writeEvent(event)
+        }
         if (closed) return
-        unsubscribe = controller.hub.subscribe((event) => {
-          void writeEvent(event).catch(() => undefined)
-        })
+        live = true
         heartbeat = setInterval(() => {
           if (closed) return
           void stream.write(": heartbeat\n\n").catch(() => abortStream())
