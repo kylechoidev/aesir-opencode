@@ -3034,60 +3034,75 @@ export function createAesirRouter(controller: AesirController): Hono {
     const afterTs = afterParam ? Number(afterParam) : undefined
     return streamSSE(c, async (stream) => {
       let closed = false
+      let unsubscribe: (() => void) | undefined
+      let heartbeat: ReturnType<typeof setInterval> | undefined
+      let resolveParked: (() => void) | undefined
+      const requestSignal = c.req.raw.signal
+      const abortStream = () => stream.abort()
+      const finish = () => {
+        if (closed) return
+        closed = true
+        if (heartbeat !== undefined) clearInterval(heartbeat)
+        requestSignal.removeEventListener("abort", abortStream)
+        unsubscribe?.()
+        resolveParked?.()
+      }
+      stream.onAbort(finish)
+      requestSignal.addEventListener("abort", abortStream, { once: true })
+      if (requestSignal.aborted) abortStream()
       const writeEvent = async (event: AesirEvent) => {
         if (closed) return
         await stream.writeSSE({ event: event.kind, data: JSON.stringify(event), id: event.id })
       }
-      // Initial snapshot first (UI contract), then replay missed events.
-      await writeEvent({
-        id: controller.hub.nextId(),
-        ts: Date.now(),
-        kind: "snapshot",
-        status: controller.getStatus(),
-      } as AesirEvent)
-      for (const missed of controller.hub.replay(afterTs)) {
-        await writeEvent(missed)
-      }
-      const unsubscribe = controller.hub.subscribe((event) => {
-        void writeEvent(event).catch(() => undefined)
-      })
-      const heartbeat = setInterval(() => {
+      try {
+        // Take the replay window and subscribe before any awaited write,
+        // so events published during snapshot/replay are buffered, not lost.
+        const missedEvents = controller.hub.replay(afterTs)
         if (closed) return
-        void stream.write(": heartbeat\n\n").catch(() => {
-          closed = true
-          clearInterval(heartbeat)
-          unsubscribe()
-        })
-      }, HEARTBEAT_MS)
-      c.req.raw.signal?.addEventListener(
-        "abort",
-        () => {
-          closed = true
-          clearInterval(heartbeat)
-          unsubscribe()
-        },
-        { once: true },
-      )
-      // Park until the client disconnects (streamSSE keeps the connection).
-      // `closed` flips on abort and on write failure above; the interval
-      // checks it so the promise always settles even in test harnesses that
-      // cancel the readable side directly.
-      await new Promise<void>((resolvePromise) => {
-        const done = () => {
-          closed = true
-          clearInterval(heartbeat)
-          unsubscribe()
-          resolvePromise()
-        }
-        c.req.raw.signal?.addEventListener("abort", done, { once: true })
-        const poll = setInterval(() => {
-          if (closed) {
-            clearInterval(poll)
-            done()
+        let live = false
+        const pendingLive: AesirEvent[] = []
+        unsubscribe = controller.hub.subscribe((event) => {
+          if (closed) return
+          if (live) {
+            void writeEvent(event).catch(() => undefined)
+            return
           }
-        }, 250)
-        void poll
-      })
+          if (pendingLive.length >= RING_BUFFER_SIZE) {
+            abortStream()
+            return
+          }
+          pendingLive.push(event)
+        })
+        // Initial snapshot first (UI contract), then replay missed events.
+        await writeEvent({
+          id: controller.hub.nextId(),
+          ts: Date.now(),
+          kind: "snapshot",
+          status: controller.getStatus(),
+        } as AesirEvent)
+        for (const missed of missedEvents) {
+          if (closed) break
+          await writeEvent(missed)
+        }
+        while (!closed && pendingLive.length > 0) {
+          const event = pendingLive.shift()!
+          await writeEvent(event)
+        }
+        if (closed) return
+        live = true
+        heartbeat = setInterval(() => {
+          if (closed) return
+          void stream.write(": heartbeat\n\n").catch(() => abortStream())
+        }, HEARTBEAT_MS)
+        // Hono StreamingApi swallows write errors. Its abort callback runs
+        // on readable cancellation and releases any pending writes.
+        await new Promise<void>((resolvePromise) => {
+          resolveParked = resolvePromise
+          if (closed) resolvePromise()
+        })
+      } finally {
+        finish()
+      }
     })
   })
 
