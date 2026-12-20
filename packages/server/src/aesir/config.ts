@@ -7,7 +7,7 @@
 // POSIX. Per-provider API keys and models are remembered independently so
 // users can freely switch companies at any time.
 
-import { chmod, copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import {
@@ -230,21 +230,31 @@ async function writeFilePosix0600(filePath: string, data: string): Promise<void>
  * Atomic JSON write: write tmp sibling (0600), snapshot current file to
  * `<file>.bak`, then rename over the target. On POSIX the result is 0600.
  */
-async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
+async function atomicWriteJson(filePath: string, data: unknown, options?: { preserveExistingBackup?: boolean }): Promise<void> {
   const dir = path.dirname(filePath);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   if (process.platform !== "win32") await chmod(dir, 0o700).catch(() => undefined);
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  await writeFilePosix0600(tmp, `${JSON.stringify(data, null, 2)}\n`);
   try {
-    await copyFile(filePath, `${filePath}.bak`);
+    await writeFilePosix0600(tmp, `${JSON.stringify(data, null, 2)}\n`);
+  } catch (error) {
+    await unlink(tmp).catch(() => undefined);
+    throw error;
+  }
+  try {
+    if (!options?.preserveExistingBackup) await copyFile(filePath, `${filePath}.bak`);
     // A pre-existing loose `.bak` keeps its mode across copyFile; re-lock it
     // so the backup never holds secrets world-readable (SECRET-03).
     if (process.platform !== "win32") await chmod(`${filePath}.bak`, 0o600).catch(() => undefined);
   } catch {
     // No pre-existing file: nothing to back up.
   }
-  await rename(tmp, filePath);
+  try {
+    await rename(tmp, filePath);
+  } catch (error) {
+    await unlink(tmp).catch(() => undefined);
+    throw error;
+  }
   if (process.platform !== "win32") await chmod(filePath, 0o600).catch(() => undefined);
 }
 
@@ -252,9 +262,23 @@ async function readJsonObject(filePath: string): Promise<Record<string, unknown>
   try {
     const text = await readFile(filePath, "utf8");
     const parsed: unknown = JSON.parse(text);
-    return isRecord(parsed) ? parsed : undefined;
-  } catch {
-    return undefined;
+    if (!isRecord(parsed)) {
+      throw new Error(
+        `OpenCode JSON file ${filePath} must contain a top-level JSON object. Fix or remove that file, then retry syncing to OpenCode.`,
+      );
+    }
+    return parsed;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return undefined;
+    if (error instanceof Error && error.message.startsWith('OpenCode JSON file ')) throw error;
+    if (error instanceof SyntaxError) {
+      throw new Error(
+        `Could not parse OpenCode JSON file ${filePath} as JSON. Fix or remove that file, then retry syncing to OpenCode.`,
+      );
+    }
+    throw new Error(
+      `Could not read OpenCode JSON file ${filePath}. Fix its permissions or remove/replace that file, then retry syncing to OpenCode.`,
+    );
   }
 }
 
@@ -514,6 +538,8 @@ export async function syncToOpenCodeAuth(
   // `package`/`canonical`; remove ours so it cannot conflict with the native
   // entry, keeping every other (user-owned) legacy provider untouched.
   const existingConfig = (await readJsonObject(configPath)) ?? {};
+  // Validate auth.json before the first write so corrupt or wrong-type auth cannot cause a partial sync.
+  const prevalidatedAuth = await readJsonObject(authPath);
   const existingProviders = isRecord(existingConfig.providers) ? existingConfig.providers : {};
   const { [opId]: _staleLegacyBlock, ...legacyProviders } = isRecord(existingConfig.provider)
     ? existingConfig.provider
@@ -541,7 +567,7 @@ export async function syncToOpenCodeAuth(
   // `syncCredentialToOpenCode` and is wired by the controller.
   let wroteAuth = false;
   if (apiKeys.length > 0) {
-    const existingAuth = (await readJsonObject(authPath)) ?? {};
+    const existingAuth = prevalidatedAuth ?? {};
     const authPatch: Record<string, { type: "api"; key: string }> = {};
     for (let i = 0; i < apiKeys.length; i++) {
       authPatch[slotOpencodeProviderId(opId, i)] = { type: "api", key: apiKeys[i]! };
@@ -552,7 +578,7 @@ export async function syncToOpenCodeAuth(
     });
     wroteAuth = true;
   } else {
-    const existingAuth = await readJsonObject(authPath);
+    const existingAuth = prevalidatedAuth;
     if (existingAuth && (opId in existingAuth || Object.keys(existingAuth).some((id) => staleSlotIndex(id, opId) !== undefined))) {
       const next = pruneStaleSlotEntries(existingAuth, opId, 0);
       delete next[opId];
@@ -828,7 +854,7 @@ export class AesirConfigStore {
     const backup = await this.readConfigFile(this.backupPath);
     if (backup) {
       // Restore the backup over the corrupt main file.
-      await atomicWriteJson(this.filePath, backup).catch(() => undefined);
+      await atomicWriteJson(this.filePath, backup, { preserveExistingBackup: true }).catch(() => undefined);
       this.cached = backup;
       return backup;
     }
@@ -883,12 +909,50 @@ export class AesirConfigStore {
       }
       return out;
     };
+    const mergedApiKeyByProvider = mergeRecord(current.apiKeyByProvider, patch.apiKeyByProvider);
+    const mergedApiKeysByProvider = mergeListRecord(current.apiKeysByProvider, patch.apiKeysByProvider);
+    // Reconcile primary/list patches so clears cannot be resurrected by stale entries.
+    const touchedProviders = new Set<string>([
+      ...Object.keys(patch.apiKeyByProvider ?? {}),
+      ...Object.keys(patch.apiKeysByProvider ?? {}),
+    ]);
+    for (const providerId of touchedProviders) {
+      const hasPrimaryPatch = Object.prototype.hasOwnProperty.call(patch.apiKeyByProvider ?? {}, providerId);
+      const hasListPatch = Object.prototype.hasOwnProperty.call(patch.apiKeysByProvider ?? {}, providerId);
+      const primaryPatch = hasPrimaryPatch ? patch.apiKeyByProvider?.[providerId] : undefined;
+      const primaryIsClear = hasPrimaryPatch && (typeof primaryPatch !== 'string' || primaryPatch.trim() === '');
+      const cleanedListPatch = hasListPatch ? normalizeApiKeyList(patch.apiKeysByProvider?.[providerId]) : undefined;
+      if (hasListPatch && !hasPrimaryPatch) {
+        if (cleanedListPatch && cleanedListPatch.length > 0) {
+          mergedApiKeysByProvider[providerId] = [...cleanedListPatch];
+          mergedApiKeyByProvider[providerId] = cleanedListPatch[0]!;
+        } else {
+          delete mergedApiKeysByProvider[providerId];
+          delete mergedApiKeyByProvider[providerId];
+        }
+      } else if (hasPrimaryPatch && primaryIsClear) {
+        delete mergedApiKeyByProvider[providerId];
+        if (cleanedListPatch && cleanedListPatch.length > 0) {
+          mergedApiKeysByProvider[providerId] = [...cleanedListPatch];
+          mergedApiKeyByProvider[providerId] = cleanedListPatch[0]!;
+        } else {
+          delete mergedApiKeysByProvider[providerId];
+        }
+      } else if (hasPrimaryPatch && !hasListPatch && typeof primaryPatch === 'string') {
+        const primary = primaryPatch.trim();
+        mergedApiKeyByProvider[providerId] = primary;
+        const existing = mergedApiKeysByProvider[providerId];
+        if (existing?.length) {
+          mergedApiKeysByProvider[providerId] = [primary, ...existing.filter(key => key !== primary)];
+        }
+      }
+    }
     const next = normalizeConfig({
       ...current,
       ...patch,
       modelByProvider: mergeRecord(current.modelByProvider, patch.modelByProvider),
-      apiKeyByProvider: mergeRecord(current.apiKeyByProvider, patch.apiKeyByProvider),
-      apiKeysByProvider: mergeListRecord(current.apiKeysByProvider, patch.apiKeysByProvider),
+      apiKeyByProvider: mergedApiKeyByProvider,
+      apiKeysByProvider: mergedApiKeysByProvider,
     });
     await atomicWriteJson(this.filePath, next);
     this.cached = next;
