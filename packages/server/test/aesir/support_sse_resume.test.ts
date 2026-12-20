@@ -248,6 +248,7 @@ interface Harness {
   window: FakeWindow;
   instances: FakeEventSource[];
   logs: string[];
+  failNextSource(): void;
   dispatchPageHide(persisted: boolean): void;
   dispatchPageShow(persisted: boolean): void;
   dispose(): void;
@@ -271,8 +272,10 @@ async function createHarness(source: string): Promise<Harness> {
   const logs: string[] = [];
   const windowApi = new FakeWindow();
 
+  let failNext = false;
   class EventSourceForHarness extends FakeEventSource {
     constructor(url: string) {
+      if (failNext) { failNext = false; throw new Error("fixture EventSource unavailable"); }
       super(url, instances);
     }
   }
@@ -317,6 +320,7 @@ async function createHarness(source: string): Promise<Harness> {
     window: windowApi,
     instances,
     logs,
+    failNextSource: () => { failNext = true; },
     dispatchPageHide(persisted: boolean): void {
       windowApi.dispatch("pagehide", { persisted });
     },
@@ -660,4 +664,24 @@ test("stale source messages and errors stay inert after restore while fresh name
   } finally {
     harness.dispose();
   }
+});
+
+
+test("duplicate persisted pageshow leaves a failed restore's retry pending", async () => {
+  const h = await createHarness(await loadSource());
+  try {
+    startOpen(h);
+    h.dispatchPageHide(true);
+    h.failNextSource();
+    h.dispatchPageShow(true);
+    expect(h.instances).toHaveLength(1);
+    expect(h.timers.pendingCount()).toBe(1);
+    const retry = h.api.getSseRetry();
+    h.dispatchPageShow(true);
+    expect(h.instances).toHaveLength(1);
+    expect(h.api.getSseRetry()).toBe(retry);
+    expect(h.timers.pendingCount()).toBe(1);
+    h.timers.runNext();
+    expect(h.instances).toHaveLength(2);
+  } finally { h.dispose(); }
 });

@@ -3251,7 +3251,7 @@ function handleSSEPageHide() {
 
 function handleSSEPageShow(event) {
   if (!event || event.persisted !== true) return;
-  if (!sseSuspendedForBfcache && eventSource) return;
+  if (!sseSuspendedForBfcache) return;
   sseSuspendedForBfcache = false;
   sseDelay = 1000;
   connectSSE();
