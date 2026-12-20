@@ -2416,6 +2416,32 @@ const TEST_ERRORS = {
   timeout: "That took too long — please try again.",
 };
 
+// __AESIR_PROVIDER_STALE_BEGIN__
+/** Stale-guard for provider/model requests (model refresh + connection test). */
+function providerSelectionSnapshot() {
+  return [
+    els.providerSelect ? els.providerSelect.value : '',
+    currentModelId(),
+    els.customBaseUrl ? els.customBaseUrl.value.trim() : '',
+    els.apiKey ? els.apiKey.value.trim() : ''
+  ].join(String.fromCharCode(0));
+}
+function providerRequestGenKey(kind) {
+  return kind === 'models' ? 'modelsRequestGen' : 'testRequestGen';
+}
+function beginProviderRequest(kind) {
+  const genKey = providerRequestGenKey(kind);
+  state[genKey] = (state[genKey] || 0) + 1;
+  return { gen: state[genKey], selection: providerSelectionSnapshot() };
+}
+function ownsProviderRequest(kind, token) {
+  if (!token) return false;
+  return state[providerRequestGenKey(kind)] === token.gen;
+}
+function isCurrentProviderRequest(kind, token) {
+  return ownsProviderRequest(kind, token) && providerSelectionSnapshot() === token.selection;
+}
+// __AESIR_PROVIDER_STALE_END__
 /** Tier 2/3: ask the server for the live model list and repaint the picker. */
 async function refreshLiveModels({ quiet = false } = {}) {
   const provider = currentProvider();
@@ -2429,9 +2455,11 @@ async function refreshLiveModels({ quiet = false } = {}) {
   if (!els.customBaseRow.hidden && baseUrl) body.base_url = baseUrl;
   const typedKey = els.apiKey.value.trim();
   if (typedKey) body.api_key = typedKey; // ephemeral: used server-side, never stored here
+  const requestToken = beginProviderRequest('models');
   if (els.btnRefreshModels) els.btnRefreshModels.disabled = true;
   try {
     const payload = await api("/aesir/providers/models", { method: "POST", body, timeoutMs: 30000 });
+    if (!isCurrentProviderRequest('models', requestToken)) return null;
     const d = unwrap(payload);
     const ids = Array.isArray(d.models) ? d.models.map((m) => String(m)).filter(Boolean) : [];
     const source = d.source === "live" || d.source === "remote" ? d.source : "bundled";
@@ -2447,11 +2475,12 @@ async function refreshLiveModels({ quiet = false } = {}) {
     if (!quiet && d.message) setModelHint(scrub(d.message));
     return d;
   } catch (e) {
+    if (!isCurrentProviderRequest('models', requestToken)) return null;
     if (!quiet) setModelHint(`Live refresh unavailable: ${e.message} — type any model id below.`);
     logTech("info", `Live model refresh unavailable for ${pid}: ${e.message}`);
     return null;
   } finally {
-    if (els.btnRefreshModels) els.btnRefreshModels.disabled = false;
+    if (els.btnRefreshModels && ownsProviderRequest('models', requestToken)) els.btnRefreshModels.disabled = false;
   }
 }
 
@@ -2462,6 +2491,7 @@ async function testConnection() {
     setMsg(els.providerMsg, "Pick a provider first.", "warn");
     return;
   }
+  const requestToken = beginProviderRequest('test');
   els.testProvider.disabled = true;
   setMsg(els.providerMsg, "Testing your connection…");
   const body = { provider_id: pid, probe: "models" };
@@ -2474,6 +2504,7 @@ async function testConnection() {
 
   try {
     const payload = await apiAny(["/aesir/providers/test"], { method: "POST", body, timeoutMs: 30000 });
+    if (!isCurrentProviderRequest('test', requestToken)) return;
     const d = unwrap(payload);
     if (d.ok) {
       // Tier 2: the models probe hands back the live ids — paint them now.
@@ -2497,11 +2528,12 @@ async function testConnection() {
       logTech("error", `Connection test failed for ${pid}: ${scrub(friendly)}`);
     }
   } catch (e) {
+    if (!isCurrentProviderRequest('test', requestToken)) return;
     const friendly = TEST_ERRORS[e.code] || e.message;
     setMsg(els.providerMsg, friendly, "err");
     logTech("error", `Connection test failed for ${pid}: ${friendly}`);
   } finally {
-    els.testProvider.disabled = false;
+    if (ownsProviderRequest('test', requestToken)) els.testProvider.disabled = false;
   }
 }
 
@@ -2868,22 +2900,38 @@ async function startHelping() {
 }
 
 async function stopHelping() {
+  const previousRunning = state.running;
+  const previousPhase = state.phase;
   els.startStop.disabled = true;
   els.startStop.textContent = "Stopping…";
   setPill(els.poolBadge, "Pausing…", "warn");
   state.phase = "pausing";
   updateLiveStatus();
+  let stopSucceeded = false;
+  let statusSnapshot = null;
   try {
     await apiAny(["/aesir/worker/stop"], { method: "POST", body: {}, timeoutMs: 30000 });
+    stopSucceeded = true;
     addActivity("Pausing — handing unfinished work back cleanly…", "progress");
     logTech("info", "Stop requested");
   } catch (e) {
     setMsg(els.providerMsg, e.message, "err");
     logTech("error", `Stop failed: ${e.message}`);
-    await loadStatus();
+    statusSnapshot = await loadStatus();
   } finally {
-    renderPool({ running: false, phase: "paused" }, null);
-    els.startStop.disabled = false;
+    if (stopSucceeded) {
+      renderPool({ running: false, phase: "paused" }, null);
+    } else if (!statusSnapshot?.pool && state.phase === "pausing") {
+      // Status unavailable: restore the pre-stop phase rather than
+      // inventing a paused state the server never confirmed.
+      renderPool(
+        { running: previousRunning, phase: previousRunning ? (previousPhase === "pausing" ? "running" : previousPhase || "running") : previousPhase || "paused" },
+        null,
+      );
+    }
+    // loadStatus already rendered the authoritative snapshot. Keep a
+    // reported pausing phase disabled until the next status update.
+    els.startStop.disabled = state.phase === "pausing";
   }
 }
 
